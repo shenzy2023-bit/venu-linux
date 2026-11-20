@@ -1,0 +1,14 @@
+[Unit]
+Description=Venu Dynamic Notch
+Documentation=https://github.com/imnakul/venu---Dynamic-Notch-for-Windows
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/venu
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,11 @@
+[package]
+name = "layer-notch"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+smithay-client-toolkit = "0.21.1"
+tiny-skia = "0.12.0"
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging"] }
+zbus = "5"

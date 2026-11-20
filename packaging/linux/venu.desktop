@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Name=Venu
+GenericName=Dynamic Notch
+Comment=Floating dynamic notch for KDE Plasma Wayland
+Exec=venu
+Icon=venu
+Terminal=false
+Categories=Utility;
+StartupNotify=false
+X-KDE-Wayland-Interfaces=org_kde_kwin_blur_manager,zwlr_layer_shell_v1
+Actions=Toggle;ClickThrough;Settings;
+
+[Desktop Action Toggle]
+Name=Toggle Notch
+Exec=venu --toggle
+
+[Desktop Action ClickThrough]
+Name=Toggle Click-Through
+Exec=venu --click-through
+
+[Desktop Action Settings]
+Name=Open Settings
+Exec=venu --settings

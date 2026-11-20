@@ -1,0 +1,815 @@
+//! Software 2D renderer for Linux using `tiny-skia` and `cosmic-text`.
+
+use std::collections::HashMap;
+use std::path::Path as FsPath;
+
+use cosmic_text::{
+    Align, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent,
+    Weight, Wrap,
+};
+use tiny_skia::{
+    BlendMode, Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient,
+    Mask, Paint, Path, PathBuilder, Pattern, Pixmap, PixmapPaint, Point as SkiaPoint,
+    RadialGradient, Rect as SkiaRect, Shader, SpreadMode, Stroke, Transform,
+};
+use venu_core::notch::layout::Rect;
+use venu_core::notch::theme::Rgba;
+use venu_core::platform::{
+    Brush, FontWeight, ImageData, ImageId, PathCmd, Point, Renderer2D, Size, StrokeStyle,
+    TextAlign, TextStyle, TextVAlign,
+};
+
+const PLUS_JAKARTA_SANS: &[u8] = include_bytes!("../assets/fonts/PlusJakartaSans.ttf");
+const NOTO_DEVANAGARI: &[u8] = include_bytes!("../assets/fonts/NotoSansDevanagari.ttf");
+
+/// Default font family name loaded from bundled PlusJakartaSans.ttf.
+const DEFAULT_FONT_FAMILY: &str = "Plus Jakarta Sans";
+
+/// `tiny-skia` + `cosmic-text` implementation of [`Renderer2D`].
+pub struct LinuxRenderer {
+    pixmap: Pixmap,
+    scale: f32,
+    user_transform: Transform,
+    clip_stack: Vec<Mask>,
+    layer_stack: Vec<(Pixmap, f32)>,
+    images: HashMap<ImageId, Pixmap>,
+    font_system: FontSystem,
+    swash_cache: SwashCache,
+}
+
+impl Default for LinuxRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LinuxRenderer {
+    pub fn new() -> Self {
+        let mut font_system = FontSystem::new();
+        font_system
+            .db_mut()
+            .load_font_data(PLUS_JAKARTA_SANS.to_vec());
+        font_system
+            .db_mut()
+            .load_font_data(NOTO_DEVANAGARI.to_vec());
+
+        Self {
+            pixmap: Pixmap::new(1, 1).expect("1x1 pixmap"),
+            scale: 1.0,
+            user_transform: Transform::identity(),
+            clip_stack: Vec::new(),
+            layer_stack: Vec::new(),
+            images: HashMap::new(),
+            font_system,
+            swash_cache: SwashCache::new(),
+        }
+    }
+
+    /// Borrow the underlying `tiny-skia` pixmap (premultiplied RGBA8).
+    pub fn pixmap(&self) -> &Pixmap {
+        &self.pixmap
+    }
+
+    /// Mutably borrow the underlying `tiny-skia` pixmap (premultiplied RGBA8).
+    pub fn pixmap_mut(&mut self) -> &mut Pixmap {
+        &mut self.pixmap
+    }
+
+    pub(crate) fn font_system_and_cache(&mut self) -> (&mut FontSystem, &mut SwashCache) {
+        (&mut self.font_system, &mut self.swash_cache)
+    }
+
+    pub(crate) fn shape_text_buffer(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        max_width: f32,
+    ) -> Buffer {
+        self.build_text_buffer(text, style, max_width)
+    }
+
+    pub(crate) fn get_image(&self, id: ImageId) -> Option<&Pixmap> {
+        self.images.get(&id)
+    }
+
+    /// Export the framebuffer as little-endian `ARGB8888` bytes (`[B, G, R, A]`
+    /// premultiplied) suitable for Wayland `wl_shm`.
+    pub fn pixels_argb8888(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.pixmap.data().len()];
+        self.write_argb8888(&mut out);
+        out
+    }
+
+    /// Write the framebuffer as little-endian `ARGB8888` bytes (`[B, G, R, A]`
+    /// premultiplied) into `dst` without allocating.
+    pub fn write_argb8888(&self, dst: &mut [u8]) {
+        let src = self.pixmap.data();
+        let len = src.len().min(dst.len());
+        for (d, s) in dst[..len].chunks_exact_mut(4).zip(src[..len].chunks_exact(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+    }
+
+    /// Save the current framebuffer as a straight-alpha RGBA PNG file.
+    pub fn save_png<P: AsRef<FsPath>>(&self, path: P) -> Result<(), String> {
+        let w = self.pixmap.width();
+        let h = self.pixmap.height();
+        let src = self.pixmap.data();
+        let mut straight = Vec::with_capacity(src.len());
+        for px in src.chunks_exact(4) {
+            let a = px[3];
+            if a == 0 {
+                straight.extend_from_slice(&[0, 0, 0, 0]);
+            } else if a == 255 {
+                straight.extend_from_slice(px);
+            } else {
+                let af = a as f32 / 255.0;
+                straight.push(((px[0] as f32 / af).round()).min(255.0) as u8);
+                straight.push(((px[1] as f32 / af).round()).min(255.0) as u8);
+                straight.push(((px[2] as f32 / af).round()).min(255.0) as u8);
+                straight.push(a);
+            }
+        }
+        let img = image::RgbaImage::from_raw(w, h, straight)
+            .ok_or_else(|| "failed to construct RgbaImage".to_string())?;
+        img.save(path).map_err(|e| format!("save_png failed: {e}"))
+    }
+
+    fn effective_transform(&self) -> Transform {
+        Transform::from_scale(self.scale, self.scale).pre_concat(self.user_transform)
+    }
+
+    fn push_mask_intersect(&mut self, mut mask: Mask) {
+        if let Some(prev) = self.clip_stack.last() {
+            for (dst, src) in mask.data_mut().iter_mut().zip(prev.data().iter()) {
+                *dst = ((*dst as u16 * *src as u16) / 255) as u8;
+            }
+        }
+        self.clip_stack.push(mask);
+    }
+
+    fn fill_tiny_path(&mut self, path: &Path, brush: &Brush) {
+        let paint = brush_to_paint(brush);
+        let transform = self.effective_transform();
+        let clip = self.clip_stack.last();
+        self.pixmap
+            .fill_path(path, &paint, FillRule::Winding, transform, clip);
+    }
+
+    fn stroke_tiny_path(&mut self, path: &Path, style: StrokeStyle, brush: &Brush) {
+        if style.width <= 0.0 {
+            return;
+        }
+        let paint = brush_to_paint(brush);
+        let stroke = Stroke {
+            width: style.width,
+            miter_limit: 4.0,
+            line_cap: if style.round_cap {
+                LineCap::Round
+            } else {
+                LineCap::Butt
+            },
+            line_join: if style.round_join {
+                LineJoin::Round
+            } else {
+                LineJoin::Miter
+            },
+            dash: None,
+        };
+        let transform = self.effective_transform();
+        let clip = self.clip_stack.last();
+        self.pixmap
+            .stroke_path(path, &paint, &stroke, transform, clip);
+    }
+
+    fn build_text_buffer(&mut self, text: &str, style: &TextStyle, max_width: f32) -> Buffer {
+        let font_size = style.size.max(1.0);
+        let line_height = (font_size * 1.25).max(1.0);
+        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_size, line_height));
+
+        let width_opt = if max_width.is_finite() && max_width > 0.0 {
+            Some(max_width)
+        } else {
+            None
+        };
+        buffer.set_size(&mut self.font_system, width_opt, None);
+        buffer.set_wrap(
+            &mut self.font_system,
+            if style.wrap {
+                Wrap::WordOrGlyph
+            } else {
+                Wrap::None
+            },
+        );
+
+        let family_name = style
+            .family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_FONT_FAMILY);
+
+        let weight = match style.weight {
+            FontWeight::Normal => Weight::NORMAL,
+            FontWeight::Medium => Weight::MEDIUM,
+            FontWeight::SemiBold => Weight::SEMIBOLD,
+            FontWeight::Bold => Weight::BOLD,
+        };
+
+        let attrs = Attrs::new()
+            .family(Family::Name(family_name))
+            .weight(weight)
+            .style(if style.italic {
+                Style::Italic
+            } else {
+                Style::Normal
+            });
+
+        let align = match style.align {
+            TextAlign::Left => Align::Left,
+            TextAlign::Center => Align::Center,
+            TextAlign::Right => Align::Right,
+        };
+
+        let display_text = if style.ellipsis && !style.wrap && max_width.is_finite() && max_width > 0.0 {
+            self.truncate_with_ellipsis(text, font_size, line_height, attrs, max_width)
+        } else {
+            text.to_string()
+        };
+
+        buffer.set_text(
+            &mut self.font_system,
+            &display_text,
+            attrs,
+            Shaping::Advanced,
+        );
+        for line in buffer.lines.iter_mut() {
+            line.set_align(Some(align));
+        }
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        buffer
+    }
+
+    fn truncate_with_ellipsis(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        line_height: f32,
+        attrs: Attrs<'_>,
+        max_width: f32,
+    ) -> String {
+        let full_w = self.measure_unwrapped_width(text, font_size, line_height, attrs);
+        if full_w <= max_width {
+            return text.to_string();
+        }
+
+        let ellipsis = "...";
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        let mut lo = 0usize;
+        let mut hi = chars.len();
+        let mut best = String::new();
+
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let end_byte = if mid == chars.len() {
+                text.len()
+            } else {
+                chars[mid].0
+            };
+            let candidate = format!("{}{}", &text[..end_byte], ellipsis);
+            let w = self.measure_unwrapped_width(&candidate, font_size, line_height, attrs);
+            if w <= max_width {
+                best = candidate;
+                lo = mid + 1;
+            } else if mid == 0 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+
+        best
+    }
+
+    fn measure_unwrapped_width(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        line_height: f32,
+        attrs: Attrs<'_>,
+    ) -> f32 {
+        let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_size, line_height));
+        buffer.set_size(&mut self.font_system, None, None);
+        buffer.set_wrap(&mut self.font_system, Wrap::None);
+        buffer.set_text(&mut self.font_system, text, attrs, Shaping::Advanced);
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        buffer
+            .layout_runs()
+            .map(|r| r.line_w)
+            .fold(0.0f32, f32::max)
+    }
+}
+
+impl Renderer2D for LinuxRenderer {
+    fn begin_frame(&mut self, width: u32, height: u32, scale: f32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.pixmap.width() != w || self.pixmap.height() != h {
+            self.pixmap = Pixmap::new(w, h).expect("create framebuffer pixmap");
+        }
+        self.scale = if scale > 0.0 && scale.is_finite() {
+            scale
+        } else {
+            1.0
+        };
+        self.user_transform = Transform::identity();
+        self.clip_stack.clear();
+        self.layer_stack.clear();
+    }
+
+    fn clear(&mut self, color: Rgba) {
+        self.pixmap.fill(rgba_to_color(color));
+    }
+
+    fn fill_rect(&mut self, rect: Rect, brush: &Brush) {
+        if let Some(sk_rect) = to_skia_rect(rect) {
+            let path = PathBuilder::from_rect(sk_rect);
+            self.fill_tiny_path(&path, brush);
+        }
+    }
+
+    fn stroke_rect(&mut self, rect: Rect, stroke: StrokeStyle, brush: &Brush) {
+        if let Some(sk_rect) = to_skia_rect(rect) {
+            let path = PathBuilder::from_rect(sk_rect);
+            self.stroke_tiny_path(&path, stroke, brush);
+        }
+    }
+
+    fn fill_rounded_rect(&mut self, rect: Rect, radius: f32, brush: &Brush) {
+        if let Some(path) = rounded_rect_path(rect, radius) {
+            self.fill_tiny_path(&path, brush);
+        }
+    }
+
+    fn stroke_rounded_rect(&mut self, rect: Rect, radius: f32, stroke: StrokeStyle, brush: &Brush) {
+        if let Some(path) = rounded_rect_path(rect, radius) {
+            self.stroke_tiny_path(&path, stroke, brush);
+        }
+    }
+
+    fn fill_ellipse(&mut self, cx: f32, cy: f32, rx: f32, ry: f32, brush: &Brush) {
+        if let Some(path) = ellipse_path(cx, cy, rx, ry) {
+            self.fill_tiny_path(&path, brush);
+        }
+    }
+
+    fn stroke_ellipse(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
+        stroke: StrokeStyle,
+        brush: &Brush,
+    ) {
+        if let Some(path) = ellipse_path(cx, cy, rx, ry) {
+            self.stroke_tiny_path(&path, stroke, brush);
+        }
+    }
+
+    fn draw_line(&mut self, a: Point, b: Point, stroke: StrokeStyle, brush: &Brush) {
+        let mut pb = PathBuilder::new();
+        pb.move_to(a.x, a.y);
+        pb.line_to(b.x, b.y);
+        if let Some(path) = pb.finish() {
+            self.stroke_tiny_path(&path, stroke, brush);
+        }
+    }
+
+    fn fill_path(&mut self, path: &[PathCmd], brush: &Brush) {
+        if let Some(sk_path) = cmds_to_path(path) {
+            self.fill_tiny_path(&sk_path, brush);
+        }
+    }
+
+    fn stroke_path(&mut self, path: &[PathCmd], stroke: StrokeStyle, brush: &Brush) {
+        if let Some(sk_path) = cmds_to_path(path) {
+            self.stroke_tiny_path(&sk_path, stroke, brush);
+        }
+    }
+
+    fn upload_image(&mut self, id: ImageId, data: &ImageData) {
+        if data.width == 0 || data.height == 0 {
+            return;
+        }
+        let expected = (data.width as usize) * (data.height as usize) * 4;
+        if data.rgba.len() < expected {
+            return;
+        }
+        let Some(mut pixmap) = Pixmap::new(data.width, data.height) else {
+            return;
+        };
+        for (dst, src) in pixmap
+            .data_mut()
+            .chunks_exact_mut(4)
+            .zip(data.rgba[..expected].chunks_exact(4))
+        {
+            let a = src[3] as f32 / 255.0;
+            dst[0] = (src[0] as f32 * a).round().min(255.0) as u8;
+            dst[1] = (src[1] as f32 * a).round().min(255.0) as u8;
+            dst[2] = (src[2] as f32 * a).round().min(255.0) as u8;
+            dst[3] = src[3];
+        }
+        self.images.insert(id, pixmap);
+    }
+
+    fn evict_image(&mut self, id: ImageId) {
+        self.images.remove(&id);
+    }
+
+    fn draw_image(&mut self, id: ImageId, dst: Rect, corner_radius: f32, opacity: f32) {
+        let Some(src) = self.images.get(&id) else {
+            return;
+        };
+        let w = dst.width();
+        let h = dst.height();
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let Some(path) = rounded_rect_path(dst, corner_radius) else {
+            return;
+        };
+        let sx = w / src.width() as f32;
+        let sy = h / src.height() as f32;
+        let pattern_transform = Transform::from_scale(sx, sy).post_translate(dst.left, dst.top);
+        let paint = Paint {
+            shader: Pattern::new(
+                src.as_ref(),
+                SpreadMode::Pad,
+                FilterQuality::Bilinear,
+                opacity.clamp(0.0, 1.0),
+                pattern_transform,
+            ),
+            blend_mode: BlendMode::SourceOver,
+            anti_alias: true,
+            force_hq_pipeline: false,
+        };
+        let transform = self.effective_transform();
+        let clip = self.clip_stack.last();
+        self.pixmap
+            .fill_path(&path, &paint, FillRule::Winding, transform, clip);
+    }
+
+    fn push_clip_rect(&mut self, rect: Rect) {
+        let mut mask = Mask::new(self.pixmap.width(), self.pixmap.height())
+            .expect("create clip mask");
+        if let Some(sk_rect) = to_skia_rect(rect) {
+            let path = PathBuilder::from_rect(sk_rect);
+            mask.fill_path(&path, FillRule::Winding, true, self.effective_transform());
+        }
+        self.push_mask_intersect(mask);
+    }
+
+    fn pop_clip_rect(&mut self) {
+        self.clip_stack.pop();
+    }
+
+    fn push_clip_path(&mut self, path: &[PathCmd]) {
+        let mut mask = Mask::new(self.pixmap.width(), self.pixmap.height())
+            .expect("create clip mask");
+        if let Some(sk_path) = cmds_to_path(path) {
+            mask.fill_path(&sk_path, FillRule::Winding, true, self.effective_transform());
+        }
+        self.push_mask_intersect(mask);
+    }
+
+    fn pop_clip_path(&mut self) {
+        self.clip_stack.pop();
+    }
+
+    fn push_opacity(&mut self, alpha: f32) {
+        let w = self.pixmap.width();
+        let h = self.pixmap.height();
+        let fresh = Pixmap::new(w, h).expect("create opacity layer pixmap");
+        let parent = std::mem::replace(&mut self.pixmap, fresh);
+        self.layer_stack.push((parent, alpha.clamp(0.0, 1.0)));
+    }
+
+    fn pop_opacity(&mut self) {
+        if let Some((parent, alpha)) = self.layer_stack.pop() {
+            let layer = std::mem::replace(&mut self.pixmap, parent);
+            let paint = PixmapPaint {
+                opacity: alpha,
+                blend_mode: BlendMode::SourceOver,
+                quality: FilterQuality::Nearest,
+            };
+            self.pixmap
+                .draw_pixmap(0, 0, layer.as_ref(), &paint, Transform::identity(), None);
+        }
+    }
+
+    fn set_transform(&mut self, matrix: [f32; 6]) {
+        self.user_transform = Transform::from_row(
+            matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5],
+        );
+    }
+
+    fn reset_transform(&mut self) {
+        self.user_transform = Transform::identity();
+    }
+
+    fn measure_text(&mut self, text: &str, style: &TextStyle, max_width: f32) -> Size {
+        let buffer = self.build_text_buffer(text, style, max_width);
+        let mut width = 0.0f32;
+        let mut line_count = 0usize;
+        for run in buffer.layout_runs() {
+            width = width.max(run.line_w);
+            line_count += 1;
+        }
+        let line_height = buffer.metrics().line_height;
+        let height = if line_count == 0 {
+            0.0
+        } else {
+            line_count as f32 * line_height
+        };
+        Size::new(width, height)
+    }
+
+    fn draw_text(&mut self, text: &str, style: &TextStyle, rect: Rect, color: Rgba) {
+        let rect_w = rect.width();
+        let rect_h = rect.height();
+        if rect_w <= 0.0 || rect_h <= 0.0 || text.is_empty() || color[3] <= 0.0 {
+            return;
+        }
+
+        let buffer = self.build_text_buffer(text, style, rect_w);
+        let line_count = buffer.layout_runs().count();
+        if line_count == 0 {
+            return;
+        }
+        let total_h = line_count as f32 * buffer.metrics().line_height;
+        let y_offset = match style.valign {
+            TextVAlign::Top => 0.0,
+            TextVAlign::Center => ((rect_h - total_h) * 0.5).max(0.0),
+            TextVAlign::Bottom => (rect_h - total_h).max(0.0),
+        };
+
+        let transform = self.effective_transform();
+        let origin_x = rect.left * transform.sx + transform.tx;
+        let origin_y = (rect.top + y_offset) * transform.sy + transform.ty;
+
+        let fb_w = self.pixmap.width() as i32;
+        let fb_h = self.pixmap.height() as i32;
+
+        let cr = (color[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+        let cg = (color[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+        let cb = (color[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+        let ca = color[3].clamp(0.0, 1.0);
+
+        for run in buffer.layout_runs() {
+            for glyph in run.glyphs.iter() {
+                let physical = glyph.physical((origin_x, origin_y), self.scale);
+                let Some(image) = self
+                    .swash_cache
+                    .get_image(&mut self.font_system, physical.cache_key)
+                else {
+                    continue;
+                };
+
+                let gx = physical.x + image.placement.left;
+                let gy = physical.y + (run.line_y * self.scale).round() as i32 - image.placement.top;
+                let gw = image.placement.width as i32;
+                let gh = image.placement.height as i32;
+
+                for iy in 0..gh {
+                    let py = gy + iy;
+                    if py < 0 || py >= fb_h {
+                        continue;
+                    }
+                    for ix in 0..gw {
+                        let px = gx + ix;
+                        if px < 0 || px >= fb_w {
+                            continue;
+                        }
+                        let clip_alpha = if let Some(mask) = self.clip_stack.last() {
+                            let idx = (py as usize) * (fb_w as usize) + (px as usize);
+                            mask.data()[idx] as f32 / 255.0
+                        } else {
+                            1.0
+                        };
+                        if clip_alpha <= 0.0 {
+                            continue;
+                        }
+
+                        let pidx = ((py as usize) * (fb_w as usize) + (px as usize)) * 4;
+                        let gidx = (iy as usize) * (gw as usize) + (ix as usize);
+
+                        match image.content {
+                            SwashContent::Mask => {
+                                let cov = image.data[gidx] as f32 / 255.0;
+                                let a = cov * ca * clip_alpha;
+                                if a > 0.0 {
+                                    blend_premul(
+                                        &mut self.pixmap.data_mut()[pidx..pidx + 4],
+                                        cr,
+                                        cg,
+                                        cb,
+                                        a,
+                                    );
+                                }
+                            }
+                            SwashContent::SubpixelMask => {
+                                let sidx = gidx * 3;
+                                let cov = (image.data[sidx] as u16
+                                    + image.data[sidx + 1] as u16
+                                    + image.data[sidx + 2] as u16)
+                                    as f32
+                                    / (3.0 * 255.0);
+                                let a = cov * ca * clip_alpha;
+                                if a > 0.0 {
+                                    blend_premul(
+                                        &mut self.pixmap.data_mut()[pidx..pidx + 4],
+                                        cr,
+                                        cg,
+                                        cb,
+                                        a,
+                                    );
+                                }
+                            }
+                            SwashContent::Color => {
+                                let sidx = gidx * 4;
+                                let sr = image.data[sidx];
+                                let sg = image.data[sidx + 1];
+                                let sb = image.data[sidx + 2];
+                                let sa = (image.data[sidx + 3] as f32 / 255.0) * ca * clip_alpha;
+                                if sa > 0.0 {
+                                    blend_premul(
+                                        &mut self.pixmap.data_mut()[pidx..pidx + 4],
+                                        sr,
+                                        sg,
+                                        sb,
+                                        sa,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn end_frame(&mut self) {
+        while !self.layer_stack.is_empty() {
+            self.pop_opacity();
+        }
+        self.clip_stack.clear();
+    }
+}
+
+pub(crate) fn blend_premul(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: f32) {
+    let inv = 1.0 - sa;
+    let r = (sr as f32 * sa + dst[0] as f32 * inv).round().min(255.0) as u8;
+    let g = (sg as f32 * sa + dst[1] as f32 * inv).round().min(255.0) as u8;
+    let b = (sb as f32 * sa + dst[2] as f32 * inv).round().min(255.0) as u8;
+    let a = (255.0 * sa + dst[3] as f32 * inv).round().min(255.0) as u8;
+    dst[0] = r;
+    dst[1] = g;
+    dst[2] = b;
+    dst[3] = a;
+}
+
+fn rgba_to_color(c: Rgba) -> Color {
+    Color::from_rgba(
+        c[0].clamp(0.0, 1.0),
+        c[1].clamp(0.0, 1.0),
+        c[2].clamp(0.0, 1.0),
+        c[3].clamp(0.0, 1.0),
+    )
+    .unwrap_or(Color::TRANSPARENT)
+}
+
+fn brush_to_paint(brush: &Brush) -> Paint<'static> {
+    let shader = match brush {
+        Brush::Solid(c) => Shader::SolidColor(rgba_to_color(*c)),
+        Brush::LinearGradient { start, end, stops } => {
+            if stops.is_empty() {
+                Shader::SolidColor(Color::TRANSPARENT)
+            } else if stops.len() == 1 {
+                Shader::SolidColor(rgba_to_color(stops[0].1))
+            } else {
+                let sk_stops: Vec<GradientStop> = stops
+                    .iter()
+                    .map(|(pos, c)| GradientStop::new(pos.clamp(0.0, 1.0), rgba_to_color(*c)))
+                    .collect();
+                LinearGradient::new(
+                    SkiaPoint::from_xy(start.x, start.y),
+                    SkiaPoint::from_xy(end.x, end.y),
+                    sk_stops,
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                )
+                .unwrap_or(Shader::SolidColor(rgba_to_color(stops[0].1)))
+            }
+        }
+        Brush::RadialGradient {
+            center,
+            radius,
+            stops,
+        } => {
+            if stops.is_empty() {
+                Shader::SolidColor(Color::TRANSPARENT)
+            } else if stops.len() == 1 {
+                Shader::SolidColor(rgba_to_color(stops[0].1))
+            } else {
+                let sk_stops: Vec<GradientStop> = stops
+                    .iter()
+                    .map(|(pos, c)| GradientStop::new(pos.clamp(0.0, 1.0), rgba_to_color(*c)))
+                    .collect();
+                let c = SkiaPoint::from_xy(center.x, center.y);
+                RadialGradient::new(
+                    c,
+                    c,
+                    radius.max(0.001),
+                    sk_stops,
+                    SpreadMode::Pad,
+                    Transform::identity(),
+                )
+                .unwrap_or(Shader::SolidColor(rgba_to_color(stops[0].1)))
+            }
+        }
+    };
+
+    Paint {
+        shader,
+        blend_mode: BlendMode::SourceOver,
+        anti_alias: true,
+        force_hq_pipeline: false,
+    }
+}
+
+fn to_skia_rect(rect: Rect) -> Option<SkiaRect> {
+    let w = rect.width();
+    let h = rect.height();
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    SkiaRect::from_xywh(rect.left, rect.top, w, h)
+}
+
+pub(crate) fn rounded_rect_path(rect: Rect, radius: f32) -> Option<Path> {
+    let w = rect.width();
+    let h = rect.height();
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = radius.max(0.0).min(w * 0.5).min(h * 0.5);
+    if r <= 0.0 {
+        return Some(PathBuilder::from_rect(SkiaRect::from_xywh(
+            rect.left, rect.top, w, h,
+        )?));
+    }
+    let k = 0.552_284_8 * r;
+    let (l, t, right, b) = (rect.left, rect.top, rect.right, rect.bottom);
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(l + r, t);
+    pb.line_to(right - r, t);
+    pb.cubic_to(right - r + k, t, right, t + r - k, right, t + r);
+    pb.line_to(right, b - r);
+    pb.cubic_to(right, b - r + k, right - r + k, b, right - r, b);
+    pb.line_to(l + r, b);
+    pb.cubic_to(l + r - k, b, l, b - r + k, l, b - r);
+    pb.line_to(l, t + r);
+    pb.cubic_to(l, t + r - k, l + r - k, t, l + r, t);
+    pb.close();
+    pb.finish()
+}
+
+fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<Path> {
+    if rx <= 0.0 || ry <= 0.0 {
+        return None;
+    }
+    let rect = SkiaRect::from_xywh(cx - rx, cy - ry, rx * 2.0, ry * 2.0)?;
+    PathBuilder::from_oval(rect)
+}
+
+fn cmds_to_path(cmds: &[PathCmd]) -> Option<Path> {
+    if cmds.is_empty() {
+        return None;
+    }
+    let mut pb = PathBuilder::new();
+    for cmd in cmds {
+        match *cmd {
+            PathCmd::MoveTo(x, y) => pb.move_to(x, y),
+            PathCmd::LineTo(x, y) => pb.line_to(x, y),
+            PathCmd::QuadTo(cx, cy, x, y) => pb.quad_to(cx, cy, x, y),
+            PathCmd::CubicTo(c1x, c1y, c2x, c2y, x, y) => pb.cubic_to(c1x, c1y, c2x, c2y, x, y),
+            PathCmd::Close => pb.close(),
+        }
+    }
+    pb.finish()
+}

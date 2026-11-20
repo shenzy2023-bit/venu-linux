@@ -1,0 +1,12 @@
+[package]
+name = "venu-core"
+version = "0.6.1"
+edition = "2021"
+license = "MIT"
+description = "Platform-independent core logic, math, state, and config for Venu."
+
+[dependencies]
+dirs = "5.0"
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

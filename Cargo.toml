@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/venu-core",
+    "crates/venu-platform-win",
+    "crates/venu-platform-linux",
+    "crates/venu",
+]
