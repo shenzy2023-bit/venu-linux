@@ -9,7 +9,9 @@ use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use eframe::egui::{self, Color32, ColorImage, Mesh, Pos2, Rect, Sense, Shape, TextureHandle, Vec2};
+use eframe::egui::{
+    self, Color32, ColorImage, Mesh, Pos2, Rect, Sense, Shape, TextureHandle, Vec2,
+};
 
 use venu_core::config::{AppConfig, SlideKind};
 use venu_core::notch::geom::NotchShape;
@@ -64,7 +66,14 @@ thread_local! {
     static CACHE: RefCell<PreviewCache> = RefCell::new(PreviewCache::new());
 }
 
-fn config_preview_key(cfg: &AppConfig, mode: Mode, content: Content, w: u32, h: u32, scale: f32) -> u64 {
+fn config_preview_key(
+    cfg: &AppConfig,
+    mode: Mode,
+    content: Content,
+    w: u32,
+    h: u32,
+    scale: f32,
+) -> u64 {
     let mut hasher = DefaultHasher::new();
     mode.hash(&mut hasher);
     content.hash(&mut hasher);
@@ -92,7 +101,16 @@ pub fn show(ui: &mut egui::Ui, cfg: &AppConfig, mode: Mode, content: Content) {
     let tex_id = CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
         if cache.last_key != key || cache.last_size != [win_w, win_h] || cache.texture.is_none() {
-            render_preview_frame(&mut cache, cfg, mode, content, frame.size(), win_w, win_h, scale);
+            render_preview_frame(
+                &mut cache,
+                cfg,
+                mode,
+                content,
+                frame.size(),
+                win_w,
+                win_h,
+                scale,
+            );
             let pixmap = cache.renderer.pixmap();
             let image = ColorImage::from_rgba_premultiplied(
                 [pixmap.width() as usize, pixmap.height() as usize],
@@ -203,7 +221,9 @@ fn render_preview_frame(
     } else {
         (None, None)
     };
-    let text_width = cache.painter.marquee_text_width(&mut cache.renderer, &preview_cfg);
+    let text_width = cache
+        .painter
+        .marquee_text_width(&mut cache.renderer, &preview_cfg);
     let segment_width = |kind: SlideKind| match kind {
         SlideKind::Marquee => layout::text_segment_width(text_width),
         other => layout::segment_width(other),

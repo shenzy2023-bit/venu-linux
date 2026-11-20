@@ -86,7 +86,13 @@ fn smoke_render_notch_and_save_png() {
         StrokeStyle::new(1.0),
         &Brush::Solid([1.0, 1.0, 1.0, 0.18]),
     );
-    r.fill_ellipse(222.0, 74.0, 4.0, 4.0, &Brush::Solid([0.30, 0.88, 0.50, 1.0]));
+    r.fill_ellipse(
+        222.0,
+        74.0,
+        4.0,
+        4.0,
+        &Brush::Solid([0.30, 0.88, 0.50, 1.0]),
+    );
 
     // Clipped text with ellipsis.
     let text_rect = Rect::new(208.0, 24.0, 496.0, 52.0);
@@ -122,7 +128,10 @@ fn smoke_render_notch_and_save_png() {
 
     // Center of notch (below text/pill) should be near-black notch fill.
     let center = pixel_at(&r, 380, 96);
-    assert!(center[0] <= 12 && center[1] <= 12 && center[2] <= 14, "center={center:?}");
+    assert!(
+        center[0] <= 12 && center[1] <= 12 && center[2] <= 14,
+        "center={center:?}"
+    );
 
     // Center of uploaded image should be bright coral.
     let img_px = pixel_at(&r, 168, 48);
@@ -159,7 +168,10 @@ fn clip_rect_restricts_drawing() {
     r.clear([0.0, 0.0, 0.0, 1.0]);
 
     r.push_clip_rect(Rect::new(20.0, 20.0, 50.0, 50.0));
-    r.fill_rect(Rect::new(0.0, 0.0, 100.0, 100.0), &Brush::Solid([1.0, 0.0, 0.0, 1.0]));
+    r.fill_rect(
+        Rect::new(0.0, 0.0, 100.0, 100.0),
+        &Brush::Solid([1.0, 0.0, 0.0, 1.0]),
+    );
     r.pop_clip_rect();
     r.end_frame();
 
@@ -175,8 +187,14 @@ fn opacity_layer_modulates_overlapping_shapes() {
     r.clear([0.0, 0.0, 0.0, 1.0]);
 
     r.push_opacity(0.5);
-    r.fill_rect(Rect::new(0.0, 0.0, 64.0, 64.0), &Brush::Solid([1.0, 0.0, 0.0, 1.0]));
-    r.fill_rect(Rect::new(0.0, 0.0, 64.0, 64.0), &Brush::Solid([0.0, 1.0, 0.0, 1.0]));
+    r.fill_rect(
+        Rect::new(0.0, 0.0, 64.0, 64.0),
+        &Brush::Solid([1.0, 0.0, 0.0, 1.0]),
+    );
+    r.fill_rect(
+        Rect::new(0.0, 0.0, 64.0, 64.0),
+        &Brush::Solid([0.0, 1.0, 0.0, 1.0]),
+    );
     r.pop_opacity();
     r.end_frame();
 
@@ -193,9 +211,15 @@ fn transform_translates_and_resets() {
     r.clear([0.0, 0.0, 0.0, 1.0]);
 
     r.set_transform([1.0, 0.0, 0.0, 1.0, 40.0, 20.0]);
-    r.fill_rect(Rect::new(0.0, 0.0, 20.0, 20.0), &Brush::Solid([0.0, 0.0, 1.0, 1.0]));
+    r.fill_rect(
+        Rect::new(0.0, 0.0, 20.0, 20.0),
+        &Brush::Solid([0.0, 0.0, 1.0, 1.0]),
+    );
     r.reset_transform();
-    r.fill_rect(Rect::new(0.0, 0.0, 10.0, 10.0), &Brush::Solid([1.0, 1.0, 0.0, 1.0]));
+    r.fill_rect(
+        Rect::new(0.0, 0.0, 10.0, 10.0),
+        &Brush::Solid([1.0, 1.0, 0.0, 1.0]),
+    );
     r.end_frame();
 
     assert_eq!(pixel_at(&r, 50, 30), [0, 0, 255, 255]);
@@ -294,12 +318,33 @@ fn hidpi_scales_1_25_1_5_2_0_render_unclipped_notch() {
             &scene,
             &inputs,
         );
-        assert_eq!((renderer.pixmap().width(), renderer.pixmap().height()), (phys_w, phys_h));
-        let center = pixel_at(&renderer, (320.0 * scale).round() as u32, (20.0 * scale).round() as u32);
-        assert!(center[3] > 200 && center[0] < 40 && center[1] < 40 && center[2] < 40, "scale={scale}, center={center:?}");
-        let outside = pixel_at(&renderer, (10.0 * scale).round() as u32, (10.0 * scale).round() as u32);
+        assert_eq!(
+            (renderer.pixmap().width(), renderer.pixmap().height()),
+            (phys_w, phys_h)
+        );
+        let center = pixel_at(
+            &renderer,
+            (320.0 * scale).round() as u32,
+            (20.0 * scale).round() as u32,
+        );
+        assert!(
+            center[3] > 200 && center[0] < 40 && center[1] < 40 && center[2] < 40,
+            "scale={scale}, center={center:?}"
+        );
+        let outside = pixel_at(
+            &renderer,
+            (10.0 * scale).round() as u32,
+            (10.0 * scale).round() as u32,
+        );
         assert_eq!(outside, [0, 0, 0, 0], "scale={scale}, outside={outside:?}");
-        let count = renderer.pixmap().data().chunks_exact(4).filter(|px| px[3] > 0).count();
+        let count = renderer
+            .pixmap()
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .count();
         counts.push((scale, count));
     }
 

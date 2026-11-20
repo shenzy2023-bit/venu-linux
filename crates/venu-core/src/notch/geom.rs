@@ -222,16 +222,16 @@ impl NotchShape {
 
     /// Convert the closed notch silhouette into [`PathCmd`] commands for [`crate::platform::Renderer2D`].
     pub fn to_path_cmds(&self) -> Vec<PathCmd> {
-        self.to_rim_path_cmds(true)
+        self.rim_path_cmds(true)
     }
 
     /// Convert the notch rim into [`PathCmd`] commands, closing the top edge only
     /// when the panel is floating (`!self.fused()`).
     pub fn to_edge_path_cmds(&self) -> Vec<PathCmd> {
-        self.to_rim_path_cmds(!self.fused())
+        self.rim_path_cmds(!self.fused())
     }
 
-    fn to_rim_path_cmds(&self, closed: bool) -> Vec<PathCmd> {
+    fn rim_path_cmds(&self, closed: bool) -> Vec<PathCmd> {
         let rim = self.rim();
         let mut cmds = Vec::with_capacity(9);
         cmds.push(PathCmd::MoveTo(rim.start.0, rim.start.1));
@@ -274,6 +274,74 @@ fn cubic_at(p0: Point, p1: Point, p2: Point, p3: Point, t: f32) -> Point {
         a * p0.0 + b * p1.0 + c * p2.0 + d * p3.0,
         a * p0.1 + b * p1.1 + c * p2.1 + d * p3.1,
     )
+}
+
+const SCANLINE_SAMPLES: usize = 32;
+
+/// Approximate a [`NotchShape`] as merged `(x, y, width, height)` integer
+/// rectangles for Wayland `wl_region` (input and blur regions) or hit regions.
+pub fn shape_scanline_rects(shape: &NotchShape) -> Vec<(i32, i32, i32, i32)> {
+    if shape.width() <= 0.0 || shape.height() <= 0.0 {
+        return Vec::new();
+    }
+    let rim = shape.rim();
+    let mut poly = Vec::with_capacity(2 + rim.segments.len() * SCANLINE_SAMPLES);
+    poly.push(rim.start);
+    let mut from = rim.start;
+    for segment in rim.segments {
+        match segment {
+            Segment::Line(to) => {
+                poly.push(to);
+                from = to;
+            }
+            Segment::Cubic(c1, c2, to) => {
+                for i in 1..=SCANLINE_SAMPLES {
+                    let t = i as f32 / SCANLINE_SAMPLES as f32;
+                    poly.push(cubic_at(from, c1, c2, to, t));
+                }
+                from = to;
+            }
+        }
+    }
+    poly.push(rim.start);
+
+    let y_start = shape.top.floor() as i32;
+    let y_end = shape.bottom.ceil() as i32;
+    let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+
+    for y in y_start..y_end {
+        let ys = y as f32 + 0.5;
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+
+        for w in poly.windows(2) {
+            let (x0, y0) = w[0];
+            let (x1, y1) = w[1];
+            if (y0 <= ys && y1 > ys) || (y1 <= ys && y0 > ys) {
+                let t = (ys - y0) / (y1 - y0);
+                let x = x0 + t * (x1 - x0);
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+            }
+        }
+
+        if min_x.is_finite() && max_x.is_finite() && max_x > min_x {
+            let x0 = min_x.floor() as i32;
+            let x1 = max_x.ceil() as i32;
+            let w = x1 - x0;
+            if w > 0 {
+                if let Some(last) = rects.last_mut() {
+                    if last.0 == x0 && last.2 == w && last.1 + last.3 == y {
+                        last.3 += 1;
+                        continue;
+                    }
+                }
+                rects.push((x0, y, w, 1));
+            }
+        }
+    }
+
+    rects
 }
 
 /// Content rectangle for a slide's body, derived from its panel. Shared by
@@ -567,6 +635,41 @@ mod tests {
         let points = shape.rim_points();
         assert_eq!(points.first(), Some(&(115.0, 0.0)));
         assert_eq!(points.last(), Some(&(285.0, 0.0)));
+    }
+
+    #[test]
+    fn scanline_rects_non_empty_and_inset_smaller() {
+        let shape = NotchShape {
+            left: 116.0,
+            top: 0.0,
+            right: 304.0,
+            bottom: 34.0,
+            radius_top: 0.0,
+            radius_bottom: 17.0,
+            flare: 16.0,
+        };
+        let outer = shape_scanline_rects(&shape);
+        let inner = shape_scanline_rects(&shape.inset(1.0));
+        assert!(!outer.is_empty());
+        assert!(!inner.is_empty());
+
+        let outer_area: i64 = outer.iter().map(|&(_, _, w, h)| (w * h) as i64).sum();
+        let inner_area: i64 = inner.iter().map(|&(_, _, w, h)| (w * h) as i64).sum();
+        assert!(inner_area < outer_area);
+    }
+
+    #[test]
+    fn scanline_rects_empty_on_zero_shape() {
+        let empty = NotchShape {
+            left: 10.0,
+            top: 10.0,
+            right: 10.0,
+            bottom: 10.0,
+            radius_top: 0.0,
+            radius_bottom: 0.0,
+            flare: 0.0,
+        };
+        assert!(shape_scanline_rects(&empty).is_empty());
     }
 }
 

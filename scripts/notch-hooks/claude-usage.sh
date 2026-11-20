@@ -67,6 +67,7 @@ if isinstance(rl, dict):
         rate_7d_resets = sd.get("resets_at")
 
 payload = json.dumps({
+    "provider": "claude",
     "context_used_pct": ctx_pct,
     "cost_usd": cost,
     "rate_5h_pct": rate_5h,

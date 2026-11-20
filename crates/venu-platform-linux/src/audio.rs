@@ -150,7 +150,8 @@ mod tests {
 
     #[test]
     fn parses_pactl_volume_and_mute() {
-        let sample = "Volume: front-left: 42598 /  65% / -11.23 dB,   front-right: 42598 /  65% / -11.23 dB";
+        let sample =
+            "Volume: front-left: 42598 /  65% / -11.23 dB,   front-right: 42598 /  65% / -11.23 dB";
         assert_eq!(parse_pactl_volume(sample), Some(65));
         assert_eq!(parse_pactl_mute("Mute: yes\n"), Some(true));
         assert_eq!(parse_pactl_mute("Mute: no\n"), Some(false));

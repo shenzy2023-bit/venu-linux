@@ -183,12 +183,7 @@ pub fn ease_in(p: f32) -> f32 {
 }
 
 /// Compute opacity, horizontal offset, and scale for a given animation style and phase.
-pub fn draw_params(
-    anim: FlashAnim,
-    phase: FlashPhase,
-    screen_w: f32,
-    block_w: f32,
-) -> DrawParams {
+pub fn draw_params(anim: FlashAnim, phase: FlashPhase, screen_w: f32, block_w: f32) -> DrawParams {
     let full = DrawParams {
         alpha: 1.0,
         offset_x: 0.0,
@@ -360,21 +355,48 @@ mod tests {
         assert!((z_in.alpha - 0.0).abs() < 1e-6);
         assert!((z_in.scale - 0.55).abs() < 1e-6);
         let z_hold = draw_params(FlashAnim::ZoomCenter, FlashPhase::Hold, 1920.0, 400.0);
-        assert_eq!(z_hold, DrawParams { alpha: 1.0, offset_x: 0.0, scale: 1.0 });
+        assert_eq!(
+            z_hold,
+            DrawParams {
+                alpha: 1.0,
+                offset_x: 0.0,
+                scale: 1.0
+            }
+        );
         let z_out = draw_params(FlashAnim::ZoomCenter, FlashPhase::Out(1.0), 1920.0, 400.0);
         assert!((z_out.alpha - 0.0).abs() < 1e-6);
         assert!((z_out.scale - 0.7).abs() < 1e-6);
 
         // SlideLeftToRight & SlideRightToLeft
         let travel = 1920.0 * 0.5 + 400.0 * 0.5;
-        let sl_in = draw_params(FlashAnim::SlideLeftToRight, FlashPhase::In(0.0), 1920.0, 400.0);
+        let sl_in = draw_params(
+            FlashAnim::SlideLeftToRight,
+            FlashPhase::In(0.0),
+            1920.0,
+            400.0,
+        );
         assert!((sl_in.offset_x + travel).abs() < 1e-3);
-        let sl_out = draw_params(FlashAnim::SlideLeftToRight, FlashPhase::Out(1.0), 1920.0, 400.0);
+        let sl_out = draw_params(
+            FlashAnim::SlideLeftToRight,
+            FlashPhase::Out(1.0),
+            1920.0,
+            400.0,
+        );
         assert!((sl_out.offset_x - travel).abs() < 1e-3);
 
-        let sr_in = draw_params(FlashAnim::SlideRightToLeft, FlashPhase::In(0.0), 1920.0, 400.0);
+        let sr_in = draw_params(
+            FlashAnim::SlideRightToLeft,
+            FlashPhase::In(0.0),
+            1920.0,
+            400.0,
+        );
         assert!((sr_in.offset_x - travel).abs() < 1e-3);
-        let sr_out = draw_params(FlashAnim::SlideRightToLeft, FlashPhase::Out(1.0), 1920.0, 400.0);
+        let sr_out = draw_params(
+            FlashAnim::SlideRightToLeft,
+            FlashPhase::Out(1.0),
+            1920.0,
+            400.0,
+        );
         assert!((sr_out.offset_x + travel).abs() < 1e-3);
 
         // Fade

@@ -18,6 +18,7 @@ pub mod shelf;
 pub mod state;
 pub mod theme;
 pub mod timer;
+pub mod usage;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 

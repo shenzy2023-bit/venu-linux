@@ -117,11 +117,7 @@ pub fn compute_strip_rect(
 /// Compute all active strip rectangles for `config` on a screen of size
 /// `screen_w x screen_h`. Returns an empty list when `overlay_enabled` is
 /// false, no edges are selected, or the screen size is zero.
-pub fn compute_strip_rects(
-    config: &AppConfig,
-    screen_w: u32,
-    screen_h: u32,
-) -> Vec<EdgeStripRect> {
+pub fn compute_strip_rects(config: &AppConfig, screen_w: u32, screen_h: u32) -> Vec<EdgeStripRect> {
     if !config.overlay_enabled || screen_w == 0 || screen_h == 0 {
         return Vec::new();
     }
@@ -203,21 +199,23 @@ mod tests {
 
     #[test]
     fn strip_rects_cover_all_four_edges_with_padding_and_thickness() {
-        let mut cfg = AppConfig::default();
-        cfg.overlay_enabled = true;
-        cfg.edges = EdgeSelection {
-            top: true,
-            right: true,
-            bottom: true,
-            left: true,
+        let cfg = AppConfig {
+            overlay_enabled: true,
+            edges: EdgeSelection {
+                top: true,
+                right: true,
+                bottom: true,
+                left: true,
+            },
+            padding: PaddingConfig {
+                top: 10,
+                right: 20,
+                bottom: 30,
+                left: 40,
+            },
+            thickness: 36,
+            ..Default::default()
         };
-        cfg.padding = PaddingConfig {
-            top: 10,
-            right: 20,
-            bottom: 30,
-            left: 40,
-        };
-        cfg.thickness = 36;
 
         let rects = compute_strip_rects(&cfg, 1920, 1080);
         assert_eq!(rects.len(), 4);
@@ -283,13 +281,8 @@ mod tests {
         assert!(rect_zero.x >= 0 && rect_zero.x < 800);
         assert!(rect_zero.y >= 0 && rect_zero.y < 600);
 
-        let rect_huge_thick = compute_strip_rect(
-            Edge::Right,
-            800,
-            600,
-            PaddingConfig::default(),
-            5000,
-        );
+        let rect_huge_thick =
+            compute_strip_rect(Edge::Right, 800, 600, PaddingConfig::default(), 5000);
         assert_eq!(rect_huge_thick.width, 800);
         assert_eq!(rect_huge_thick.height, 600);
         assert_eq!(rect_huge_thick.x, 0);
@@ -297,13 +290,15 @@ mod tests {
 
     #[test]
     fn disabled_overlay_returns_empty_list() {
-        let mut cfg = AppConfig::default();
-        cfg.overlay_enabled = false;
-        cfg.edges = EdgeSelection {
-            top: true,
-            right: true,
-            bottom: true,
-            left: true,
+        let mut cfg = AppConfig {
+            overlay_enabled: false,
+            edges: EdgeSelection {
+                top: true,
+                right: true,
+                bottom: true,
+                left: true,
+            },
+            ..Default::default()
         };
         assert!(compute_strip_rects(&cfg, 1920, 1080).is_empty());
 

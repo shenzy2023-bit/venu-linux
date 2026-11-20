@@ -157,11 +157,7 @@ fn run_mpris_loop(
     }
 }
 
-fn send_transport_command(
-    conn: &zbus::blocking::Connection,
-    bus_name: &str,
-    cmd: MediaCommand,
-) {
+fn send_transport_command(conn: &zbus::blocking::Connection, bus_name: &str, cmd: MediaCommand) {
     let method = match cmd {
         MediaCommand::PlayPause => "PlayPause",
         MediaCommand::Next => "Next",
@@ -169,9 +165,7 @@ fn send_transport_command(
         MediaCommand::Stop => return,
     };
 
-    if let Ok(proxy) =
-        zbus::blocking::Proxy::new(conn, bus_name, MPRIS_PATH, MPRIS_PLAYER_IFACE)
-    {
+    if let Ok(proxy) = zbus::blocking::Proxy::new(conn, bus_name, MPRIS_PATH, MPRIS_PLAYER_IFACE) {
         let _: zbus::Result<()> = proxy.call(method, &());
     }
 }
@@ -709,7 +703,10 @@ mod tests {
         let img = image::RgbaImage::from_pixel(600, 300, image::Rgba([10, 20, 30, 255]));
         let mut png_bytes = Vec::new();
         image::DynamicImage::ImageRgba8(img)
-            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
             .expect("encode png");
 
         let resized = decode_and_cap_image(&png_bytes).expect("decode oversized");
@@ -720,7 +717,10 @@ mod tests {
         let tiny = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]));
         let mut tiny_png = Vec::new();
         image::DynamicImage::ImageRgba8(tiny)
-            .write_to(&mut std::io::Cursor::new(&mut tiny_png), image::ImageFormat::Png)
+            .write_to(
+                &mut std::io::Cursor::new(&mut tiny_png),
+                image::ImageFormat::Png,
+            )
             .expect("encode tiny png");
         let b64 = encode_base64_for_test(&tiny_png);
         let data_url = format!("data:image/png;base64,{b64}");

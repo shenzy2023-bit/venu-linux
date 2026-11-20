@@ -83,11 +83,7 @@ impl Drop for FullscreenMonitor {
     }
 }
 
-fn run_monitor(
-    active: Arc<AtomicBool>,
-    target_output: Arc<Mutex<String>>,
-    stop: Arc<AtomicBool>,
-) {
+fn run_monitor(active: Arc<AtomicBool>, target_output: Arc<Mutex<String>>, stop: Arc<AtomicBool>) {
     let _ = try_run_monitor(active, target_output, stop);
 }
 
@@ -164,10 +160,7 @@ fn try_run_monitor(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
         if let Some((fs, ref out)) = last_state {
-            let target = target_output
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
+            let target = target_output.lock().map(|g| g.clone()).unwrap_or_default();
             let is_fs = fs && (target.is_empty() || *out == target);
             active.store(is_fs, Ordering::Relaxed);
         }

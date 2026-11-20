@@ -168,6 +168,7 @@ pub struct PaintInputs<'a> {
     pub clipboard_latest: Option<&'a str>,
     pub clipboard_history: &'a [String],
     pub menu: Option<&'a MenuView>,
+    pub clock_override: Option<Clock>,
 }
 
 /// Uploaded wallpaper metadata.
@@ -290,7 +291,7 @@ impl IconCache {
 /// Convert a premultiplied BGRA [`Icon`] into straight-alpha RGBA8 [`ImageData`].
 fn icon_to_rgba(icon: &Icon) -> ImageData {
     let mut rgba = Vec::with_capacity(icon.bgra.len());
-    for px in icon.bgra.chunks_exact(4) {
+    for px in icon.bgra.as_chunks::<4>().0 {
         let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
         if a == 0 || a == 255 {
             rgba.extend_from_slice(&[r, g, b, a]);
@@ -310,6 +311,7 @@ fn icon_to_rgba(icon: &Icon) -> ImageData {
 }
 
 /// Local time, read once per frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Clock {
     pub hour24: u32,
     pub minute: u32,
@@ -405,7 +407,6 @@ pub struct Painter {
     /// would be noise.
     motion: Cell<Motion>,
     /// Shelf icons uploaded to the renderer, by path.
-    #[allow(dead_code)]
     pub(super) icons: IconCache,
     /// Icon font family name.
     pub(super) icon_family: &'static str,
@@ -489,13 +490,7 @@ impl Painter {
 
     // -- brush / shape helpers ---------------------------------------------
 
-    pub(super) fn fill_rrect(
-        &self,
-        r: &mut dyn Renderer2D,
-        rect: Rect,
-        radius: f32,
-        color: Rgba,
-    ) {
+    pub(super) fn fill_rrect(&self, r: &mut dyn Renderer2D, rect: Rect, radius: f32, color: Rgba) {
         if color[3] <= 0.002 {
             return;
         }
@@ -519,10 +514,8 @@ impl Painter {
     pub(super) fn line(
         &self,
         r: &mut dyn Renderer2D,
-        x1: f32,
-        y1: f32,
-        x2: f32,
-        y2: f32,
+        from: (f32, f32),
+        to: (f32, f32),
         width: f32,
         color: Rgba,
     ) {
@@ -530,8 +523,8 @@ impl Painter {
             return;
         }
         r.draw_line(
-            Point::new(x1, y1),
-            Point::new(x2, y2),
+            Point::new(from.0, from.1),
+            Point::new(to.0, to.1),
             StrokeStyle::new(width),
             &Brush::Solid(color),
         );
@@ -831,15 +824,7 @@ impl Painter {
             let idx = state.active.min(slides.len().saturating_sub(1));
             let toast_up = notify::global_store().read().active_toast.is_some();
             if toast_up || scene.segments.iter().all(Option::is_none) {
-                self.paint_collapsed(
-                    r,
-                    cfg,
-                    state,
-                    inputs,
-                    slides[idx],
-                    shape,
-                    collapsed_alpha,
-                );
+                self.paint_collapsed(r, cfg, state, inputs, slides[idx], shape, collapsed_alpha);
             } else {
                 self.paint_split(
                     r,
@@ -903,10 +888,7 @@ impl Painter {
         }
 
         let (start_pt, end_pt) = draw.axis;
-        let stops: Vec<(f32, Rgba)> = raw_stops
-            .iter()
-            .map(|s| (s.position, s.rgba))
-            .collect();
+        let stops: Vec<(f32, Rgba)> = raw_stops.iter().map(|s| (s.position, s.rgba)).collect();
 
         let brush = match extend {
             Extend::Clamp => Brush::LinearGradient {
@@ -1038,28 +1020,22 @@ impl Painter {
 
                         self.line(
                             r,
-                            x1,
-                            y1,
-                            x2,
-                            y2,
+                            (x1, y1),
+                            (x2, y2),
                             7.0,
                             theme::fade(seg_color, glow_alpha * 0.25),
                         );
                         self.line(
                             r,
-                            x1,
-                            y1,
-                            x2,
-                            y2,
+                            (x1, y1),
+                            (x2, y2),
                             3.6,
                             theme::fade(seg_color, glow_alpha * 0.6),
                         );
                         self.line(
                             r,
-                            x1,
-                            y1,
-                            x2,
-                            y2,
+                            (x1, y1),
+                            (x2, y2),
                             1.8,
                             theme::fade(seg_color, glow_alpha * 0.98),
                         );
@@ -1082,19 +1058,15 @@ impl Painter {
 
                         self.line(
                             r,
-                            x1,
-                            y1,
-                            x2,
-                            y2,
+                            (x1, y1),
+                            (x2, y2),
                             stroke_w * 2.2,
                             theme::fade(seg_color, glow_alpha * 0.28),
                         );
                         self.line(
                             r,
-                            x1,
-                            y1,
-                            x2,
-                            y2,
+                            (x1, y1),
+                            (x2, y2),
                             stroke_w,
                             theme::fade(seg_color, glow_alpha * 0.95),
                         );
@@ -1183,7 +1155,12 @@ impl Painter {
             r,
             text,
             &style,
-            Rect::new(cx - tw * 0.5, cy - th * 0.5, cx + tw * 0.5 + 4.0, cy + th * 0.5 + 4.0),
+            Rect::new(
+                cx - tw * 0.5,
+                cy - th * 0.5,
+                cx + tw * 0.5 + 4.0,
+                cy + th * 0.5 + 4.0,
+            ),
             theme::fade(self.pal.text_hi, alpha),
         );
     }
@@ -1207,7 +1184,11 @@ impl Painter {
         let edge_color = theme::fade(self.pal.edge, alpha);
         if edge_color[3] > 0.002 {
             let outline_cmds = shape.to_edge_path_cmds();
-            r.stroke_path(&outline_cmds, StrokeStyle::new(1.0), &Brush::Solid(edge_color));
+            r.stroke_path(
+                &outline_cmds,
+                StrokeStyle::new(1.0),
+                &Brush::Solid(edge_color),
+            );
         }
         let sheen_color = theme::fade(self.pal.sheen, alpha);
         if sheen_color[3] > 0.002 {
@@ -1218,7 +1199,11 @@ impl Painter {
                 right: shape.right + shape.flare,
                 bottom: shape.top + shape.height() * 0.42,
             });
-            r.stroke_path(&inner_cmds, StrokeStyle::new(1.4), &Brush::Solid(sheen_color));
+            r.stroke_path(
+                &inner_cmds,
+                StrokeStyle::new(1.4),
+                &Brush::Solid(sheen_color),
+            );
             r.pop_clip_rect();
         }
     }
@@ -1399,7 +1384,7 @@ impl Painter {
 
         match slide {
             SlideKind::Clock => {
-                let clock = Clock::now();
+                let clock = inputs.clock_override.unwrap_or_else(Clock::now);
                 let time = clock.time_string(cfg.notch.clock_24h);
 
                 let style = TextStyle {
@@ -1600,7 +1585,11 @@ impl Painter {
                     let buttons = crate::notch::geom::pill_media_buttons(shape);
                     let glyphs = [
                         "\u{E892}",
-                        if now.is_playing { "\u{E769}" } else { "\u{E768}" },
+                        if now.is_playing {
+                            "\u{E769}"
+                        } else {
+                            "\u{E768}"
+                        },
                         "\u{E893}",
                     ];
                     for ((x, y, _), glyph) in buttons.into_iter().zip(glyphs) {
@@ -2049,8 +2038,8 @@ impl Painter {
         }
         let shape = match slide {
             SlideKind::Marquee | SlideKind::Wallpaper => {
-                let inset = (layout::SEGMENT_PADDING - 2.5)
-                    .min((shape.width() - 8.0).max(0.0) * 0.5);
+                let inset =
+                    (layout::SEGMENT_PADDING - 2.5).min((shape.width() - 8.0).max(0.0) * 0.5);
                 NotchShape {
                     left: shape.left + inset,
                     right: shape.right - inset,
@@ -2203,7 +2192,7 @@ impl Painter {
         let mut from = at(0.0);
         for i in 1..=steps {
             let to = at(sweep * i as f32 / steps as f32);
-            self.line(r, from.0, from.1, to.0, to.1, 1.8, theme::fade(tone, alpha));
+            self.line(r, from, to, 1.8, theme::fade(tone, alpha));
             from = to;
         }
     }
@@ -2273,7 +2262,7 @@ impl Painter {
 
         match slide {
             SlideKind::Status => self.paint_status(r, cfg, state, body, alpha),
-            SlideKind::Clock => self.paint_clock(r, cfg, body, alpha),
+            SlideKind::Clock => self.paint_clock(r, cfg, inputs, body, alpha),
             SlideKind::Marquee => self.paint_marquee(r, cfg, state, body, alpha),
             SlideKind::Wallpaper => self.paint_wallpaper(r, cfg, inputs, panel, body, alpha),
             SlideKind::Media => self.paint_now_playing(r, cfg, state, inputs, body, alpha),
@@ -3155,7 +3144,13 @@ impl Painter {
             let center_y = (list_top + body.bottom) * 0.5;
             let cx = (body.left + body.right) * 0.5;
 
-            self.dot(r, cx, center_y - 14.0, 14.0, theme::fade(self.pal.well, alpha));
+            self.dot(
+                r,
+                cx,
+                center_y - 14.0,
+                14.0,
+                theme::fade(self.pal.well, alpha),
+            );
             self.ring(
                 r,
                 cx,
@@ -3567,9 +3562,16 @@ impl Painter {
         }
     }
 
-    fn paint_clock(&mut self, r: &mut dyn Renderer2D, cfg: &AppConfig, body: Rect, alpha: f32) {
+    fn paint_clock(
+        &mut self,
+        r: &mut dyn Renderer2D,
+        cfg: &AppConfig,
+        inputs: &PaintInputs<'_>,
+        body: Rect,
+        alpha: f32,
+    ) {
         let family = &cfg.notch.font_family;
-        let clock = Clock::now();
+        let clock = inputs.clock_override.unwrap_or_else(Clock::now);
         let time = clock.time_string(cfg.notch.clock_24h);
 
         let style = TextStyle {
@@ -4203,7 +4205,10 @@ pub(super) fn rounded_rect_path(rect: Rect, radius: f32) -> Vec<PathCmd> {
 /// Builds a [`PathCmd`] polyline tracing the 3-sided outer border (left,
 /// bottom, right) for any drain progress in `[0.0, 1.0]`, returning the path
 /// and the leading tip coordinate.
-pub fn build_3sided_border_path(shape: &NotchShape, drain_fraction: f32) -> (Vec<PathCmd>, (f32, f32)) {
+pub fn build_3sided_border_path(
+    shape: &NotchShape,
+    drain_fraction: f32,
+) -> (Vec<PathCmd>, (f32, f32)) {
     let points = shape.rim_points();
     let first = *points.first().unwrap_or(&(shape.left, shape.top));
     let mut cmds = Vec::with_capacity(points.len());
@@ -4307,8 +4312,7 @@ fn day_word(at: i64, now: i64) -> &'static str {
     match d - today {
         0 => "Today",
         1 => "Tmrw",
-        _ => ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
-            [calendar::weekday(d) as usize],
+        _ => ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][calendar::weekday(d) as usize],
     }
 }
 
@@ -4465,7 +4469,17 @@ mod tests {
         let scene = Scene::default();
         let inputs = PaintInputs::default();
 
-        painter.paint(&mut renderer, 460, 120, 1.0, &cfg, &state, shape, &scene, &inputs);
+        painter.paint(
+            &mut renderer,
+            460,
+            120,
+            1.0,
+            &cfg,
+            &state,
+            shape,
+            &scene,
+            &inputs,
+        );
         assert!(renderer.began);
         assert!(renderer.ended);
         assert_eq!(renderer.clip_depth, 0);

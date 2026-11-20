@@ -30,8 +30,8 @@ pub struct LinuxRenderer {
     pixmap: Pixmap,
     scale: f32,
     user_transform: Transform,
-    clip_stack: Vec<Mask>,
-    layer_stack: Vec<(Pixmap, f32)>,
+    clip_stack: Vec<Option<Mask>>,
+    layer_stack: Vec<Option<(Pixmap, f32)>>,
     images: HashMap<ImageId, Pixmap>,
     font_system: FontSystem,
     swash_cache: SwashCache,
@@ -53,8 +53,11 @@ impl LinuxRenderer {
             .db_mut()
             .load_font_data(NOTO_DEVANAGARI.to_vec());
 
+        let Some(pixmap) = Pixmap::new(1, 1) else {
+            unreachable!("1x1 pixmap dimensions are always valid");
+        };
         Self {
-            pixmap: Pixmap::new(1, 1).expect("1x1 pixmap"),
+            pixmap,
             scale: 1.0,
             user_transform: Transform::identity(),
             clip_stack: Vec::new(),
@@ -105,7 +108,12 @@ impl LinuxRenderer {
     pub fn write_argb8888(&self, dst: &mut [u8]) {
         let src = self.pixmap.data();
         let len = src.len().min(dst.len());
-        for (d, s) in dst[..len].chunks_exact_mut(4).zip(src[..len].chunks_exact(4)) {
+        for (d, s) in dst[..len]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src[..len].as_chunks::<4>().0.iter())
+        {
             d[0] = s[2];
             d[1] = s[1];
             d[2] = s[0];
@@ -119,7 +127,7 @@ impl LinuxRenderer {
         let h = self.pixmap.height();
         let src = self.pixmap.data();
         let mut straight = Vec::with_capacity(src.len());
-        for px in src.chunks_exact(4) {
+        for px in src.as_chunks::<4>().0 {
             let a = px[3];
             if a == 0 {
                 straight.extend_from_slice(&[0, 0, 0, 0]);
@@ -142,19 +150,23 @@ impl LinuxRenderer {
         Transform::from_scale(self.scale, self.scale).pre_concat(self.user_transform)
     }
 
+    fn active_clip(clip_stack: &[Option<Mask>]) -> Option<&Mask> {
+        clip_stack.iter().rev().find_map(Option::as_ref)
+    }
+
     fn push_mask_intersect(&mut self, mut mask: Mask) {
-        if let Some(prev) = self.clip_stack.last() {
+        if let Some(prev) = Self::active_clip(&self.clip_stack) {
             for (dst, src) in mask.data_mut().iter_mut().zip(prev.data().iter()) {
                 *dst = ((*dst as u16 * *src as u16) / 255) as u8;
             }
         }
-        self.clip_stack.push(mask);
+        self.clip_stack.push(Some(mask));
     }
 
     fn fill_tiny_path(&mut self, path: &Path, brush: &Brush) {
         let paint = brush_to_paint(brush);
         let transform = self.effective_transform();
-        let clip = self.clip_stack.last();
+        let clip = Self::active_clip(&self.clip_stack);
         self.pixmap
             .fill_path(path, &paint, FillRule::Winding, transform, clip);
     }
@@ -180,7 +192,7 @@ impl LinuxRenderer {
             dash: None,
         };
         let transform = self.effective_transform();
-        let clip = self.clip_stack.last();
+        let clip = Self::active_clip(&self.clip_stack);
         self.pixmap
             .stroke_path(path, &paint, &stroke, transform, clip);
     }
@@ -234,11 +246,12 @@ impl LinuxRenderer {
             TextAlign::Right => Align::Right,
         };
 
-        let display_text = if style.ellipsis && !style.wrap && max_width.is_finite() && max_width > 0.0 {
-            self.truncate_with_ellipsis(text, font_size, line_height, attrs, max_width)
-        } else {
-            text.to_string()
-        };
+        let display_text =
+            if style.ellipsis && !style.wrap && max_width.is_finite() && max_width > 0.0 {
+                self.truncate_with_ellipsis(text, font_size, line_height, attrs, max_width)
+            } else {
+                text.to_string()
+            };
 
         buffer.set_text(
             &mut self.font_system,
@@ -318,7 +331,11 @@ impl Renderer2D for LinuxRenderer {
         let w = width.max(1);
         let h = height.max(1);
         if self.pixmap.width() != w || self.pixmap.height() != h {
-            self.pixmap = Pixmap::new(w, h).expect("create framebuffer pixmap");
+            if let Some(pm) = Pixmap::new(w, h) {
+                self.pixmap = pm;
+            } else {
+                eprintln!("venu: failed to allocate {w}x{h} framebuffer pixmap");
+            }
         }
         self.scale = if scale > 0.0 && scale.is_finite() {
             scale
@@ -414,8 +431,10 @@ impl Renderer2D for LinuxRenderer {
         };
         for (dst, src) in pixmap
             .data_mut()
-            .chunks_exact_mut(4)
-            .zip(data.rgba[..expected].chunks_exact(4))
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(data.rgba[..expected].as_chunks::<4>().0.iter())
         {
             let a = src[3] as f32 / 255.0;
             dst[0] = (src[0] as f32 * a).round().min(255.0) as u8;
@@ -458,14 +477,16 @@ impl Renderer2D for LinuxRenderer {
             force_hq_pipeline: false,
         };
         let transform = self.effective_transform();
-        let clip = self.clip_stack.last();
+        let clip = Self::active_clip(&self.clip_stack);
         self.pixmap
             .fill_path(&path, &paint, FillRule::Winding, transform, clip);
     }
 
     fn push_clip_rect(&mut self, rect: Rect) {
-        let mut mask = Mask::new(self.pixmap.width(), self.pixmap.height())
-            .expect("create clip mask");
+        let Some(mut mask) = Mask::new(self.pixmap.width(), self.pixmap.height()) else {
+            self.clip_stack.push(None);
+            return;
+        };
         if let Some(sk_rect) = to_skia_rect(rect) {
             let path = PathBuilder::from_rect(sk_rect);
             mask.fill_path(&path, FillRule::Winding, true, self.effective_transform());
@@ -478,10 +499,17 @@ impl Renderer2D for LinuxRenderer {
     }
 
     fn push_clip_path(&mut self, path: &[PathCmd]) {
-        let mut mask = Mask::new(self.pixmap.width(), self.pixmap.height())
-            .expect("create clip mask");
+        let Some(mut mask) = Mask::new(self.pixmap.width(), self.pixmap.height()) else {
+            self.clip_stack.push(None);
+            return;
+        };
         if let Some(sk_path) = cmds_to_path(path) {
-            mask.fill_path(&sk_path, FillRule::Winding, true, self.effective_transform());
+            mask.fill_path(
+                &sk_path,
+                FillRule::Winding,
+                true,
+                self.effective_transform(),
+            );
         }
         self.push_mask_intersect(mask);
     }
@@ -493,13 +521,16 @@ impl Renderer2D for LinuxRenderer {
     fn push_opacity(&mut self, alpha: f32) {
         let w = self.pixmap.width();
         let h = self.pixmap.height();
-        let fresh = Pixmap::new(w, h).expect("create opacity layer pixmap");
+        let Some(fresh) = Pixmap::new(w, h) else {
+            self.layer_stack.push(None);
+            return;
+        };
         let parent = std::mem::replace(&mut self.pixmap, fresh);
-        self.layer_stack.push((parent, alpha.clamp(0.0, 1.0)));
+        self.layer_stack.push(Some((parent, alpha.clamp(0.0, 1.0))));
     }
 
     fn pop_opacity(&mut self) {
-        if let Some((parent, alpha)) = self.layer_stack.pop() {
+        if let Some(Some((parent, alpha))) = self.layer_stack.pop() {
             let layer = std::mem::replace(&mut self.pixmap, parent);
             let paint = PixmapPaint {
                 opacity: alpha,
@@ -580,7 +611,8 @@ impl Renderer2D for LinuxRenderer {
                 };
 
                 let gx = physical.x + image.placement.left;
-                let gy = physical.y + (run.line_y * self.scale).round() as i32 - image.placement.top;
+                let gy =
+                    physical.y + (run.line_y * self.scale).round() as i32 - image.placement.top;
                 let gw = image.placement.width as i32;
                 let gh = image.placement.height as i32;
 
@@ -594,7 +626,7 @@ impl Renderer2D for LinuxRenderer {
                         if px < 0 || px >= fb_w {
                             continue;
                         }
-                        let clip_alpha = if let Some(mask) = self.clip_stack.last() {
+                        let clip_alpha = if let Some(mask) = Self::active_clip(&self.clip_stack) {
                             let idx = (py as usize) * (fb_w as usize) + (px as usize);
                             mask.data()[idx] as f32 / 255.0
                         } else {

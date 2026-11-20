@@ -77,8 +77,12 @@ pub fn render_edge_strip(
     // are preserved in the advance width.
     let unit = phrase_unit(&config.text, config.phrase_spacing);
     let two_phrases = format!("{unit}{}", config.text);
-    let w_two = renderer.measure_text(&two_phrases, &style, f32::INFINITY).width;
-    let w_one = renderer.measure_text(&config.text, &style, f32::INFINITY).width;
+    let w_two = renderer
+        .measure_text(&two_phrases, &style, f32::INFINITY)
+        .width;
+    let w_one = renderer
+        .measure_text(&config.text, &style, f32::INFINITY)
+        .width;
     let single_width = (w_two - w_one).max(1.0);
 
     let extent = if edge.is_vertical() {
@@ -437,7 +441,8 @@ impl EdgeOverlayManager {
 
         let fallback = compute_strip_rect(strip.edge, 1920, 1080, config.padding, config.thickness);
         strip.width = NonZeroU32::new(configure.new_size.0).map_or(fallback.width, NonZeroU32::get);
-        strip.height = NonZeroU32::new(configure.new_size.1).map_or(fallback.height, NonZeroU32::get);
+        strip.height =
+            NonZeroU32::new(configure.new_size.1).map_or(fallback.height, NonZeroU32::get);
         strip.configured = true;
         strip.needs_redraw = true;
         strip.last_frame = Instant::now();
@@ -511,8 +516,10 @@ mod tests {
     #[test]
     fn render_edge_strip_horizontal_and_vertical_produce_non_empty_pixels() {
         let mut renderer = LinuxRenderer::new();
-        let mut cfg = AppConfig::default();
-        cfg.text = "VENU EDGE MARQUEE".to_string();
+        let mut cfg = AppConfig {
+            text: "VENU EDGE MARQUEE".to_string(),
+            ..Default::default()
+        };
         cfg.colors.bg_color = [0.08, 0.08, 0.12, 0.90];
         cfg.colors.text_color = [1.0, 0.9, 0.2, 1.0];
 
@@ -521,19 +528,29 @@ mod tests {
         let top_lit = renderer
             .pixmap()
             .data()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] > 180 && px[1] > 150)
             .count();
-        assert!(top_lit > 20, "expected yellow text pixels on top strip, got {top_lit}");
+        assert!(
+            top_lit > 20,
+            "expected yellow text pixels on top strip, got {top_lit}"
+        );
 
         let cycle_left = render_edge_strip(&mut renderer, 36, 480, &cfg, 18.0, Edge::Left);
         assert!(cycle_left > 10.0);
         let left_lit = renderer
             .pixmap()
             .data()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|px| px[0] > 180 && px[1] > 150)
             .count();
-        assert!(left_lit > 20, "expected rotated yellow text pixels on left strip, got {left_lit}");
+        assert!(
+            left_lit > 20,
+            "expected rotated yellow text pixels on left strip, got {left_lit}"
+        );
     }
 }

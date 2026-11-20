@@ -82,13 +82,12 @@ impl LinuxGlobalHotkeys {
 
         let create_token = unique_token("create");
         let create_options = create_session_options(&create_token);
-        let (create_code, mut create_results) =
-            call_portal_request(&conn, &create_token, || {
-                proxy
-                    .call::<_, _, OwnedObjectPath>("CreateSession", &(create_options,))
-                    .map_err(|e| format!("CreateSession failed: {e}"))
-            })
-            .map_err(|e| portal_fallback_message(&e, Some(version)))?;
+        let (create_code, mut create_results) = call_portal_request(&conn, &create_token, || {
+            proxy
+                .call::<_, _, OwnedObjectPath>("CreateSession", &(create_options,))
+                .map_err(|e| format!("CreateSession failed: {e}"))
+        })
+        .map_err(|e| portal_fallback_message(&e, Some(version)))?;
 
         if create_code != 0 {
             return Err(portal_fallback_message(
@@ -180,11 +179,13 @@ impl LinuxGlobalHotkeys {
                     if stop_clone.load(Ordering::Acquire) {
                         break;
                     }
-                    let Ok((session, shortcut_id, _ts, _options)) = msg
-                        .body()
-                        .deserialize::<(OwnedObjectPath, String, u64, HashMap<String, OwnedValue>)>(
-                        )
-                    else {
+                    let Ok((session, shortcut_id, _ts, _options)) = msg.body().deserialize::<(
+                        OwnedObjectPath,
+                        String,
+                        u64,
+                        HashMap<String, OwnedValue>,
+                    )>(
+                    ) else {
                         continue;
                     };
                     if session.as_str() != session_handle {
@@ -515,8 +516,8 @@ mod tests {
 
     #[test]
     fn extracts_shortcut_ids_and_session_handles() {
-        let str_val = OwnedValue::try_from(Value::from("/org/freedesktop/portal/desktop/session/1"))
-            .unwrap();
+        let str_val =
+            OwnedValue::try_from(Value::from("/org/freedesktop/portal/desktop/session/1")).unwrap();
         assert_eq!(
             value_as_string(&str_val).as_deref(),
             Some("/org/freedesktop/portal/desktop/session/1")

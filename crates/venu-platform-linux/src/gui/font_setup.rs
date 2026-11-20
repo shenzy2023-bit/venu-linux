@@ -9,15 +9,11 @@ fn font_definitions() -> egui::FontDefinitions {
 
     fonts.font_data.insert(
         "PlusJakartaSans".to_owned(),
-        egui::FontData::from_static(include_bytes!(
-            "../../assets/fonts/PlusJakartaSans.ttf"
-        )),
+        egui::FontData::from_static(include_bytes!("../../assets/fonts/PlusJakartaSans.ttf")),
     );
     fonts.font_data.insert(
         "NotoSansDevanagari".to_owned(),
-        egui::FontData::from_static(include_bytes!(
-            "../../assets/fonts/NotoSansDevanagari.ttf"
-        )),
+        egui::FontData::from_static(include_bytes!("../../assets/fonts/NotoSansDevanagari.ttf")),
     );
 
     fonts
@@ -44,9 +40,10 @@ fn font_definitions() -> egui::FontDefinitions {
         "/usr/share/fonts/google-noto-emoji/NotoColorEmoji.ttf",
     ] {
         if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("NotoColorEmoji".to_owned(), egui::FontData::from_owned(bytes));
+            fonts.font_data.insert(
+                "NotoColorEmoji".to_owned(),
+                egui::FontData::from_owned(bytes),
+            );
             for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
                 fonts
                     .families

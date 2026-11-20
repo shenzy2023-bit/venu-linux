@@ -60,8 +60,9 @@ impl Clipboard for LinuxClipboard {
         }
         match self.with_arboard(|cb| cb.set_text(text.to_owned())) {
             Ok(()) => Ok(()),
-            Err(arboard_err) => wl_copy_text(text)
-                .map_err(|wl_err| format!("arboard failed ({arboard_err}); wl-copy failed ({wl_err})")),
+            Err(arboard_err) => wl_copy_text(text).map_err(|wl_err| {
+                format!("arboard failed ({arboard_err}); wl-copy failed ({wl_err})")
+            }),
         }
     }
 }
@@ -74,13 +75,18 @@ fn sanitize_clipboard_text(text: String) -> Option<String> {
 }
 
 fn is_private_mime_list(mime_list: &str) -> bool {
-    mime_list
-        .lines()
-        .any(|line| line.trim().eq_ignore_ascii_case("x-kde-passwordManagerHint"))
+    mime_list.lines().any(|line| {
+        line.trim()
+            .eq_ignore_ascii_case("x-kde-passwordManagerHint")
+    })
 }
 
 fn wl_paste_is_private() -> bool {
-    let Ok(output) = Command::new("wl-paste")
+    wl_paste_is_private_with_bin("wl-paste")
+}
+
+fn wl_paste_is_private_with_bin(bin: &str) -> bool {
+    let Ok(output) = Command::new(bin)
         .arg("--list-types")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -96,7 +102,11 @@ fn wl_paste_is_private() -> bool {
 }
 
 fn wl_paste_text() -> Option<String> {
-    let mut child = Command::new("wl-paste")
+    wl_paste_text_with_bin("wl-paste")
+}
+
+fn wl_paste_text_with_bin(bin: &str) -> Option<String> {
+    let mut child = Command::new(bin)
         .arg("--no-newline")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -122,27 +132,35 @@ fn wl_paste_text() -> Option<String> {
 }
 
 fn wl_copy_text(text: &str) -> Result<(), String> {
-    let mut child = Command::new("wl-copy")
+    wl_copy_text_with_bin("wl-copy", text)
+}
+
+fn wl_copy_text_with_bin(bin: &str, text: &str) -> Result<(), String> {
+    let mut child = Command::new(bin)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("failed to spawn wl-copy: {e}"))?;
+        .map_err(|e| format!("failed to spawn {bin}: {e}"))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(text.as_bytes())
-            .map_err(|e| format!("failed to write to wl-copy stdin: {e}"))?;
+            .map_err(|e| format!("failed to write to {bin} stdin: {e}"))?;
     }
 
     let output = child
         .wait_with_output()
-        .map_err(|e| format!("wl-copy wait failed: {e}"))?;
+        .map_err(|e| format!("{bin} wait failed: {e}"))?;
     if output.status.success() {
         Ok(())
     } else {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(format!("wl-copy exited with {}: {}", output.status, stderr.trim()))
+        Err(format!(
+            "{bin} exited with {}: {}",
+            output.status,
+            stderr.trim()
+        ))
     }
 }
 
@@ -166,10 +184,7 @@ mod tests {
             None
         );
         let at_limit = "a".repeat(MAX_CLIPBOARD_BYTES);
-        assert_eq!(
-            sanitize_clipboard_text(at_limit.clone()),
-            Some(at_limit)
-        );
+        assert_eq!(sanitize_clipboard_text(at_limit.clone()), Some(at_limit));
     }
 
     #[test]
@@ -178,7 +193,9 @@ mod tests {
             "text/plain;charset=utf-8\nx-kde-passwordManagerHint\n"
         ));
         assert!(is_private_mime_list("X-KDE-PASSWORDMANAGERHINT\n"));
-        assert!(!is_private_mime_list("text/plain;charset=utf-8\nUTF8_STRING\n"));
+        assert!(!is_private_mime_list(
+            "text/plain;charset=utf-8\nUTF8_STRING\n"
+        ));
     }
 
     #[test]
@@ -187,5 +204,13 @@ mod tests {
         let oversized = "x".repeat(MAX_CLIPBOARD_BYTES + 1);
         let err = cb.write_text(&oversized).unwrap_err();
         assert!(err.contains("byte limit"));
+    }
+
+    #[test]
+    fn missing_wl_clipboard_binaries_degrade_gracefully() {
+        assert!(!wl_paste_is_private_with_bin("/nonexistent/venu-wl-paste"));
+        assert_eq!(wl_paste_text_with_bin("/nonexistent/venu-wl-paste"), None);
+        let err = wl_copy_text_with_bin("/nonexistent/venu-wl-copy", "hello").unwrap_err();
+        assert!(err.contains("failed to spawn"));
     }
 }

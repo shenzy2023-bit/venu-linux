@@ -107,7 +107,9 @@ pub fn draw_pua(r: &mut dyn Renderer2D, glyph: &str, rect: Rect, color: Rgba) ->
 pub fn draw_icon(r: &mut dyn Renderer2D, kind: IconKind, rect: Rect, color: Rgba) {
     let cx = (rect.left + rect.right) * 0.5;
     let cy = (rect.top + rect.bottom) * 0.5;
-    let size = (rect.right - rect.left).min(rect.bottom - rect.top).max(1.0);
+    let size = (rect.right - rect.left)
+        .min(rect.bottom - rect.top)
+        .max(1.0);
     let u = size * 0.5;
     let sw = (size * 0.105).clamp(1.15, 2.2);
     let ctx = IconCtx {
@@ -188,15 +190,15 @@ impl IconCtx {
     fn arc_cmds(
         &self,
         cmds: &mut Vec<PathCmd>,
-        acx: f32,
-        acy: f32,
-        rx: f32,
-        ry: f32,
-        start_rad: f32,
-        end_rad: f32,
+        center: (f32, f32),
+        radii: (f32, f32),
+        angles: (f32, f32),
         steps: usize,
         move_first: bool,
     ) {
+        let (acx, acy) = center;
+        let (rx, ry) = radii;
+        let (start_rad, end_rad) = angles;
         for i in 0..=steps {
             let t = i as f32 / steps as f32;
             let a = start_rad + (end_rad - start_rad) * t;
@@ -220,7 +222,7 @@ fn draw_mic(r: &mut dyn Renderer2D, c: &IconCtx, muted: bool) {
     );
     // Cradle U-arc.
     let mut cmds = Vec::with_capacity(14);
-    c.arc_cmds(&mut cmds, 0.0, -0.06, 0.44, 0.42, 0.0, PI, 10, true);
+    c.arc_cmds(&mut cmds, (0.0, -0.06), (0.44, 0.42), (0.0, PI), 10, true);
     r.stroke_path(&cmds, c.stroke, &c.brush);
     // Stand & base.
     c.line(r, 0.0, 0.36, 0.0, 0.70);
@@ -252,10 +254,24 @@ fn draw_sound(r: &mut dyn Renderer2D, c: &IconCtx, on: bool) {
     );
     if on {
         let mut inner = Vec::with_capacity(8);
-        c.arc_cmds(&mut inner, 0.12, 0.0, 0.28, 0.34, -0.95, 0.95, 6, true);
+        c.arc_cmds(
+            &mut inner,
+            (0.12, 0.0),
+            (0.28, 0.34),
+            (-0.95, 0.95),
+            6,
+            true,
+        );
         r.stroke_path(&inner, c.stroke, &c.brush);
         let mut outer = Vec::with_capacity(10);
-        c.arc_cmds(&mut outer, 0.12, 0.0, 0.54, 0.60, -0.95, 0.95, 8, true);
+        c.arc_cmds(
+            &mut outer,
+            (0.12, 0.0),
+            (0.54, 0.60),
+            (-0.95, 0.95),
+            8,
+            true,
+        );
         r.stroke_path(&outer, c.stroke, &c.brush);
     } else {
         c.line(r, 0.32, -0.24, 0.72, 0.24);
@@ -268,24 +284,18 @@ fn draw_moon(r: &mut dyn Renderer2D, c: &IconCtx) {
     // Outer crescent arc: top-right, around the left, to bottom-right.
     c.arc_cmds(
         &mut cmds,
-        0.04,
-        0.0,
-        0.64,
-        0.64,
-        -PI * 0.38,
-        -PI * 1.62,
+        (0.04, 0.0),
+        (0.64, 0.64),
+        (-PI * 0.38, -PI * 1.62),
         14,
         true,
     );
     // Inner concave arc: bottom-right, curving left (through angle PI), to top-right.
     c.arc_cmds(
         &mut cmds,
-        0.48,
-        0.0,
-        0.62,
-        0.62,
-        PI * 0.60,
-        PI * 1.40,
+        (0.48, 0.0),
+        (0.62, 0.62),
+        (PI * 0.60, PI * 1.40),
         12,
         false,
     );
@@ -388,12 +398,9 @@ fn draw_power(r: &mut dyn Renderer2D, c: &IconCtx) {
     let mut cmds = Vec::with_capacity(18);
     c.arc_cmds(
         &mut cmds,
-        0.0,
-        0.06,
-        0.58,
-        0.58,
-        -PI * 0.30,
-        PI * 1.30,
+        (0.0, 0.06),
+        (0.58, 0.58),
+        (-PI * 0.30, PI * 1.30),
         16,
         true,
     );
@@ -460,13 +467,27 @@ fn draw_copy(r: &mut dyn Renderer2D, c: &IconCtx) {
 
 fn draw_link(r: &mut dyn Renderer2D, c: &IconCtx) {
     let mut left = Vec::with_capacity(14);
-    c.arc_cmds(&mut left, -0.34, 0.0, 0.34, 0.32, PI * 0.45, PI * 1.55, 10, true);
+    c.arc_cmds(
+        &mut left,
+        (-0.34, 0.0),
+        (0.34, 0.32),
+        (PI * 0.45, PI * 1.55),
+        10,
+        true,
+    );
     r.stroke_path(&left, c.stroke, &c.brush);
     c.line(r, -0.34, -0.32, 0.02, -0.32);
     c.line(r, -0.34, 0.32, 0.02, 0.32);
 
     let mut right = Vec::with_capacity(14);
-    c.arc_cmds(&mut right, 0.34, 0.0, 0.34, 0.32, -PI * 0.55, PI * 0.55, 10, true);
+    c.arc_cmds(
+        &mut right,
+        (0.34, 0.0),
+        (0.34, 0.32),
+        (-PI * 0.55, PI * 0.55),
+        10,
+        true,
+    );
     r.stroke_path(&right, c.stroke, &c.brush);
     c.line(r, -0.02, -0.32, 0.34, -0.32);
     c.line(r, -0.02, 0.32, 0.34, 0.32);
@@ -664,12 +685,9 @@ fn draw_refresh(r: &mut dyn Renderer2D, c: &IconCtx) {
     let mut cmds = Vec::with_capacity(18);
     c.arc_cmds(
         &mut cmds,
-        0.0,
-        0.0,
-        0.56,
-        0.56,
-        -PI * 0.15,
-        PI * 1.45,
+        (0.0, 0.0),
+        (0.56, 0.56),
+        (-PI * 0.15, PI * 1.45),
         15,
         true,
     );
@@ -691,7 +709,14 @@ fn draw_refresh(r: &mut dyn Renderer2D, c: &IconCtx) {
 
 fn draw_bell(r: &mut dyn Renderer2D, c: &IconCtx) {
     let mut cmds = Vec::with_capacity(14);
-    c.arc_cmds(&mut cmds, 0.0, -0.14, 0.42, 0.44, PI, 2.0 * PI, 10, true);
+    c.arc_cmds(
+        &mut cmds,
+        (0.0, -0.14),
+        (0.42, 0.44),
+        (PI, 2.0 * PI),
+        10,
+        true,
+    );
     let p_r = c.pt(0.56, 0.38);
     let p_l = c.pt(-0.56, 0.38);
     cmds.push(PathCmd::LineTo(p_r.x, p_r.y));
@@ -699,7 +724,7 @@ fn draw_bell(r: &mut dyn Renderer2D, c: &IconCtx) {
     cmds.push(PathCmd::Close);
     r.stroke_path(&cmds, c.stroke, &c.brush);
     let mut clapper = Vec::with_capacity(8);
-    c.arc_cmds(&mut clapper, 0.0, 0.42, 0.18, 0.18, 0.0, PI, 6, true);
+    c.arc_cmds(&mut clapper, (0.0, 0.42), (0.18, 0.18), (0.0, PI), 6, true);
     r.stroke_path(&clapper, c.stroke, &c.brush);
 }
 

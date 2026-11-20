@@ -129,17 +129,31 @@ fn main() {
         }
 
         let platform = venu_platform_linux::LinuxPlatform::new();
-        println!("venu {} (platform: {})", env!("CARGO_PKG_VERSION"), platform.name());
+        println!(
+            "venu {} (platform: {})",
+            env!("CARGO_PKG_VERSION"),
+            platform.name()
+        );
 
         if show_settings {
-            if let Some(secs) = cli.smoke_secs {
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_secs(secs));
-                    std::process::exit(0);
-                });
+            #[cfg(feature = "settings-ui")]
+            {
+                if let Some(secs) = cli.smoke_secs {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs(secs));
+                        std::process::exit(0);
+                    });
+                }
+                venu_platform_linux::gui::open_settings_standalone(config);
+                return;
             }
-            venu_platform_linux::gui::open_settings_standalone(config);
-            return;
+            #[cfg(not(feature = "settings-ui"))]
+            {
+                eprintln!(
+                    "venu error: built without the `settings-ui` feature; rebuild with `--features settings-ui` or edit ~/.config/venu/config.json directly."
+                );
+                std::process::exit(1);
+            }
         }
         let options = venu_platform_linux::window::RunOptions {
             smoke_secs: cli.smoke_secs,

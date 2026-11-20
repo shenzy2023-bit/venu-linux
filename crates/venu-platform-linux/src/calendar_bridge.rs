@@ -195,7 +195,10 @@ mod tests {
         let (url, server) = serve_once(payload);
         let err = fetch_ics_http(&url).unwrap_err();
         let _ = server.join();
-        assert!(err.contains("exceeds maximum size"), "unexpected error: {err}");
+        assert!(
+            err.contains("exceeds maximum size"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

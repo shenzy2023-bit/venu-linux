@@ -290,7 +290,7 @@ pub fn generate_tray_icon_rgba() -> (u32, u32, Vec<u8>) {
 }
 
 fn rgba_to_argb_icon(width: u32, height: u32, mut rgba: Vec<u8>) -> ksni::Icon {
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.rotate_right(1);
     }
     ksni::Icon {
@@ -316,7 +316,7 @@ mod tests {
         assert_eq!(h, 32);
         assert_eq!(rgba.len(), (w * h * 4) as usize);
 
-        let opaque_pixels = rgba.chunks_exact(4).filter(|p| p[3] > 0).count();
+        let opaque_pixels = rgba.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).count();
         assert!(opaque_pixels > 100, "expected visible pill bitmap");
         // Corners outside the pill should remain transparent.
         assert_eq!(rgba[3], 0);

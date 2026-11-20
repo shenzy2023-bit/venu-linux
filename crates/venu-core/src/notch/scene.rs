@@ -274,7 +274,10 @@ pub fn hit_targets(
             }
         }
         SlideKind::Status => {
-            out.push(Target::round(Hit::StatusPlus, geom::status_plus_button(raw)));
+            out.push(Target::round(
+                Hit::StatusPlus,
+                geom::status_plus_button(raw),
+            ));
             let list = layout::status_list(geom::status_list_column(raw), ctx.status_items);
             for (i, row) in list.items.into_iter().enumerate() {
                 out.push(Target::rect(Hit::StatusRow(i), row.inset(-4.0, 0.0), 8.0));
@@ -417,10 +420,7 @@ mod tests {
 
         cfg.marquee.collapsed_width = 30;
         cfg.marquee.collapsed_height = 10;
-        assert_eq!(
-            slide_collapsed_size(&cfg, SlideKind::Marquee),
-            (40.0, 16.0)
-        );
+        assert_eq!(slide_collapsed_size(&cfg, SlideKind::Marquee), (40.0, 16.0));
         cfg.marquee.collapsed_width = 240;
         cfg.marquee.collapsed_height = 44;
         assert_eq!(

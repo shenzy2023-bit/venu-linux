@@ -36,7 +36,9 @@ impl FileDialog for NativeFileDialog {
         }
 
         let mut zenity = Command::new("zenity");
-        zenity.arg("--file-selection").arg(format!("--title={title}"));
+        zenity
+            .arg("--file-selection")
+            .arg(format!("--title={title}"));
         if !extensions.is_empty() {
             let filter = extensions
                 .iter()

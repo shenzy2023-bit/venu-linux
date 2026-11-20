@@ -101,7 +101,14 @@ impl Painter {
             self.glyph(r, glyph, 12.0, cx, cy, theme::fade(cfg.notch.accent, alpha));
         } else {
             self.dot(r, cx, cy, chip, theme::fade(self.pal.well, alpha * 1.3));
-            self.glyph(r, glyph, 12.0, cx, cy, theme::fade(self.pal.text_mid, alpha));
+            self.glyph(
+                r,
+                glyph,
+                12.0,
+                cx,
+                cy,
+                theme::fade(self.pal.text_mid, alpha),
+            );
         }
     }
 
@@ -160,12 +167,7 @@ impl Painter {
 
     /// Floating right-click context menu card, rows, icons, separators,
     /// hover/selection highlight, and toggle switches.
-    pub(super) fn paint_menu(
-        &mut self,
-        r: &mut dyn Renderer2D,
-        cfg: &AppConfig,
-        menu: &MenuView,
-    ) {
+    pub(super) fn paint_menu(&mut self, r: &mut dyn Renderer2D, cfg: &AppConfig, menu: &MenuView) {
         let a = menu.alpha();
         if a <= 0.004 {
             return;
@@ -203,13 +205,7 @@ impl Painter {
             card.right - 0.5,
             card.bottom - 0.5,
         );
-        self.stroke_rrect(
-            r,
-            edge,
-            radius - 0.5,
-            1.0,
-            theme::fade(colors.divider, a),
-        );
+        self.stroke_rrect(r, edge, radius - 0.5, 1.0, theme::fade(colors.divider, a));
 
         // Sliding hover/press highlight under the rows.
         let hl_alpha = menu.hl_alpha.value.clamp(0.0, 1.0) * a;
@@ -815,12 +811,7 @@ impl Painter {
             };
             let shown = if entry.exists { alpha } else { alpha * 0.4 };
             let tile_rect = tile.rect;
-            self.fill_rrect(
-                r,
-                tile_rect,
-                10.0,
-                theme::fade(self.pal.well, shown * 1.2),
-            );
+            self.fill_rrect(r, tile_rect, 10.0, theme::fade(self.pal.well, shown * 1.2));
 
             let cx = (tile_rect.left + tile_rect.right) * 0.5;
             let icon_rect = Rect::new(
@@ -829,10 +820,9 @@ impl Painter {
                 cx + 16.0,
                 tile_rect.top + 38.0,
             );
-            let drawn = snap
-                .icons
-                .get(&entry.path)
-                .is_some_and(|icon_px| self.draw_shelf_icon(r, &entry.path, icon_px, icon_rect, shown));
+            let drawn = snap.icons.get(&entry.path).is_some_and(|icon_px| {
+                self.draw_shelf_icon(r, &entry.path, icon_px, icon_rect, shown)
+            });
             if !drawn {
                 self.fill_rrect(r, icon_rect, 7.0, theme::fade(self.pal.well, shown * 2.5));
                 let is_folder = Path::new(&entry.path).extension().is_none();

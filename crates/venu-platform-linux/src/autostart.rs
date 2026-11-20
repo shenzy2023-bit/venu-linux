@@ -133,11 +133,7 @@ mod tests {
 
     impl TempXdgGuard {
         fn new(name: &str) -> Self {
-            let unique = format!(
-                "venu-autostart-test-{}-{}",
-                name,
-                std::process::id()
-            );
+            let unique = format!("venu-autostart-test-{}-{}", name, std::process::id());
             let root = std::env::temp_dir().join(unique);
             let _ = fs::remove_dir_all(&root);
             fs::create_dir_all(&root).expect("create temp XDG_CONFIG_HOME");

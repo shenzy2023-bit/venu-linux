@@ -17,23 +17,17 @@ const MAX_NATIVE_NOTIFICATIONS: usize = 4;
 /// rows cannot reappear after a local clear/dismiss.
 const MAX_DISMISSED_NATIVE_KEYS: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NotificationLevel {
+    #[default]
     Info,
     Success,
     Warning,
     Action,
 }
 
-impl Default for NotificationLevel {
-    fn default() -> Self {
-        Self::Info
-    }
-}
-
 impl NotificationLevel {
-    #[allow(dead_code)]
     pub fn badge_color(self) -> [f32; 4] {
         match self {
             Self::Info => [0.22, 0.74, 0.97, 1.0],    // Cyan
@@ -150,7 +144,19 @@ impl NotificationCenter {
         duration: f32,
         allowed_apps: &[String],
     ) -> bool {
-        let (timestamp_secs, time_str) = current_time_formatted();
+        let stamp = current_time_formatted();
+        self.push_with_time((app, title, body), level, duration, allowed_apps, stamp)
+    }
+
+    /// Push a new notification with an explicit `(timestamp_secs, time_str)` stamp.
+    pub fn push_with_time(
+        &mut self,
+        (app, title, body): (&str, &str, &str),
+        level: NotificationLevel,
+        duration: f32,
+        allowed_apps: &[String],
+        (timestamp_secs, time_str): (u64, String),
+    ) -> bool {
         let id = NEXT_NOTIF_ID.fetch_add(1, Ordering::SeqCst);
 
         let notif = Notification {
@@ -242,7 +248,6 @@ impl NotificationCenter {
         self.active_toast = None;
     }
 
-    #[allow(dead_code)]
     pub fn mark_all_read(&mut self) {
         self.revision += 1;
         for item in &mut self.items {
@@ -250,7 +255,6 @@ impl NotificationCenter {
         }
     }
 
-    #[allow(dead_code)]
     pub fn dismiss_item(&mut self, id: u64) {
         self.revision += 1;
         let source_key = self
@@ -279,7 +283,7 @@ impl NotificationCenter {
         duration: f32,
         allow_toast: bool,
     ) {
-        incoming.sort_by(|a, b| b.timestamp_secs.cmp(&a.timestamp_secs));
+        incoming.sort_by_key(|a| std::cmp::Reverse(a.timestamp_secs));
         incoming.truncate(MAX_NATIVE_NOTIFICATIONS);
 
         let mut newest_added = None;
@@ -340,7 +344,7 @@ impl NotificationCenter {
         }
 
         self.items
-            .sort_by(|a, b| b.timestamp_secs.cmp(&a.timestamp_secs));
+            .sort_by_key(|a| std::cmp::Reverse(a.timestamp_secs));
         let mut native_kept = 0;
         self.items.retain(|item| {
             if item.source_key.is_some() {
@@ -506,6 +510,8 @@ pub struct UsageSnapshot {
 /// JSON payload received over the local `/usage` Webhook endpoint.
 #[derive(Debug, Deserialize)]
 pub struct UsagePayload {
+    #[serde(default)]
+    pub provider: Option<String>,
     pub context_used_pct: Option<f32>,
     pub cost_usd: Option<f64>,
     pub rate_5h_pct: Option<f32>,
@@ -513,6 +519,12 @@ pub struct UsagePayload {
     pub rate_7d_pct: Option<f32>,
     pub rate_7d_resets_at: Option<String>,
 }
+
+pub use super::usage::{
+    apply_codexbar_poll_result, mark_codexbar_poll_failed, parse_codexbar_json,
+    provider_usage_revision, provider_usage_store, update_provider_from_hook, ProviderUsage,
+    RateWindow, UsageStore,
+};
 
 static USAGE_STORE: parking_lot::RwLock<Option<Arc<RwLock<UsageSnapshot>>>> =
     parking_lot::RwLock::new(None);
@@ -522,6 +534,10 @@ static USAGE_REVISION: AtomicU64 = AtomicU64::new(0);
 
 pub fn usage_revision() -> u64 {
     USAGE_REVISION.load(Ordering::Acquire)
+}
+
+pub(crate) fn bump_usage_revision() {
+    USAGE_REVISION.fetch_add(1, Ordering::AcqRel);
 }
 
 pub fn usage_store() -> Arc<RwLock<UsageSnapshot>> {
@@ -729,8 +745,7 @@ fn handle_webhook_client(
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs();
-                    let store = usage_store();
-                    *store.write() = UsageSnapshot {
+                    let snapshot = UsageSnapshot {
                         context_used_pct: payload.context_used_pct,
                         cost_usd: payload.cost_usd,
                         rate_5h_pct: payload.rate_5h_pct,
@@ -739,7 +754,10 @@ fn handle_webhook_client(
                         rate_7d_resets_at: payload.rate_7d_resets_at,
                         updated_at_secs: epoch,
                     };
-                    USAGE_REVISION.fetch_add(1, Ordering::AcqRel);
+                    update_provider_from_hook(
+                        payload.provider.as_deref().unwrap_or("claude"),
+                        snapshot,
+                    );
 
                     let resp_body = r#"{"status":"ok","delivered":true}"#;
                     let resp = format!(
@@ -823,12 +841,10 @@ pub fn start_webhook_server(port: u16, initial_allowed: Vec<String>) {
     std::thread::Builder::new()
         .name("notch-webhook".into())
         .spawn(move || {
-            for stream in listener.incoming() {
-                if let Ok(stream) = stream {
-                    let store_clone = Arc::clone(&store);
-                    let allowed_clone = Arc::clone(&allowed_arc);
-                    handle_webhook_client(stream, store_clone, allowed_clone);
-                }
+            for stream in listener.incoming().flatten() {
+                let store_clone = Arc::clone(&store);
+                let allowed_clone = Arc::clone(&allowed_arc);
+                handle_webhook_client(stream, store_clone, allowed_clone);
             }
         })
         .ok();

@@ -39,6 +39,17 @@ impl LinuxSystemStats {
         let rates = device.utilization_rates().ok()?;
         Some(rates.gpu as f32)
     }
+
+    #[cfg(test)]
+    fn new_without_nvml() -> Self {
+        let refresh = RefreshKind::nothing()
+            .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
+            .with_memory(MemoryRefreshKind::nothing().with_ram());
+        let mut system = System::new_with_specifics(refresh);
+        system.refresh_cpu_usage();
+        system.refresh_memory();
+        Self { system, nvml: None }
+    }
 }
 
 impl SystemStats for LinuxSystemStats {
@@ -73,5 +84,14 @@ mod tests {
         if let Some(gpu) = snap.gpu_percent {
             assert!((0.0..=100.0).contains(&gpu));
         }
+    }
+
+    #[test]
+    fn sample_without_nvml_returns_none_gpu_cleanly() {
+        let mut stats = LinuxSystemStats::new_without_nvml();
+        let snap = stats.sample();
+        assert!(snap.gpu_percent.is_none());
+        assert!(snap.ram_total_gb > 0.0);
+        assert!((0.0..=100.0).contains(&snap.cpu_percent));
     }
 }

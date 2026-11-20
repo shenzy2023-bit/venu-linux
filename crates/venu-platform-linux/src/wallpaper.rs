@@ -344,7 +344,10 @@ SlidePaths=/usr/share/wallpapers/
         }
         let accent = extract_accent_color(&DynamicImage::ImageRgba8(img));
         assert!(accent[0] > 0.85, "expected strong red channel: {accent:?}");
-        assert!(accent[1] > 0.40 && accent[1] < 0.70, "expected mid green channel: {accent:?}");
+        assert!(
+            accent[1] > 0.40 && accent[1] < 0.70,
+            "expected mid green channel: {accent:?}"
+        );
         assert!(accent[2] < 0.25, "expected low blue channel: {accent:?}");
         assert_eq!(accent[3], 1.0);
     }

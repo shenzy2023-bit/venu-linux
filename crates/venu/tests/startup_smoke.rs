@@ -241,6 +241,8 @@ struct WindowInfo {
 }
 
 unsafe extern "system" fn collect_process_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `process_windows` passes a valid pointer to `(u32, Vec<WindowInfo>)` for the
+    // synchronous duration of `EnumWindows`, and `EnumWindows` guarantees a live `HWND`.
     let (process_id, windows) = &mut *(lparam.0 as *mut (u32, Vec<WindowInfo>));
     let mut owner = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut owner));
@@ -263,6 +265,8 @@ unsafe extern "system" fn collect_process_window(hwnd: HWND, lparam: LPARAM) -> 
 
 fn process_windows(process_id: u32) -> Vec<WindowInfo> {
     let mut search = (process_id, Vec::new());
+    // SAFETY: `search` stays pinned on the stack while synchronous `EnumWindows` invokes
+    // `collect_process_window` with this `LPARAM` pointer.
     unsafe {
         let _ = EnumWindows(
             Some(collect_process_window),
@@ -284,6 +288,8 @@ fn wait_for_window(child: &mut ChildProcess, title: &str, phase: &str) -> HWND {
     loop {
         child.assert_running(phase);
         if let Some(hwnd) = find_process_window(child.id(), title) {
+            // SAFETY: `hwnd` was just returned by `EnumWindows` for this live child process,
+            // and `IsWindowVisible` tolerates stale handles safely.
             if unsafe { IsWindowVisible(hwnd).as_bool() } {
                 return hwnd;
             }
@@ -353,6 +359,8 @@ fn wait_for_hidden_window(child: &mut ChildProcess, title: &str, phase: &str) {
     loop {
         child.assert_running(phase);
         let hidden = find_process_window(child.id(), title)
+            // SAFETY: `hwnd` came from `EnumWindows` for this child process; `IsWindowVisible`
+            // performs a read-only HWND visibility query.
             .is_none_or(|hwnd| unsafe { !IsWindowVisible(hwnd).as_bool() });
         if hidden {
             return;
@@ -366,6 +374,8 @@ fn wait_for_hidden_window(child: &mut ChildProcess, title: &str, phase: &str) {
 
 fn close_settings(child: &mut ChildProcess, phase: &str) {
     let hwnd = wait_for_window(child, SETTINGS_TITLE, phase);
+    // SAFETY: `hwnd` is the live Settings window handle found by `wait_for_window`;
+    // `WM_CLOSE` with zero `WPARAM`/`LPARAM` takes no pointers.
     unsafe {
         PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).expect("post close request");
     }
@@ -406,6 +416,8 @@ fn tray_default_startup_and_settings_restore_work_at_runtime() {
     app.assert_running("primary Settings window opened");
 
     close_settings(&mut app, "Settings window is visible before close");
+    // SAFETY: `tray` is the child's tray message HWND returned by `wait_for_window_handle`;
+    // `WM_TRAY_ICON` with `WM_LBUTTONUP` passes scalar message constants only.
     unsafe {
         PostMessageW(tray, WM_TRAY_ICON, WPARAM(0), LPARAM(WM_LBUTTONUP as isize))
             .expect("post tray click");

@@ -26,6 +26,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use venu_core::notch::notify::NotificationLevel;
 
+use crate::runtime_dir::{current_uid, ensure_private_parent_dir, resolve_runtime_path};
+
 /// Default local HTTP webhook port (matches `venu-core` & Windows Venu).
 pub const DEFAULT_WEBHOOK_PORT: u16 = 18923;
 const UNIX_SOCKET_NAME: &str = "venu-agent.sock";
@@ -57,12 +59,12 @@ pub fn resolve_unix_socket_path(
     home: Option<&OsStr>,
     uid: u32,
 ) -> PathBuf {
-    resolve_xdg_path(xdg_runtime_dir, xdg_cache_home, home, UNIX_SOCKET_NAME, uid)
+    resolve_runtime_path(xdg_runtime_dir, xdg_cache_home, home, UNIX_SOCKET_NAME, uid)
 }
 
 /// Returns the preferred path for the local webhook authentication token file.
 pub fn default_webhook_token_path() -> PathBuf {
-    resolve_xdg_path(
+    resolve_runtime_path(
         std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
         std::env::var_os("XDG_CACHE_HOME").as_deref(),
         std::env::var_os("HOME").as_deref(),
@@ -71,77 +73,10 @@ pub fn default_webhook_token_path() -> PathBuf {
     )
 }
 
-fn resolve_xdg_path(
-    runtime: Option<&OsStr>,
-    cache: Option<&OsStr>,
-    home: Option<&OsStr>,
-    name: &str,
-    uid: u32,
-) -> PathBuf {
-    if let Some(dir) = runtime.filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join(name);
-    }
-    if let Some(dir) = cache.filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join("venu").join(name);
-    }
-    if let Some(dir) = home.filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join(".cache").join("venu").join(name);
-    }
-    PathBuf::from(format!("/tmp/venu-{uid}")).join(name)
-}
-
-fn current_uid() -> u32 {
-    std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(0)
-}
-
-fn is_private_venu_dir(dir: &Path) -> bool {
-    dir.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n == "venu" || n.starts_with("venu-"))
-}
-
-fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return Ok(());
-    };
-    if is_private_venu_dir(parent) {
-        if let Some(grandparent) = parent.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(grandparent)?;
-        }
-        match std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
-            .create(parent)
-        {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                let meta = std::fs::symlink_metadata(parent)?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "venu directory path must be a real directory",
-                    ));
-                }
-                if meta.uid() != current_uid() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "venu directory is not owned by the current user",
-                    ));
-                }
-                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-            }
-            Err(err) => return Err(err),
-        }
-    } else {
-        std::fs::create_dir_all(parent)?;
-    }
-    Ok(())
-}
-
 /// Reads an existing valid webhook token at `path` (enforcing `0o600` permissions),
 /// or generates and atomically installs a fresh 64-character lowercase hex token from `/dev/urandom`.
 pub fn ensure_webhook_token_at(path: &Path) -> std::io::Result<String> {
-    ensure_parent_dir(path)?;
+    ensure_private_parent_dir(path)?;
     let uid = current_uid();
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -269,6 +204,7 @@ pub enum WebhookEvent {
         timestamp_secs: u64,
     },
     Usage {
+        provider: Option<String>,
         context_used_pct: Option<f32>,
         cost_usd: Option<f64>,
         rate_5h_pct: Option<f32>,
@@ -410,7 +346,7 @@ impl Drop for WebhookServer {
 }
 
 fn bind_unix_listener(path: &Path) -> std::io::Result<UnixListener> {
-    ensure_parent_dir(path)?;
+    ensure_private_parent_dir(path)?;
     if std::fs::symlink_metadata(path).is_ok() {
         let _ = std::fs::remove_file(path);
     }
@@ -573,7 +509,9 @@ fn handle_stream(
     auth_token: Option<&str>,
 ) {
     let resp = match read_http_request(&mut stream) {
-        ReadRequest::Ok(req_str) => process_http_request(&req_str, events, allowed_apps, auth_token, true),
+        ReadRequest::Ok(req_str) => {
+            process_http_request(&req_str, events, allowed_apps, auth_token, true)
+        }
         ReadRequest::TooLarge { .. } => http_response(
             "413 Payload Too Large",
             r#"{"status":"error","message":"Payload too large"}"#,
@@ -730,10 +668,7 @@ fn process_post_payload(
             "stop" | "done" | "idle" => ActivityState::Stop,
             _ => return None,
         };
-        let app = json_str(&obj, "app")
-            .unwrap_or("System")
-            .trim()
-            .to_string();
+        let app = json_str(&obj, "app").unwrap_or("System").trim().to_string();
         let allowed = is_app_allowed(allowed_apps, &app);
         push_event(
             events,
@@ -749,6 +684,7 @@ fn process_post_payload(
 
     if path == "/usage" {
         let event = WebhookEvent::Usage {
+            provider: json_str(&obj, "provider").map(str::to_string),
             context_used_pct: json_f64(&obj, "context_used_pct").map(|v| v as f32),
             cost_usd: json_f64(&obj, "cost_usd"),
             rate_5h_pct: json_f64(&obj, "rate_5h_pct").map(|v| v as f32),
@@ -761,10 +697,7 @@ fn process_post_payload(
         return Some(r#"{"status":"ok","delivered":true}"#.to_string());
     }
 
-    let app = json_str(&obj, "app")
-        .unwrap_or("System")
-        .trim()
-        .to_string();
+    let app = json_str(&obj, "app").unwrap_or("System").trim().to_string();
     let title = json_str(&obj, "title")
         .unwrap_or("Alert")
         .trim()
@@ -946,10 +879,8 @@ impl<'a> JsonParser<'a> {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let hex = std::str::from_utf8(
-                                self.bytes.get(self.pos..self.pos + 4)?,
-                            )
-                            .ok()?;
+                            let hex = std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?)
+                                .ok()?;
                             let code = u32::from_str_radix(hex, 16).ok()?;
                             self.pos += 4;
                             out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
@@ -1054,7 +985,7 @@ mod tests {
         let act_resp = send_http(port, &act_req);
         assert!(act_resp.contains(r#""tracked":true"#));
 
-        let usage_body = r#"{"context_used_pct":42.5,"cost_usd":1.23,"rate_5h_pct":10.0,"rate_5h_resets_at":null}"#;
+        let usage_body = r#"{"provider":"claude","context_used_pct":42.5,"cost_usd":1.23,"rate_5h_pct":10.0,"rate_5h_resets_at":null}"#;
         let usage_req = format!(
             "POST /usage HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
             usage_body.len(),
@@ -1062,6 +993,14 @@ mod tests {
         );
         let usage_resp = send_http(port, &usage_req);
         assert!(usage_resp.contains(r#""delivered":true"#));
+
+        let legacy_usage_body = r#"{"context_used_pct":15.0}"#;
+        let legacy_usage_req = format!(
+            "POST /usage HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            legacy_usage_body.len(),
+            legacy_usage_body
+        );
+        assert!(send_http(port, &legacy_usage_req).contains(r#""delivered":true"#));
 
         let notif_body = r#"{"app":"Codex","title":"Codex CLI","body":"Done \"ok\"","level":"success","duration":4.5}"#;
         let notif_req = format!(
@@ -1073,7 +1012,7 @@ mod tests {
         assert!(notif_resp.contains(r#""delivered":true"#));
 
         let events = server.drain_events();
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 4);
         assert!(matches!(
             &events[0],
             WebhookEvent::Activity {
@@ -1086,14 +1025,23 @@ mod tests {
         assert!(matches!(
             &events[1],
             WebhookEvent::Usage {
+                provider: Some(prov),
                 context_used_pct: Some(pct),
                 cost_usd: Some(cost),
                 rate_5h_resets_at: None,
                 ..
-            } if (*pct - 42.5).abs() < 0.01 && (*cost - 1.23).abs() < 0.001
+            } if prov == "claude" && (*pct - 42.5).abs() < 0.01 && (*cost - 1.23).abs() < 0.001
         ));
         assert!(matches!(
             &events[2],
+            WebhookEvent::Usage {
+                provider: None,
+                context_used_pct: Some(pct),
+                ..
+            } if (*pct - 15.0).abs() < 0.01
+        ));
+        assert!(matches!(
+            &events[3],
             WebhookEvent::Notification {
                 app,
                 title,
@@ -1218,7 +1166,12 @@ mod tests {
             PathBuf::from("/run/user/12/venu-agent.sock")
         );
         assert_eq!(
-            resolve_unix_socket_path(None, Some(OsStr::new("/cache")), Some(OsStr::new("/home/u")), 12),
+            resolve_unix_socket_path(
+                None,
+                Some(OsStr::new("/cache")),
+                Some(OsStr::new("/home/u")),
+                12
+            ),
             PathBuf::from("/cache/venu/venu-agent.sock")
         );
         assert_eq!(
@@ -1245,7 +1198,9 @@ mod tests {
 
         let token = ensure_webhook_token_at(&path).unwrap();
         assert_eq!(token.len(), 64);
-        assert!(token.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert!(token
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
         assert_eq!(
             std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
             0o700
@@ -1308,20 +1263,16 @@ mod tests {
             assert!(resp.contains("Unauthorized"), "got: {resp}");
             assert!(server.drain_events().is_empty());
         }
-        assert!(
-            send_http(
-                port,
-                &req("Authorization: bEaReR abcDEF0123456789abcdef0123456789\r\n")
-            )
-            .contains("200 OK")
-        );
-        assert!(
-            send_http(
-                port,
-                &req("X-Venu-Token: abcDEF0123456789abcdef0123456789\r\n")
-            )
-            .contains("200 OK")
-        );
+        assert!(send_http(
+            port,
+            &req("Authorization: bEaReR abcDEF0123456789abcdef0123456789\r\n")
+        )
+        .contains("200 OK"));
+        assert!(send_http(
+            port,
+            &req("X-Venu-Token: abcDEF0123456789abcdef0123456789\r\n")
+        )
+        .contains("200 OK"));
         assert_eq!(server.drain_events().len(), 2);
         server.stop();
     }

@@ -103,7 +103,8 @@ fn resolve_hooks_dir(override_dir: Option<&Path>, home: &Path) -> PathBuf {
         return installed_dir;
     }
 
-    let manifest_repo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/notch-hooks");
+    let manifest_repo_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/notch-hooks");
     if manifest_repo_dir.is_dir() {
         return fs::canonicalize(&manifest_repo_dir).unwrap_or(manifest_repo_dir);
     }
@@ -164,10 +165,7 @@ fn write_with_backup(
         if !backup_path.exists() {
             if !dry_run {
                 fs::copy(path, &backup_path).map_err(|e| {
-                    format!(
-                        "failed to create backup {}: {e}",
-                        backup_path.display()
-                    )
+                    format!("failed to create backup {}: {e}", backup_path.display())
                 })?;
             }
             report.backups.push(backup_path);
@@ -181,9 +179,8 @@ fn write_with_backup(
 
     if !dry_run {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!("failed to create directory {}: {e}", parent.display())
-            })?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
         }
         fs::write(path, new_content)
             .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
@@ -257,11 +254,12 @@ fn ensure_command_hook(
                 .get("command")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if is_cmd && is_venu_command(cmd) {
-                if !found {
-                    hook_obj.insert("command".to_string(), Value::String(desired_cmd.to_string()));
-                    found = true;
-                }
+            if is_cmd && is_venu_command(cmd) && !found {
+                hook_obj.insert(
+                    "command".to_string(),
+                    Value::String(desired_cmd.to_string()),
+                );
+                found = true;
             }
         }
     }
@@ -355,12 +353,7 @@ fn configure_claude_code(
                     &activity_cmd,
                     &mut report.warnings,
                 );
-                ensure_command_hook(
-                    hooks_obj,
-                    "Notification",
-                    &notify_cmd,
-                    &mut report.warnings,
-                );
+                ensure_command_hook(hooks_obj, "Notification", &notify_cmd, &mut report.warnings);
                 ensure_command_hook(hooks_obj, "Stop", &notify_cmd, &mut report.warnings);
             }
             _ => {
@@ -483,7 +476,9 @@ fn configure_codex_cli(
     }
 
     let codex_cmd = script_path(hooks_dir, "codex-notify.sh");
-    let desired_line = format!("notify = [{}]", serde_json::to_string(&codex_cmd).unwrap());
+    let serialized_cmd = serde_json::to_string(&codex_cmd)
+        .map_err(|e| format!("failed to serialize codex hook path: {e}"))?;
+    let desired_line = format!("notify = [{serialized_cmd}]");
     let content = existing.unwrap_or_default();
 
     let updated = update_codex_toml(&content, &desired_line, opts.remove, &path, report);
@@ -498,8 +493,7 @@ fn configure_codex_cli(
 }
 
 fn is_toml_section_header(trimmed: &str) -> bool {
-    trimmed.starts_with('[') && !trimmed.starts_with("[[")
-        || trimmed.starts_with("[[")
+    trimmed.starts_with('[') && !trimmed.starts_with("[[") || trimmed.starts_with("[[")
 }
 
 fn is_top_level_notify_line(trimmed: &str) -> bool {
@@ -665,7 +659,11 @@ mod tests {
         };
 
         let report = run_setup_hooks(&opts).unwrap();
-        assert!(report.warnings.is_empty(), "warnings: {:?}", report.warnings);
+        assert!(
+            report.warnings.is_empty(),
+            "warnings: {:?}",
+            report.warnings
+        );
         assert_eq!(report.actions.len(), 3);
 
         let claude_raw = fs::read_to_string(home.join(".claude/settings.json")).unwrap();
@@ -699,7 +697,10 @@ mod tests {
         let agy: Value = serde_json::from_str(&agy_raw).unwrap();
         assert_eq!(
             agy["hooks"]["Stop"][0]["hooks"][0]["command"],
-            hooks.join("antigravity-notify.sh").to_string_lossy().as_ref()
+            hooks
+                .join("antigravity-notify.sh")
+                .to_string_lossy()
+                .as_ref()
         );
     }
 
@@ -728,7 +729,13 @@ mod tests {
         let claude: Value =
             serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
                 .unwrap();
-        assert_eq!(claude["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            claude["hooks"]["UserPromptSubmit"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(claude["hooks"]["Notification"].as_array().unwrap().len(), 1);
         assert_eq!(claude["hooks"]["Stop"].as_array().unwrap().len(), 1);
     }

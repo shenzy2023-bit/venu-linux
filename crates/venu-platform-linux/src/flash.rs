@@ -3,9 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
-use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cosmic_text::{Buffer, SwashContent};
 use smithay_client_toolkit::{
@@ -19,8 +18,7 @@ use smithay_client_toolkit::{
     shm::{slot::SlotPool, Shm},
 };
 use tiny_skia::{
-    BlendMode, Color, FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke,
-    Transform,
+    BlendMode, Color, FillRule, FilterQuality, Paint, Pixmap, PixmapPaint, Stroke, Transform,
 };
 use wayland_client::{
     protocol::{wl_output, wl_shm, wl_surface},
@@ -30,7 +28,9 @@ use wayland_client::{
 use venu_core::config::{FlashBackground, FlashConfig, FlashContent, FlashLayout};
 use venu_core::flash::{draw_params, FlashFrameState};
 use venu_core::notch::layout::Rect;
-use venu_core::platform::{FontWeight, ImageData, ImageId, Renderer2D, TextAlign, TextStyle, TextVAlign};
+use venu_core::platform::{
+    FontWeight, ImageData, ImageId, Renderer2D, TextAlign, TextStyle, TextVAlign,
+};
 
 use crate::renderer::{blend_premul, rounded_rect_path, LinuxRenderer};
 use crate::window::LinuxAppLoop;
@@ -41,27 +41,38 @@ pub const BG_RADIUS: f32 = 28.0;
 /// Gap between the text and the image when a flash carries both.
 pub const BLOCK_GAP: f32 = 32.0;
 
+/// In-process immediate preview trigger shared across GUI and overlay loop.
+pub static FLASH_PREVIEW_REQUESTED: AtomicBool = AtomicBool::new(false);
+
 const PREVIEW_SIGNAL_FILENAME: &str = "venu-flash-preview";
 
 /// Preferred cross-process preview signal file:
 /// `$XDG_RUNTIME_DIR/venu-flash-preview`, falling back to
-/// `/tmp/venu-flash-preview-<uid>`.
+/// `$XDG_CACHE_HOME/venu/venu-flash-preview` -> `~/.cache/venu/venu-flash-preview` ->
+/// `/tmp/venu-<uid>/venu-flash-preview`.
 pub fn flash_preview_signal_path() -> PathBuf {
-    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join(PREVIEW_SIGNAL_FILENAME);
-    }
-    let uid = std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(0);
-    PathBuf::from(format!("/tmp/{PREVIEW_SIGNAL_FILENAME}-{uid}"))
+    let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR");
+    let xdg_cache = std::env::var_os("XDG_CACHE_HOME");
+    let home = std::env::var_os("HOME");
+    crate::runtime_dir::resolve_runtime_path(
+        xdg_runtime.as_deref(),
+        xdg_cache.as_deref(),
+        home.as_deref(),
+        PREVIEW_SIGNAL_FILENAME,
+        crate::runtime_dir::current_uid(),
+    )
 }
 
 /// Request an immediate flash preview both in-process and across processes.
 pub fn request_flash_preview() {
-    crate::gui::FLASH_PREVIEW_REQUESTED.store(true, Ordering::Release);
+    FLASH_PREVIEW_REQUESTED.store(true, Ordering::Release);
     let path = flash_preview_signal_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    if let Err(err) = crate::runtime_dir::ensure_private_parent_dir(&path) {
+        eprintln!(
+            "[venu-flash] failed to prepare runtime dir for {}: {err}",
+            path.display()
+        );
+        return;
     }
     let _ = std::fs::write(&path, b"1");
 }
@@ -69,7 +80,7 @@ pub fn request_flash_preview() {
 /// Check and consume any pending flash preview request (in-process atomic or
 /// cross-process signal file).
 pub fn consume_flash_preview() -> bool {
-    let mut requested = crate::gui::FLASH_PREVIEW_REQUESTED.swap(false, Ordering::AcqRel);
+    let mut requested = FLASH_PREVIEW_REQUESTED.swap(false, Ordering::AcqRel);
     let path = flash_preview_signal_path();
     if path.exists() {
         let _ = std::fs::remove_file(&path);
@@ -161,13 +172,7 @@ impl FlashRenderer {
         &self.renderer
     }
 
-    pub fn render(
-        &mut self,
-        cfg: &FlashConfig,
-        state: &FlashFrameState,
-        width: u32,
-        height: u32,
-    ) {
+    pub fn render(&mut self, cfg: &FlashConfig, state: &FlashFrameState, width: u32, height: u32) {
         render_flash_frame_inner(
             &mut self.renderer,
             Some(&mut self.images),
@@ -211,7 +216,7 @@ struct ImagePart {
 
 fn render_flash_frame_inner(
     renderer: &mut LinuxRenderer,
-    mut image_cache: Option<&mut ImageCache>,
+    image_cache: Option<&mut ImageCache>,
     cfg: &FlashConfig,
     state: &FlashFrameState,
     width: u32,
@@ -235,7 +240,7 @@ fn render_flash_frame_inner(
     };
 
     let image_part = if show_image {
-        build_image_part(renderer, image_cache.as_deref_mut(), cfg, state.turn, width, height)
+        build_image_part(renderer, image_cache, cfg, state.turn, width, height)
     } else {
         None
     };
@@ -320,7 +325,14 @@ fn render_flash_frame_inner(
     }
 
     if let Some(tp) = &text_part {
-        paint_text(renderer, &mut card, cfg, state, tp, (card_cx + text_c.0, card_cy + text_c.1));
+        paint_text(
+            renderer,
+            &mut card,
+            cfg,
+            state,
+            tp,
+            (card_cx + text_c.0, card_cy + text_c.1),
+        );
     }
 
     let xform = Transform::from_translate(-card_cx, -card_cy)
@@ -379,7 +391,12 @@ fn build_text_part(
     let h = (line_count as f32 * line_height).max(1.0);
     let w = max_line_w.max(1.0);
 
-    Some(TextPart { buffer, box_w, w, h })
+    Some(TextPart {
+        buffer,
+        box_w,
+        w,
+        h,
+    })
 }
 
 fn build_image_part(
@@ -403,8 +420,10 @@ fn build_image_part(
         let mut pixmap = Pixmap::new(data.width, data.height)?;
         for (dst, src) in pixmap
             .data_mut()
-            .chunks_exact_mut(4)
-            .zip(data.rgba.chunks_exact(4))
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(data.rgba.as_chunks::<4>().0.iter())
         {
             let a = src[3] as f32 / 255.0;
             dst[0] = (src[0] as f32 * a).round().min(255.0) as u8;
@@ -412,7 +431,11 @@ fn build_image_part(
             dst[2] = (src[2] as f32 * a).round().min(255.0) as u8;
             dst[3] = src[3];
         }
-        (ImageSource::Transient(pixmap), data.width as f32, data.height as f32)
+        (
+            ImageSource::Transient(pixmap),
+            data.width as f32,
+            data.height as f32,
+        )
     };
 
     if img_w <= 0.0 || img_h <= 0.0 {
@@ -449,22 +472,34 @@ fn paint_background(card: &mut Pixmap, cfg: &FlashConfig, card_w: f32, card_h: f
         FlashBackground::Blur => [0.06, 0.08, 0.12, strength * 0.30],
     };
 
-    let mut paint = Paint::default();
-    paint.anti_alias = true;
-    paint.set_color(Color::from_rgba(
-        fill_rgba[0].clamp(0.0, 1.0),
-        fill_rgba[1].clamp(0.0, 1.0),
-        fill_rgba[2].clamp(0.0, 1.0),
-        fill_rgba[3].clamp(0.0, 1.0),
-    )
-    .unwrap_or(Color::TRANSPARENT));
-    card.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    let mut paint = Paint {
+        anti_alias: true,
+        ..Paint::default()
+    };
+    paint.set_color(
+        Color::from_rgba(
+            fill_rgba[0].clamp(0.0, 1.0),
+            fill_rgba[1].clamp(0.0, 1.0),
+            fill_rgba[2].clamp(0.0, 1.0),
+            fill_rgba[3].clamp(0.0, 1.0),
+        )
+        .unwrap_or(Color::TRANSPARENT),
+    );
+    card.fill_path(
+        &path,
+        &paint,
+        FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
 
     if cfg.bg_kind == FlashBackground::Frosted {
         let inset = Rect::new(0.5, 0.5, (card_w - 0.5).max(0.5), (card_h - 0.5).max(0.5));
         if let Some(stroke_path) = rounded_rect_path(inset, (BG_RADIUS - 0.5).max(0.0)) {
-            let mut stroke_paint = Paint::default();
-            stroke_paint.anti_alias = true;
+            let mut stroke_paint = Paint {
+                anti_alias: true,
+                ..Paint::default()
+            };
             stroke_paint.set_color(
                 Color::from_rgba(1.0, 1.0, 1.0, (strength * 0.25).clamp(0.0, 1.0))
                     .unwrap_or(Color::TRANSPARENT),
@@ -797,12 +832,6 @@ impl FlashSurface {
     }
 }
 
-/// Ensure unused `PathBuilder` import warning never triggers if unused.
-#[allow(dead_code)]
-fn _unused_path_builder_marker() -> Option<PathBuilder> {
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,7 +859,12 @@ mod tests {
         render_flash_frame(&mut renderer, &cfg, &state, 800, 450);
 
         let data = renderer.pixmap().data();
-        let non_zero = data.chunks_exact(4).filter(|px| px[3] > 0).count();
+        let non_zero = data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .count();
         assert!(non_zero > 100, "expected rendered pixels, got {non_zero}");
         // Corner should remain transparent.
         assert_eq!(data[3], 0);
@@ -868,7 +902,9 @@ mod tests {
             let non_zero = renderer
                 .pixmap()
                 .data()
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[3] > 0)
                 .count();
             assert!(non_zero > 100, "layout {layout:?} produced empty frame");

@@ -294,7 +294,7 @@ fn newest_files(folder: &str, count: usize) -> Vec<ShelfEntry> {
             Some((modified, entry.path().to_string_lossy().into_owned()))
         })
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
     files
         .into_iter()
         .take(count)
@@ -323,17 +323,19 @@ fn hidden(name: &std::ffi::OsStr, _meta: &std::fs::Metadata) -> bool {
 /// Shell bitmaps arrive either with no alpha at all (photo thumbnails) or
 /// with straight alpha (icons). Direct2D wants premultiplied.
 pub fn normalise_alpha(bgra: &mut [u8]) {
-    if bgra.chunks_exact(4).all(|px| px[3] == 0) {
-        for px in bgra.chunks_exact_mut(4) {
+    if bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 0) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         return;
     }
     let straight = bgra
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .any(|px| px[0] > px[3] || px[1] > px[3] || px[2] > px[3]);
     if straight {
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             let a = px[3] as u32;
             for c in &mut px[..3] {
                 *c = ((*c as u32 * a + 127) / 255) as u8;

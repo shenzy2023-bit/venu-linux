@@ -8,7 +8,9 @@
 
 use std::cell::RefCell;
 
-use eframe::egui::{self, Color32, ColorImage, Mesh, Pos2, Rect, Sense, Shape, TextureHandle, Vec2};
+use eframe::egui::{
+    self, Color32, ColorImage, Mesh, Pos2, Rect, Sense, Shape, TextureHandle, Vec2,
+};
 
 use venu_core::config::{AppConfig, BorderEffect, BorderEffectConfig, ShapeConfig, SlideKind};
 use venu_core::notch::geom::NotchShape;
@@ -110,7 +112,7 @@ pub fn show(
 
     let mut cfg = AppConfig::default();
     cfg.notch.accent = accent;
-    cfg.notch.shape = look.clone();
+    cfg.notch.shape = *look;
     cfg.notch.border_effect = fx.clone();
     cfg.notch.collapsed_width = w as u32;
     cfg.notch.collapsed_height = h as u32;

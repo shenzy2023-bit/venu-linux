@@ -166,10 +166,7 @@ fn prop_f64(props: &HashMap<String, OwnedValue>, key: &str) -> Option<f64> {
     }
 }
 
-fn map_upower_props(
-    props: &HashMap<String, OwnedValue>,
-    on_battery: Option<bool>,
-) -> PowerState {
+fn map_upower_props(props: &HashMap<String, OwnedValue>, on_battery: Option<bool>) -> PowerState {
     let device_type = prop_u32(props, "Type").unwrap_or(0);
     let is_present = prop_bool(props, "IsPresent").unwrap_or(false);
     let state = prop_u32(props, "State").unwrap_or(0);
@@ -182,15 +179,14 @@ fn map_upower_props(
         };
     }
 
-    let pct = prop_f64(props, "Percentage")
-        .map(|p| p.round().clamp(0.0, 100.0) as u8);
+    let pct = prop_f64(props, "Percentage").map(|p| p.round().clamp(0.0, 100.0) as u8);
     let charging = state == UPOWER_STATE_CHARGING;
     let on_ac = match on_battery {
         Some(bat) => !bat,
         None => match state {
-            UPOWER_STATE_CHARGING
-            | UPOWER_STATE_FULLY_CHARGED
-            | UPOWER_STATE_PENDING_CHARGE => true,
+            UPOWER_STATE_CHARGING | UPOWER_STATE_FULLY_CHARGED | UPOWER_STATE_PENDING_CHARGE => {
+                true
+            }
             UPOWER_STATE_DISCHARGING | UPOWER_STATE_PENDING_DISCHARGE => false,
             _ => false,
         },
@@ -236,8 +232,8 @@ fn read_sysfs_dir(base: &Path) -> Option<PowerState> {
                     }
                 }
                 if battery_pct.is_none() {
-                    if let Some(cap) = read_trimmed(&path.join("capacity"))
-                        .and_then(|s| s.parse::<u8>().ok())
+                    if let Some(cap) =
+                        read_trimmed(&path.join("capacity")).and_then(|s| s.parse::<u8>().ok())
                     {
                         battery_pct = Some(cap.min(100));
                     }

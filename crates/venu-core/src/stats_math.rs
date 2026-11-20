@@ -71,9 +71,7 @@ fn parse_gpu_engine_identity(name: &str) -> Option<GpuEngineKey> {
     })
 }
 
-pub fn busiest_gpu_engine<'a>(
-    samples: impl IntoIterator<Item = (&'a str, f64)>,
-) -> Option<f32> {
+pub fn busiest_gpu_engine<'a>(samples: impl IntoIterator<Item = (&'a str, f64)>) -> Option<f32> {
     let mut totals: HashMap<GpuEngineKey, f64> = HashMap::new();
     for (name, value) in samples {
         if !value.is_finite() || value < 0.0 {
@@ -100,11 +98,7 @@ pub struct PowerReading {
     pub charging: bool,
 }
 
-pub fn normalize_power(
-    battery_flag: u8,
-    battery_pct: u8,
-    ac_line_status: u8,
-) -> PowerReading {
+pub fn normalize_power(battery_flag: u8, battery_pct: u8, ac_line_status: u8) -> PowerReading {
     let battery_present = match battery_flag {
         128 => Some(false), // Windows: no system battery.
         255 => None,        // Windows: status unknown.

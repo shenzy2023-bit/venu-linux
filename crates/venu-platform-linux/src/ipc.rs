@@ -1,5 +1,6 @@
 //! Single-instance & control IPC over a Unix domain socket
-//! (`$XDG_RUNTIME_DIR/venu-control.sock`, fallback `/tmp/venu-control-<uid>.sock`).
+//! (`$XDG_RUNTIME_DIR/venu-control.sock`, fallback `$XDG_CACHE_HOME/venu/venu-control.sock`,
+//! `$HOME/.cache/venu/venu-control.sock`, or `/tmp/venu-<uid>/venu-control.sock`).
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -13,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+use crate::runtime_dir::{current_uid, ensure_private_parent_dir, resolve_runtime_path};
 
 pub const CONTROL_SOCKET_NAME: &str = "venu-control.sock";
 pub const MAX_IPC_QUEUE: usize = 64;
@@ -59,7 +62,7 @@ impl std::error::Error for ControlBindError {}
 
 /// Returns the default control socket path:
 /// `$XDG_RUNTIME_DIR/venu-control.sock`, `$XDG_CACHE_HOME/venu/venu-control.sock`,
-/// `$HOME/.cache/venu/venu-control.sock`, or `/tmp/venu-control-<uid>.sock`.
+/// `$HOME/.cache/venu/venu-control.sock`, or `/tmp/venu-<uid>/venu-control.sock`.
 pub fn default_control_socket_path() -> PathBuf {
     resolve_control_socket_path_with_cache(
         std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
@@ -81,25 +84,13 @@ pub fn resolve_control_socket_path_with_cache(
     home: Option<&OsStr>,
     uid: u32,
 ) -> PathBuf {
-    if let Some(dir) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join(CONTROL_SOCKET_NAME);
-    }
-    if let Some(dir) = xdg_cache_home.filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir).join("venu").join(CONTROL_SOCKET_NAME);
-    }
-    if let Some(dir) = home.filter(|v| !v.is_empty()) {
-        return PathBuf::from(dir)
-            .join(".cache")
-            .join("venu")
-            .join(CONTROL_SOCKET_NAME);
-    }
-    PathBuf::from(format!("/tmp/venu-control-{uid}.sock"))
-}
-
-fn current_uid() -> u32 {
-    std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(0)
+    resolve_runtime_path(
+        xdg_runtime_dir,
+        xdg_cache_home,
+        home,
+        CONTROL_SOCKET_NAME,
+        uid,
+    )
 }
 
 fn lock_path_for(path: &Path) -> PathBuf {
@@ -139,29 +130,17 @@ impl ControlServer {
         path: PathBuf,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<Self, ControlBindError> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| {
-                    ControlBindError::Io(format!(
-                        "failed to create socket parent dir {}: {e}",
-                        parent.display()
-                    ))
-                })?;
-                if parent.file_name() == Some(OsStr::new("venu")) {
-                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                        .map_err(|e| {
-                            ControlBindError::Io(format!(
-                                "failed to set 0700 permissions on {}: {e}",
-                                parent.display()
-                            ))
-                        })?;
-                }
-            }
-        }
+        ensure_private_parent_dir(&path).map_err(|e| {
+            ControlBindError::Io(format!(
+                "failed to prepare control socket parent {}: {e}",
+                path.display()
+            ))
+        })?;
 
         let lock_path = lock_path_for(&path);
         let lock_file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .mode(0o600)
@@ -351,12 +330,7 @@ pub fn send_control_command(cmd: &str) -> Result<bool, String> {
 pub fn send_control_command_at(path: &Path, cmd: &str) -> Result<bool, String> {
     let mut stream = match UnixStream::connect(path) {
         Ok(s) => s,
-        Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::NotFound | ErrorKind::ConnectionRefused
-            ) =>
-        {
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => {
             return Ok(false);
         }
         Err(e) => {
@@ -411,7 +385,7 @@ mod tests {
         assert_eq!(with_xdg, PathBuf::from("/run/user/1000/venu-control.sock"));
 
         let fallback = resolve_control_socket_path(None, 1042);
-        assert_eq!(fallback, PathBuf::from("/tmp/venu-control-1042.sock"));
+        assert_eq!(fallback, PathBuf::from("/tmp/venu-1042/venu-control.sock"));
     }
 
     #[test]
@@ -431,24 +405,34 @@ mod tests {
                 Some(OsStr::new("")),
                 4
             ),
-            PathBuf::from("/tmp/venu-control-4.sock")
+            PathBuf::from("/tmp/venu-4/venu-control.sock")
         );
     }
 
     #[test]
-    fn bind_sets_venu_parent_directory_to_0700() {
-        let dir = std::env::temp_dir()
-            .join(format!("venu-ipc-parent-{}", std::process::id()))
-            .join("venu");
+    fn bind_sets_venu_parent_directory_to_0700_and_rejects_symlinks() {
+        let base = std::env::temp_dir().join(format!("venu-ipc-parent-{}", std::process::id()));
+        let dir = base.join("venu");
         let path = dir.join("control.sock");
-        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
         let server = ControlServer::bind_at(path, None).unwrap();
         assert_eq!(
             std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
             0o700
         );
         drop(server);
-        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+
+        let sym_dir = base.join("venu-42");
+        std::os::unix::fs::symlink(&dir, &sym_dir).unwrap();
+        let err = ControlServer::bind_at(sym_dir.join("venu-control.sock"), None)
+            .err()
+            .unwrap();
+        assert!(matches!(err, ControlBindError::Io(_)), "got: {err:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -471,13 +455,10 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o600);
 
-        assert_eq!(send_control_command_at(&path, "ping").unwrap(), true);
-        assert_eq!(send_control_command_at(&path, "toggle").unwrap(), true);
-        assert_eq!(
-            send_control_command_at(&path, "click-through").unwrap(),
-            true
-        );
-        assert_eq!(send_control_command_at(&path, "settings").unwrap(), true);
+        assert!(send_control_command_at(&path, "ping").unwrap());
+        assert!(send_control_command_at(&path, "toggle").unwrap());
+        assert!(send_control_command_at(&path, "click-through").unwrap());
+        assert!(send_control_command_at(&path, "settings").unwrap());
 
         // Second bind on active server must fail with AlreadyRunning.
         assert_eq!(
@@ -503,11 +484,11 @@ mod tests {
             let _listener = UnixListener::bind(&path).expect("bind stale listener");
         }
         assert!(path.exists());
-        assert_eq!(send_control_command_at(&path, "ping").unwrap(), false);
+        assert!(!send_control_command_at(&path, "ping").unwrap());
 
         let server = ControlServer::bind_at(path.clone(), None)
             .expect("stale socket should be unlinked and rebound");
-        assert_eq!(send_control_command_at(&path, "ping").unwrap(), true);
+        assert!(send_control_command_at(&path, "ping").unwrap());
         drop(server);
         let _ = std::fs::remove_file(lock_path_for(&path));
     }
@@ -526,7 +507,7 @@ mod tests {
         .expect("bind_at should succeed");
 
         for _ in 0..MAX_IPC_QUEUE {
-            assert_eq!(send_control_command_at(&path, "toggle").unwrap(), true);
+            assert!(send_control_command_at(&path, "toggle").unwrap());
         }
         // Commands beyond MAX_IPC_QUEUE must be rejected without growing the queue.
         for _ in 0..5 {

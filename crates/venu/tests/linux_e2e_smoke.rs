@@ -1,7 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -116,7 +116,10 @@ fn setup_hooks_dry_run_apply_and_remove_roundtrip() {
     let codex_content = fs::read_to_string(&codex).expect("read Codex config");
     let gemini_content = fs::read_to_string(&gemini).expect("read Antigravity hooks");
     for name in ["claude-activity.sh", "claude-notify.sh", "claude-usage.sh"] {
-        assert!(claude_content.contains(name), "Claude config missing {name}");
+        assert!(
+            claude_content.contains(name),
+            "Claude config missing {name}"
+        );
     }
     assert!(codex_content.contains("codex-notify.sh"));
     assert!(gemini_content.contains("antigravity-notify.sh"));
@@ -135,7 +138,10 @@ fn setup_hooks_dry_run_apply_and_remove_roundtrip() {
             "codex-notify.sh",
             "antigravity-notify.sh",
         ] {
-            assert!(!content.contains(name), "removed config still contains {name}");
+            assert!(
+                !content.contains(name),
+                "removed config still contains {name}"
+            );
         }
     }
     let claude_backup =
@@ -153,6 +159,132 @@ fn setup_hooks_dry_run_apply_and_remove_roundtrip() {
     let remove_again = output(env.command().args(["--setup-hooks", "--remove"]));
     assert_success(&remove_again);
     assert!(text(&remove_again.stdout).contains("No changes needed."));
+}
+
+#[test]
+fn setup_hooks_preserves_existing_configs_and_backups_roundtrip() {
+    let env = TempEnv::new();
+    let hooks = env.home.join(".local/share/venu/hooks");
+    fs::create_dir_all(&hooks).expect("create hook scripts directory");
+    for name in [
+        "claude-activity.sh",
+        "claude-notify.sh",
+        "claude-usage.sh",
+        "codex-notify.sh",
+        "antigravity-notify.sh",
+    ] {
+        let script = hooks.join(name);
+        fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write dummy hook script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+            .expect("make dummy hook executable");
+    }
+
+    let claude = env.home.join(".claude/settings.json");
+    let codex = env.home.join(".codex/config.toml");
+    let gemini = env.home.join(".gemini/config/hooks.json");
+    fs::create_dir_all(claude.parent().unwrap()).unwrap();
+    fs::create_dir_all(codex.parent().unwrap()).unwrap();
+    fs::create_dir_all(gemini.parent().unwrap()).unwrap();
+
+    let orig_claude = r#"{
+  "theme": "dark",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/bin/user-stop.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
+"#;
+    let orig_codex = "model = \"gpt-5\"\n\n[profiles.work]\napproval_policy = \"on-request\"\n";
+    let orig_gemini = r#"{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/local/bin/custom-gemini-hook.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
+"#;
+
+    fs::write(&claude, orig_claude).unwrap();
+    fs::write(&codex, orig_codex).unwrap();
+    fs::write(&gemini, orig_gemini).unwrap();
+
+    // 1. Apply hooks and verify pre-existing settings + backups.
+    let setup = output(env.command().arg("--setup-hooks"));
+    assert_success(&setup);
+
+    let claude_after = fs::read_to_string(&claude).unwrap();
+    assert!(claude_after.contains(r#""theme": "dark""#));
+    assert!(claude_after.contains("/usr/local/bin/user-stop.sh"));
+    assert!(claude_after.contains("claude-usage.sh"));
+
+    let codex_after = fs::read_to_string(&codex).unwrap();
+    assert!(codex_after.contains("codex-notify.sh"));
+    assert!(codex_after.contains("[profiles.work]"));
+    assert!(codex_after.contains(r#"model = "gpt-5""#));
+
+    let gemini_after = fs::read_to_string(&gemini).unwrap();
+    assert!(gemini_after.contains("/usr/local/bin/custom-gemini-hook.sh"));
+    assert!(gemini_after.contains("antigravity-notify.sh"));
+
+    assert_eq!(
+        fs::read_to_string(claude.with_extension("json.venu-bak")).unwrap(),
+        orig_claude
+    );
+    assert_eq!(
+        fs::read_to_string(codex.with_extension("toml.venu-bak")).unwrap(),
+        orig_codex
+    );
+    assert_eq!(
+        fs::read_to_string(gemini.with_extension("json.venu-bak")).unwrap(),
+        orig_gemini
+    );
+
+    // 2. Idempotent second run makes no changes.
+    let setup_again = output(env.command().arg("--setup-hooks"));
+    assert_success(&setup_again);
+    assert!(text(&setup_again.stdout).contains("No changes needed."));
+
+    // 3. Remove strips only Venu hooks and keeps user settings intact.
+    let remove = output(env.command().args(["--setup-hooks", "--remove"]));
+    assert_success(&remove);
+
+    let claude_removed = fs::read_to_string(&claude).unwrap();
+    assert!(claude_removed.contains(r#""theme": "dark""#));
+    assert!(claude_removed.contains("/usr/local/bin/user-stop.sh"));
+    assert!(!claude_removed.contains("claude-usage.sh"));
+    assert!(!claude_removed.contains("claude-notify.sh"));
+
+    let codex_removed = fs::read_to_string(&codex).unwrap();
+    assert!(codex_removed.contains("[profiles.work]"));
+    assert!(codex_removed.contains(r#"model = "gpt-5""#));
+    assert!(!codex_removed.contains("codex-notify.sh"));
+
+    let gemini_removed = fs::read_to_string(&gemini).unwrap();
+    assert!(gemini_removed.contains("/usr/local/bin/custom-gemini-hook.sh"));
+    assert!(!gemini_removed.contains("antigravity-notify.sh"));
+
+    // 4. Backup restoration returns exact byte-for-byte original configs.
+    fs::copy(claude.with_extension("json.venu-bak"), &claude).unwrap();
+    fs::copy(codex.with_extension("toml.venu-bak"), &codex).unwrap();
+    fs::copy(gemini.with_extension("json.venu-bak"), &gemini).unwrap();
+    assert_eq!(fs::read_to_string(&claude).unwrap(), orig_claude);
+    assert_eq!(fs::read_to_string(&codex).unwrap(), orig_codex);
+    assert_eq!(fs::read_to_string(&gemini).unwrap(), orig_gemini);
 }
 
 #[test]

@@ -781,7 +781,10 @@ impl SettingsApp {
             );
             ui.add_space(6.0);
             if ui.button("Clear history now").clicked() {
-                { use venu_core::platform::Clipboard as _; let _ = crate::clipboard::LinuxClipboard::new().write_text(""); }
+                {
+                    use venu_core::platform::Clipboard as _;
+                    let _ = crate::clipboard::LinuxClipboard::new().write_text("");
+                }
             }
             ui.add_space(6.0);
         }
