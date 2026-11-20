@@ -15,7 +15,7 @@ kept as a read-only reference in `venu-src/` (nested git clone, tag v0.6.1).
 | `crates/venu` | Binary. Selects the backend by `cfg(target_os)`, parses CLI flags, forwards `settings-ui` feature (`default = ["settings-ui"]`). |
 | `packaging/linux` | `install.sh`, `uninstall.sh`, `.desktop`, systemd user unit, single RPM spec (`packaging/linux/venu.spec`). |
 | `scripts/notch-hooks` | POSIX bash hooks for Claude Code / Codex / Antigravity → webhook. |
-| `docs/port` | ADRs, per-phase reports (`docs/port/tasks/` removed), `parity-ledger.md`, golden PNGs. |
+| `docs/port` | Architecture (`adr-001`), inventory, `parity-ledger.md`, golden PNGs (`docs/archive/` holds archived phase reports). |
 | `venu-src/` | Upstream Windows code. Read-only. |
 
 ## Build / test / run

@@ -5,13 +5,13 @@ Floating dynamic notch overlay for Fedora 44 and KDE Plasma 6 Wayland, ported in
 Built with `smithay-client-toolkit` (`wlr-layer-shell` + `ext_background_effect_v1`), `tiny-skia`, `cosmic-text`, `zbus`, and `eframe`/`egui`.
 
 <p align="center">
-  <img src="docs/port/spikes/golden/golden_split_pill.png" alt="Split pill layout with media and stats segments" />
+  <img src="docs/images/split-pill.png" alt="Split pill layout with media and stats segments" />
 </p>
 <p align="center">
-  <img src="docs/port/spikes/golden/golden_media_expanded.png" alt="Expanded media slide" />
+  <img src="docs/images/media-expanded.png" alt="Expanded media slide" />
 </p>
 <p align="center">
-  <img src="docs/port/spikes/spike2-blur-on.png" alt="Wayland backdrop blur under the resting notch silhouette" />
+  <img src="docs/images/wayland-blur.png" alt="Wayland backdrop blur under the resting notch silhouette" />
 </p>
 
 ## Features
