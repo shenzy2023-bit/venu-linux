@@ -5,7 +5,9 @@ use venu_core::notch::geom::NotchShape;
 use venu_core::notch::layout::Rect;
 use venu_core::notch::menu::{glyph as menu_glyph, Half, MenuCommand, MenuRow, MenuView};
 use venu_core::notch::notify::{self, NotificationLevel};
-use venu_core::notch::paint::{PaintInputs, Painter, Scene, SegmentDraw, StatsView, ToggleStates};
+use venu_core::notch::paint::{
+    Clock, PaintInputs, Painter, Scene, SegmentDraw, StatsView, ToggleStates,
+};
 use venu_core::notch::state::NotchState;
 use venu_core::platform::{ImageData, MediaSnapshot};
 use venu_platform_linux::renderer::LinuxRenderer;
@@ -49,6 +51,74 @@ fn expanded_shape(win_w: f32) -> NotchShape {
     }
 }
 
+fn fixed_test_clock() -> Clock {
+    Clock {
+        hour24: 14,
+        minute: 30,
+        second: 0,
+        day: 20,
+        month: 11,
+        weekday: 5,
+    }
+}
+
+fn verify_or_update_golden(renderer: &LinuxRenderer, filename: &str) {
+    let dir = golden_dir();
+    let path = dir.join(filename);
+    if std::env::var("UPDATE_GOLDEN").as_deref() == Ok("1") {
+        std::fs::create_dir_all(&dir).expect("create golden directory");
+        renderer.pixmap().save_png(&path).expect("save golden png");
+        let meta = std::fs::metadata(&path).expect("golden png metadata");
+        assert!(meta.len() > 0, "{filename}: saved PNG is empty");
+        return;
+    }
+
+    let expected = tiny_skia::Pixmap::load_png(&path).unwrap_or_else(|e| {
+        panic!(
+            "{filename}: failed to load committed golden PNG at {} ({e}); \
+             run UPDATE_GOLDEN=1 cargo test -p venu-platform-linux --test golden_renders --offline",
+            path.display()
+        )
+    });
+    let actual = renderer.pixmap();
+    assert_eq!(
+        (actual.width(), actual.height()),
+        (expected.width(), expected.height()),
+        "{filename}: rendered dimensions differ from golden PNG"
+    );
+
+    let mut diff_count = 0usize;
+    let mut first_diff: Option<(u32, u32, [u8; 4], [u8; 4])> = None;
+    let w = actual.width();
+    for (idx, (a, b)) in actual
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.data().as_chunks::<4>().0.iter())
+        .enumerate()
+    {
+        if a != b {
+            diff_count += 1;
+            if first_diff.is_none() {
+                let px = idx as u32;
+                first_diff = Some((
+                    px % w,
+                    px / w,
+                    [a[0], a[1], a[2], a[3]],
+                    [b[0], b[1], b[2], b[3]],
+                ));
+            }
+        }
+    }
+    assert_eq!(
+        diff_count, 0,
+        "{filename}: rendered output differs from committed golden PNG at {diff_count} pixels \
+         (first at {:?}); set UPDATE_GOLDEN=1 only when updating goldens intentionally",
+        first_diff
+    );
+}
+
 fn save_and_assert_golden(
     renderer: &LinuxRenderer,
     filename: &str,
@@ -74,16 +144,7 @@ fn save_and_assert_golden(
         outside_px
     );
 
-    let dir = golden_dir();
-    std::fs::create_dir_all(&dir).expect("create golden directory");
-    let path = dir.join(filename);
-    renderer
-        .pixmap()
-        .save_png(&path)
-        .expect("save golden png");
-
-    let meta = std::fs::metadata(&path).expect("golden png metadata");
-    assert!(meta.len() > 0, "{filename}: saved PNG is empty");
+    verify_or_update_golden(renderer, filename);
 }
 
 fn synthetic_album_art() -> ImageData {
@@ -119,7 +180,10 @@ fn golden_compact_clock() {
 
     let shape = collapsed_shape(win_w as f32);
     let scene = Scene::default();
-    let inputs = PaintInputs::default();
+    let inputs = PaintInputs {
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
 
     let mut painter = Painter::new();
     let mut renderer = LinuxRenderer::new();
@@ -206,6 +270,7 @@ fn golden_split_pill() {
     let inputs = PaintInputs {
         media: Some(&media),
         stats: Some(&stats),
+        clock_override: Some(fixed_test_clock()),
         ..Default::default()
     };
 
@@ -259,6 +324,7 @@ fn golden_media_expanded() {
     let inputs = PaintInputs {
         media: Some(&media),
         media_art: Some((42, &art)),
+        clock_override: Some(fixed_test_clock()),
         ..Default::default()
     };
 
@@ -306,6 +372,7 @@ fn golden_toggles_expanded() {
             dark: Some(true),
             awake: false,
         },
+        clock_override: Some(fixed_test_clock()),
         ..Default::default()
     };
 
@@ -343,21 +410,27 @@ fn golden_notifications_expanded() {
         let store = notify::global_store();
         let mut center = store.write();
         center.items.clear();
-        center.push(
-            "Build CI",
-            "Pipeline #482 passed",
-            "All 105 workspace checks succeeded in 14s.",
+        center.push_with_time(
+            (
+                "Build CI",
+                "Pipeline #482 passed",
+                "All 105 workspace checks succeeded in 14s.",
+            ),
             NotificationLevel::Success,
             4.0,
             &[],
+            (1_763_638_200, "02:30 PM".to_string()),
         );
-        center.push(
-            "Mail",
-            "Design review at 14:00",
-            "Shared notes updated with final notch spacing.",
+        center.push_with_time(
+            (
+                "Mail",
+                "Design review at 14:00",
+                "Shared notes updated with final notch spacing.",
+            ),
             NotificationLevel::Info,
             4.0,
             &[],
+            (1_763_638_200, "02:30 PM".to_string()),
         );
         center.active_toast = None;
     }
@@ -369,7 +442,10 @@ fn golden_notifications_expanded() {
 
     let shape = expanded_shape(win_w as f32);
     let scene = Scene::default();
-    let inputs = PaintInputs::default();
+    let inputs = PaintInputs {
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
 
     let mut painter = Painter::new();
     let mut renderer = LinuxRenderer::new();
@@ -412,7 +488,10 @@ fn golden_border_rainbow() {
 
     let shape = collapsed_shape(win_w as f32);
     let scene = Scene::default();
-    let inputs = PaintInputs::default();
+    let inputs = PaintInputs {
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
 
     let mut painter = Painter::new();
     let mut renderer = LinuxRenderer::new();
@@ -488,6 +567,7 @@ fn golden_context_menu() {
 
     let inputs = PaintInputs {
         menu: Some(&menu),
+        clock_override: Some(fixed_test_clock()),
         ..Default::default()
     };
 
@@ -561,16 +641,21 @@ fn golden_edge_marquee() {
     use venu_platform_linux::edge_overlay::render_edge_strip;
 
     let (strip_w, strip_h) = (960u32, 36u32);
-    let mut cfg = AppConfig::default();
-    cfg.text = "VENU EDGE MARQUEE • STAY FOCUSED".to_string();
-    cfg.phrase_spacing = 6;
-    cfg.thickness = strip_h;
+    let mut cfg = AppConfig {
+        text: "VENU EDGE MARQUEE • STAY FOCUSED".to_string(),
+        phrase_spacing: 6,
+        thickness: strip_h,
+        ..Default::default()
+    };
     cfg.colors.bg_color = [0.08, 0.08, 0.12, 0.90];
     cfg.colors.text_color = [1.0, 0.9, 0.2, 1.0];
 
     let mut renderer = LinuxRenderer::new();
     let cycle_w = render_edge_strip(&mut renderer, strip_w, strip_h, &cfg, 24.0, Edge::Top);
-    assert!(cycle_w > 10.0, "expected positive phrase cycle width, got {cycle_w}");
+    assert!(
+        cycle_w > 10.0,
+        "expected positive phrase cycle width, got {cycle_w}"
+    );
 
     assert_eq!(renderer.pixmap().width(), strip_w);
     assert_eq!(renderer.pixmap().height(), strip_h);
@@ -584,7 +669,9 @@ fn golden_edge_marquee() {
     let lit_text_pixels = renderer
         .pixmap()
         .data()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .filter(|px| px[0] > 180 && px[1] > 150 && px[3] > 200)
         .count();
     assert!(
@@ -592,14 +679,5 @@ fn golden_edge_marquee() {
         "golden_edge_marquee: expected rendered yellow text pixels, got {lit_text_pixels}"
     );
 
-    let dir = golden_dir();
-    std::fs::create_dir_all(&dir).expect("create golden directory");
-    let path = dir.join("golden_edge_marquee.png");
-    renderer
-        .pixmap()
-        .save_png(&path)
-        .expect("save golden_edge_marquee.png");
-
-    let meta = std::fs::metadata(&path).expect("golden_edge_marquee.png metadata");
-    assert!(meta.len() > 0, "golden_edge_marquee.png is empty");
+    verify_or_update_golden(&renderer, "golden_edge_marquee.png");
 }
