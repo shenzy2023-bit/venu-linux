@@ -13,7 +13,7 @@ A native Wayland port of **Venu Dynamic Notch** targeting Fedora 44 and KDE Plas
 Install system build dependencies:
 
 ```bash
-sudo dnf install rust cargo clang pkgconf-pkg-config \
+sudo dnf install rust cargo gcc pkgconf-pkg-config \
   wayland-devel libxkbcommon-devel dbus-devel openssl-devel
 ```
 
@@ -75,7 +75,9 @@ To uninstall:
 
 ## Developer Webhook & CLI Hooks
 
-When notifications are enabled, Venu listens on `http://127.0.0.1:18923` and `$XDG_RUNTIME_DIR/venu-agent.sock` for `/notify`, `/activity`, and `/usage` events.
+When notifications are enabled, Venu listens on:
+- **Unix domain socket (preferred for local scripts):** `$XDG_RUNTIME_DIR/venu-agent.sock` (fallback `$XDG_CACHE_HOME/venu/venu-agent.sock` → `~/.cache/venu/venu-agent.sock` → `/tmp/venu-<uid>/venu-agent.sock`, `0600` permissions).
+- **Local HTTP server:** `http://127.0.0.1:18923` protected by a `0600` bearer token stored at `$XDG_RUNTIME_DIR/venu-webhook.token` (same XDG fallback chain). HTTP `POST` requests to `/`, `/activity`, or `/usage` must pass `Authorization: Bearer <token>` or `X-Venu-Token: <token>`.
 
 POSIX bash hook scripts are installed to `~/.local/share/venu/hooks/` (and available in `scripts/notch-hooks/`):
 - `antigravity-notify.sh`
@@ -84,6 +86,8 @@ POSIX bash hook scripts are installed to `~/.local/share/venu/hooks/` (and avail
 - `claude-usage.sh`
 - `cli-notify.sh`
 - `codex-notify.sh`
+
+Each hook tries the `0600` Unix socket via `curl --unix-socket` first and falls back to authenticated HTTP via `curl -K -` (keeping the bearer token out of process argv).
 
 Example:
 
@@ -95,5 +99,6 @@ Example:
 
 Due to Wayland compositor security isolation:
 - **Foreign Drag Ignore (`CTRL-03`):** Wayland does not expose global pointer button state or external window/file drags across unrelated client surfaces; internal pointer drags are suppressed locally.
-- **Edge Marquee (`MARQUEE-01`):** Multi-window full-screen border marquee overlays are not used on Wayland; the in-panel Marquee slide (`SLIDE-06`) provides scrolling marquee text inside the notch.
-- **Global Hotkeys (`CTRL-07`):** Plasma 6 Wayland restricts non-portal global shortcut grabbing. Bind `venu --toggle` and `venu --click-through` in **KDE System Settings → Keyboard → Shortcuts → Custom Shortcuts** (or use the `.desktop` actions); both communicate with the running overlay over `$XDG_RUNTIME_DIR/venu-control.sock`.
+- **Edge Marquee (`MARQUEE-01`):** Implemented via 1–4 click-through `zwlr_layer_shell_v1` edge overlay strips (`EdgeOverlayManager`) alongside the in-panel Marquee slide (`SLIDE-06`).
+- **Global Hotkeys (`CTRL-07`):** Plasma 6 Wayland restricts non-portal global shortcut grabbing. Bind `venu --toggle` and `venu --click-through` in **KDE System Settings → Keyboard → Shortcuts → Custom Shortcuts** (or use the `.desktop` actions); both communicate with the running overlay over `$XDG_RUNTIME_DIR/venu-control.sock` (fallback `$XDG_CACHE_HOME/venu/` → `~/.cache/venu/`).
+- **Modifier Mouse Triggers (`CTRL-08`):** `MiddleClick`, `BackButton`, and `ForwardButton` triggers arrive directly over `wl_pointer`; `CtrlClick`/`AltClick`/`ShiftClick` while the notch is closed rely on keyboard focus and are constrained by Wayland `KeyboardInteractivity::None`.

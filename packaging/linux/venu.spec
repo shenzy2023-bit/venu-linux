@@ -7,16 +7,20 @@ License:        MIT
 URL:            https://github.com/imnakul/venu---Dynamic-Notch-for-Windows
 Source0:        %{name}-%{version}.tar.gz
 
-BuildRequires:  cargo >= 1.75
-BuildRequires:  rust >= 1.75
-BuildRequires:  clang
+BuildRequires:  cargo >= 1.78
+BuildRequires:  rust >= 1.78
+BuildRequires:  gcc
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  wayland-devel
 BuildRequires:  libxkbcommon-devel
 BuildRequires:  dbus-devel
 BuildRequires:  openssl-devel
+BuildRequires:  systemd-rpm-macros
 
-Requires:       wayland-libs
+%{?systemd_requires}
+Requires:       libwayland-client
+Requires:       libwayland-egl
+Requires:       libwayland-cursor
 Requires:       libxkbcommon
 Requires:       dbus-libs
 Recommends:     wl-clipboard
@@ -33,7 +37,9 @@ developer webhook & CLI hooks, and an interactive settings window.
 %autosetup -n %{name}-%{version}
 
 %build
-RUSTFLAGS="-D warnings" cargo build --release --offline -p venu
+export CARGO_HOME="${CARGO_HOME:-${HOME}/.cargo}"
+export RUSTFLAGS="-D warnings -Cdebuginfo=2 -Cstrip=none"
+cargo build --release --offline -p venu
 
 %install
 install -Dm0755 target/release/venu %{buildroot}%{_bindir}/venu
@@ -45,6 +51,12 @@ sed -i 's|ExecStart=%h/.local/bin/venu|ExecStart=%{_bindir}/venu|' %{buildroot}%
 install -d %{buildroot}%{_datadir}/venu/hooks
 install -m0755 scripts/notch-hooks/*.sh %{buildroot}%{_datadir}/venu/hooks/
 
+%post
+%systemd_user_post venu.service
+
+%preun
+%systemd_user_preun venu.service
+
 %files
 %license LICENSE
 %doc README-LINUX.md
@@ -52,8 +64,10 @@ install -m0755 scripts/notch-hooks/*.sh %{buildroot}%{_datadir}/venu/hooks/
 %{_datadir}/icons/hicolor/256x256/apps/venu.png
 %{_datadir}/applications/venu.desktop
 %{_userunitdir}/venu.service
+%dir %{_datadir}/venu
+%dir %{_datadir}/venu/hooks
 %{_datadir}/venu/hooks/*.sh
 
 %changelog
-* Thu Nov 13 2026 Efe <efe@localhost> - 0.6.1-1
+* Fri Nov 13 2026 Efe <efe@localhost> - 0.6.1-1
 - Initial Fedora 44 KDE Plasma 6 Wayland release
