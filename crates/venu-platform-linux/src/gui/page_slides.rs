@@ -456,7 +456,7 @@ impl SettingsApp {
                             .strong()
                             .color(theme::text_tertiary()),
                     );
-                    let (power_val, power_hint) = linux_stats::power_summary();
+                    let (power_val, power_hint) = linux_stats::power_summary(lang);
                     ui.label(
                         RichText::new(power_val)
                             .font(egui::FontId::new(11.0, egui::FontFamily::Monospace))

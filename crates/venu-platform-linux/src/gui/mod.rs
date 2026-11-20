@@ -104,14 +104,23 @@ pub(super) mod linux_stats {
         STATS.with(|s| s.borrow_mut().sample())
     }
 
-    pub fn power_summary() -> (String, &'static str) {
+    pub fn power_summary(lang: venu_core::i18n::Language) -> (String, &'static str) {
         let p = POWER.with(|p| p.borrow().power_state());
         match (p.battery_percent, p.on_ac, p.charging) {
-            (Some(pct), _, true) => (format!("{pct}%"), "Charging"),
-            (Some(pct), true, false) => (format!("{pct}%"), "Plugged in"),
-            (Some(pct), false, false) => (format!("{pct}%"), "On battery"),
-            (None, true, _) => ("AC".to_owned(), "Wall power"),
-            (None, false, _) => ("—".to_owned(), "Unknown"),
+            (Some(pct), _, true) => (
+                format!("{pct}%"),
+                lang.pick("Charging", "\u{015e}arj oluyor"),
+            ),
+            (Some(pct), true, false) => (
+                format!("{pct}%"),
+                lang.pick("Plugged in", "Fi\u{015f}e tak\u{0131}l\u{0131}"),
+            ),
+            (Some(pct), false, false) => (format!("{pct}%"), lang.pick("On battery", "Pilde")),
+            (None, true, _) => (
+                "AC".to_owned(),
+                lang.pick("Wall power", "\u{015e}ebeke g\u{00fc}c\u{00fc}"),
+            ),
+            (None, false, _) => ("\u{2014}".to_owned(), lang.pick("Unknown", "Bilinmiyor")),
         }
     }
 }

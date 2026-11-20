@@ -521,9 +521,9 @@ pub struct UsagePayload {
 }
 
 pub use super::usage::{
-    apply_codexbar_poll_result, mark_codexbar_poll_failed, parse_codexbar_json,
-    provider_usage_revision, provider_usage_store, update_provider_from_hook, visible_providers,
-    ProviderUsage, RateWindow, UsageStore,
+    apply_codexbar_poll_result, localized_window_label, mark_codexbar_poll_failed,
+    parse_codexbar_json, provider_usage_revision, provider_usage_store, update_provider_from_hook,
+    visible_providers, ProviderUsage, RateWindow, UsageStore,
 };
 
 // ---------------------------------------------------------------------------

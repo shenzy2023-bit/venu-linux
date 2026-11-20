@@ -9,8 +9,8 @@ kept as a read-only reference in `venu-src/` (nested git clone, tag v0.6.1).
 
 | Path | Role |
 |---|---|
-| `crates/venu-core` | Platform-independent logic: `config/` (`mod`, `edge`, `features`, `flash`, `input`, `notch`), `notch/*` (including `usage.rs` multi-provider store and `geom.rs::shape_scanline_rects`), `launch.rs` (`validate_open_target`), calendar, timers, flash/edge math. No OS APIs. |
-| `crates/venu-platform-linux` | Linux backend: layer-shell window (`window/{mod,layer,pointer,keyboard,menu,helpers}.rs`), tiny-skia/cosmic-text renderer, optional egui Settings (`gui/mod.rs`, `gui/page_*.rs`, `gui/control_pages.rs`, gated by `settings-ui` feature), D-Bus media/notifications/power/tray, webhook + IPC + `runtime_dir.rs`, `usage_poller.rs` (`codexbar`), hotkeys, flash, edge overlay, hook wiring. |
+| `crates/venu-core` | Platform-independent logic: `config/` (`mod`, `edge`, `features`, `flash`, `input`, `notch`), `i18n.rs` (EN/TR notch, menu, tray, Settings strings), `notch/*` (including `usage.rs` multi-provider store and `geom.rs::shape_scanline_rects`), `launch.rs` (`validate_open_target`), calendar, timers, flash/edge math. No OS APIs. |
+| `crates/venu-platform-linux` | Linux backend: layer-shell window (`window/{mod,layer,pointer,keyboard,menu,helpers}.rs`), tiny-skia/cosmic-text renderer, optional egui Settings (`gui/mod.rs`, `gui/page_*.rs` incl. `page_usage.rs`, `gui/control_pages.rs`, gated by `settings-ui` feature), D-Bus media/notifications/power/tray, webhook + IPC + `runtime_dir.rs`, `usage_poller.rs` (`codexbar`), hotkeys, flash, edge overlay, hook wiring. |
 | `crates/venu-platform-win` | Windows backend (Win32/D2D/WinRT). Compiles only on Windows; reference for parity. Do not edit for Linux work. |
 | `crates/venu` | Binary. Selects the backend by `cfg(target_os)`, parses CLI flags, forwards `settings-ui` feature (`default = ["settings-ui"]`). |
 | `packaging/linux` | `install.sh`, `uninstall.sh`, `.desktop`, systemd user unit, single RPM spec (`packaging/linux/venu.spec`). |
@@ -32,7 +32,7 @@ target/release/venu --smoke-secs 5     # headless-ish smoke run, exits by itself
 ./packaging/linux/install.sh --dry-run # then without flag; --enable-service for systemd
 ```
 
-Expected baseline: all **230 tests** pass (`core 136`, `linux 73`, `golden 9`, `renderer 7`, `e2e 5`; with `--no-default-features`: `linux 72`).
+Expected baseline: all **246 tests** pass (`core 145`, `linux 76`, `golden 13`, `renderer 7`, `e2e 5`; with `--no-default-features`: `linux 75`).
 Root `Cargo.toml` enables `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`).
 
 CLI: `venu`, `--settings`, `--toggle`, `--click-through`, `--output <name>`,
@@ -49,7 +49,7 @@ CLI: `venu`, `--settings`, `--toggle`, `--click-through`, `--output <name>`,
 7. Don't touch the user's `~/.claude/settings.json`, `~/.codex/config.toml` or `~/.config/systemd/user` except through `venu --setup-hooks` / `install.sh`, and always keep it idempotent + reversible with backup.
 8. Parity ledger honesty: mark an item `Verified` only with a test, golden PNG or recorded command output. Update `docs/port/parity-ledger.md` with the change.
 9. Never commit `target/`, `graphify-out/`, `venu-src/target`. Screenshots in the repo must be notch-region crops only.
-10. UI/visual changes: follow the user's global rules (design on Stitch and get approval before editing UI code; no AI-slop copy). Multi-provider AI Usage UI changes (`paint_usage` and Settings AI Usage tab) are currently staged on Stitch (Project `14688668702509633029`) awaiting user approval.
+10. UI/visual changes: follow the user's global rules (design on Stitch and get approval before editing UI code; no AI-slop copy). Multi-provider AI Usage UI (Stitch Project `14688668702509633029`) and EN/TR localization are approved and implemented (`paint.rs::paint_usage`, `gui/page_usage.rs`, `i18n.rs`).
 11. Honour MIT attribution (Nakul Srivastava) in README/LICENSE/packaging.
 
 ## Verifying changes

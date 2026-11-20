@@ -2886,7 +2886,7 @@ impl Painter {
             let mut bars: Vec<(String, f32, Option<String>)> = Vec::with_capacity(2);
             for w in provider.windows.iter().take(2) {
                 bars.push((
-                    w.label.clone(),
+                    crate::notch::usage::localized_window_label(&w.label, cfg.language),
                     w.used_pct,
                     crate::notch::usage::format_window_reset(w, now_secs, cfg.language),
                 ));

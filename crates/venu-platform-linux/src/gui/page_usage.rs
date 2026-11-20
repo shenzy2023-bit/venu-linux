@@ -6,7 +6,9 @@ use eframe::egui::{self, Color32, Frame, Margin, RichText, Rounding, Stroke};
 
 use venu_core::config::{SlideKind, UsageConfig};
 use venu_core::i18n::{Language, NotchStrings};
-use venu_core::notch::usage::{format_window_reset, provider_usage_store, visible_providers};
+use venu_core::notch::usage::{
+    format_window_reset, localized_window_label, provider_usage_store, visible_providers,
+};
 
 use crate::usage_poller::is_codexbar_available;
 
@@ -264,7 +266,11 @@ fn draw_live_snapshot(ui: &mut egui::Ui, lang: Language, configured: &[String]) 
             .iter()
             .take(2)
             .map(|w| {
-                let mut s = format!("{} {:.0}%", w.label, w.used_pct.clamp(0.0, 100.0));
+                let mut s = format!(
+                    "{} {:.0}%",
+                    localized_window_label(&w.label, lang),
+                    w.used_pct.clamp(0.0, 100.0)
+                );
                 if let Some(reset) = format_window_reset(w, now_secs, lang) {
                     s.push_str(" (");
                     s.push_str(&reset);

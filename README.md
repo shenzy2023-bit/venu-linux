@@ -17,7 +17,8 @@ Built with `smithay-client-toolkit` (`wlr-layer-shell` + `ext_background_effect_
 ## Features
 
 - **Notch layouts:** Resting pill, 3-segment split pill, and satellite pods beside the notch, driven by spring animations and rendered over `wlr-layer-shell`.
-- **13 slides:** Status checklist, Clock, Now Playing (MPRIS2 + PipeWire audio bars), Notifications (`org.freedesktop.Notifications` + local webhook), Wallpaper preview + Plasma accent extraction, Marquee, AI Usage, System Stats (`sysinfo` + optional NVIDIA NVML + UPower), Focus Timer, Calendar (`.ics` recurrence), Quick Toggles (mic/sound/dark mode/keep awake), Shelf, and in-memory Clipboard history.
+- **13 slides:** Status checklist, Clock, Now Playing (MPRIS2 + PipeWire audio bars), Notifications (`org.freedesktop.Notifications` + local webhook), Wallpaper preview + Plasma accent extraction, Marquee, multi-provider AI Usage (`Claude`, `Codex`, `Antigravity` via `codexbar` + `/usage` webhook), System Stats (`sysinfo` + optional NVIDIA NVML + UPower), Focus Timer, Calendar (`.ics` recurrence), Quick Toggles (mic/sound/dark mode/keep awake), Shelf, and in-memory Clipboard history.
+- **Languages:** Switchable English (`EN`) and Turkish (`TR`) interface across the notch, tray menu, context menu, and Settings window (`Preferences › Language / Dil`).
 - **Themes & border effects:** 6 surface themes (`Dark`, `Light`, `Frosted`, `Transparent`, `Blurred`, `Acrylic`) with `ext_background_effect_v1` blur on KWin, plus 9 border effects (Rainbow, Glass Shine, Sweeps, Breathe, Aurora, Comet, Neon, Heartbeat, Fire).
 - **Screen overlays:** Click-through Edge Marquee strips on 1–4 screen borders and periodic FlashScreen text/image reminders.
 - **Desktop integration:** FreeDesktop StatusNotifierItem tray icon (`ksni`), autostart `.desktop` entry, single-instance control socket, and a separate `--settings` window process (`eframe`/`egui`).
@@ -87,7 +88,7 @@ When notifications are enabled, Venu listens on:
 
 Hook scripts in `scripts/notch-hooks/` (`antigravity-notify.sh`, `claude-activity.sh`, `claude-notify.sh`, `claude-usage.sh`, `cli-notify.sh`, `codex-notify.sh`) use the Unix socket first and fall back to authenticated HTTP via `curl -K -`.
 
-Multi-provider usage polling (`codexbar usage --provider all --format json`) runs in the background when `codexbar` is installed, keeping existing Claude `statusLine` webhooks working if `codexbar` is absent.
+Multi-provider usage polling (`codexbar usage --provider all --format json --json-only`) runs in the background when `codexbar` is installed, keeping existing Claude `statusLine` webhooks working if `codexbar` is absent and suppressing account email metadata. Configure polling intervals and visible providers (`Claude`, `Codex`, `Antigravity`) under **Settings → Slides → AI Usage**.
 
 ## Known Wayland Constraints
 

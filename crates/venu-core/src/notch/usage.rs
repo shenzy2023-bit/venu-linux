@@ -81,7 +81,11 @@ pub(crate) fn bump_provider_usage_revision() {
 
 /// Canonical display label for known AI provider IDs.
 pub fn provider_display_label(id: &str) -> String {
-    match id.trim().to_ascii_lowercase().as_str() {
+    let trimmed = id.trim();
+    if trimmed.contains('@') {
+        return "AI".to_string();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
         "claude" => "Claude".to_string(),
         "codex" => "Codex".to_string(),
         "antigravity" => "Antigravity".to_string(),
@@ -96,9 +100,27 @@ pub fn provider_display_label(id: &str) -> String {
     }
 }
 
+/// Returns a localized display label for known rate-limit window names in `lang`.
+pub fn localized_window_label(label: &str, lang: crate::i18n::Language) -> String {
+    if lang == crate::i18n::Language::En {
+        return label.to_string();
+    }
+    match label.trim().to_ascii_lowercase().as_str() {
+        "session" => "Oturum".to_string(),
+        "weekly" => "Haftal\u{0131}k".to_string(),
+        "daily" => "G\u{00fc}nl\u{00fc}k".to_string(),
+        "monthly" => "Ayl\u{0131}k".to_string(),
+        "extra" => "Ek".to_string(),
+        "limit" => "Limit".to_string(),
+        "5h" => "5s".to_string(),
+        "7d" => "7g".to_string(),
+        _ => label.to_string(),
+    }
+}
+
 fn normalize_provider_id(id: &str) -> String {
     let trimmed = id.trim().to_ascii_lowercase();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.contains('@') {
         "claude".to_string()
     } else {
         trimmed
@@ -119,7 +141,7 @@ impl UsageStore {
     /// context/cost metadata if the incoming update omits them.
     pub fn upsert_provider(&mut self, mut incoming: ProviderUsage) {
         incoming.id = normalize_provider_id(&incoming.id);
-        if incoming.label.trim().is_empty() {
+        if incoming.label.trim().is_empty() || incoming.label.contains('@') {
             incoming.label = provider_display_label(&incoming.id);
         }
         incoming.plan = incoming.plan.as_deref().and_then(sanitize_non_pii);
@@ -372,7 +394,7 @@ pub fn parse_codexbar_json(
             continue;
         };
         let id = id_raw.trim().to_ascii_lowercase();
-        if id.is_empty() {
+        if id.is_empty() || id.contains('@') {
             continue;
         }
         if !normalized_filter.is_empty() && !normalized_filter.iter().any(|allowed| allowed == &id)
@@ -1096,5 +1118,40 @@ mod tests {
         let unfiltered = visible_providers(&store, &[]);
         let unfiltered_ids: Vec<&str> = unfiltered.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(unfiltered_ids, vec!["antigravity", "claude"]);
+    }
+
+    #[test]
+    fn parse_codexbar_json_rejects_email_in_provider_field() {
+        let json = r#"[
+            {
+                "provider": "user@example.com",
+                "usage": { "primary": { "usedPercent": 45 } }
+            },
+            {
+                "provider": "codex",
+                "usage": { "primary": { "usedPercent": 22 } }
+            }
+        ]"#;
+        let parsed = parse_codexbar_json(json, &[], SAMPLE_NOW).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "codex");
+        assert!(!format!("{parsed:?}").contains('@'));
+    }
+
+    #[test]
+    fn localized_window_label_translates_known_windows_for_turkish() {
+        use crate::i18n::Language;
+        assert_eq!(localized_window_label("Session", Language::En), "Session");
+        assert_eq!(localized_window_label("Session", Language::Tr), "Oturum");
+        assert_eq!(
+            localized_window_label("Weekly", Language::Tr),
+            "Haftal\u{0131}k"
+        );
+        assert_eq!(localized_window_label("5h", Language::Tr), "5s");
+        assert_eq!(localized_window_label("7d", Language::Tr), "7g");
+        assert_eq!(
+            localized_window_label("Gemini Models", Language::Tr),
+            "Gemini Models"
+        );
     }
 }
