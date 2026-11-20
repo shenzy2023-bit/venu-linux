@@ -2,8 +2,8 @@
 //!
 //! Matches Venu's Windows webhook protocol (`127.0.0.1:18923` by default) with
 //! zero external dependencies:
-//! - `OPTIONS *` -> `204 No Content` (CORS preflight)
-//! - `GET *` -> `200 OK` `{"status":"running","service":"Venu Dynamic Notch"}`
+//! - `OPTIONS *` -> `204 No Content`
+//! - `GET *` -> `200 OK` `{"status":"running","service":"Venu Dynamic Notch","auth_required":true|false}`
 //! - `POST /activity` -> `{"app": "...", "state": "start"|"stop"}`
 //! - `POST /usage` -> Claude Code `statusLine` usage snapshot
 //! - `POST /` (or any other POST path) -> notification alert payload
@@ -12,9 +12,11 @@
 //! drained by the UI/platform loop via [`WebhookServer::drain_events`].
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,9 +28,9 @@ use venu_core::notch::notify::NotificationLevel;
 
 /// Default local HTTP webhook port (matches `venu-core` & Windows Venu).
 pub const DEFAULT_WEBHOOK_PORT: u16 = 18923;
-/// Fallback Unix domain socket path when `$XDG_RUNTIME_DIR` is unset.
-pub const DEFAULT_UNIX_SOCKET: &str = "/tmp/venu-agent.sock";
 const UNIX_SOCKET_NAME: &str = "venu-agent.sock";
+/// Filename for the local webhook authentication token.
+pub const WEBHOOK_TOKEN_NAME: &str = "venu-webhook.token";
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_EVENT_QUEUE: usize = 128;
@@ -37,17 +39,208 @@ const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REQUEST_DURATION: Duration = Duration::from_secs(5);
 
 /// Returns the preferred Unix domain socket path for local CLI/agent hooks:
-/// `$XDG_RUNTIME_DIR/venu-agent.sock` if `$XDG_RUNTIME_DIR` is set and
-/// non-empty, otherwise `/tmp/venu-agent.sock`.
+/// `$XDG_RUNTIME_DIR/venu-agent.sock`, `$XDG_CACHE_HOME/venu/venu-agent.sock`,
+/// `$HOME/.cache/venu/venu-agent.sock`, or `/tmp/venu-<uid>/venu-agent.sock`.
 pub fn default_unix_socket_path() -> PathBuf {
-    resolve_unix_socket_path(std::env::var_os("XDG_RUNTIME_DIR").as_deref())
+    resolve_unix_socket_path(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        current_uid(),
+    )
 }
 
-fn resolve_unix_socket_path(xdg_runtime_dir: Option<&std::ffi::OsStr>) -> PathBuf {
-    if let Some(runtime_dir) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
-        return PathBuf::from(runtime_dir).join(UNIX_SOCKET_NAME);
+/// Resolves the agent Unix socket path across XDG runtime, cache, home, and UID fallback locations.
+pub fn resolve_unix_socket_path(
+    xdg_runtime_dir: Option<&OsStr>,
+    xdg_cache_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    uid: u32,
+) -> PathBuf {
+    resolve_xdg_path(xdg_runtime_dir, xdg_cache_home, home, UNIX_SOCKET_NAME, uid)
+}
+
+/// Returns the preferred path for the local webhook authentication token file.
+pub fn default_webhook_token_path() -> PathBuf {
+    resolve_xdg_path(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        WEBHOOK_TOKEN_NAME,
+        current_uid(),
+    )
+}
+
+fn resolve_xdg_path(
+    runtime: Option<&OsStr>,
+    cache: Option<&OsStr>,
+    home: Option<&OsStr>,
+    name: &str,
+    uid: u32,
+) -> PathBuf {
+    if let Some(dir) = runtime.filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join(name);
     }
-    PathBuf::from(DEFAULT_UNIX_SOCKET)
+    if let Some(dir) = cache.filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("venu").join(name);
+    }
+    if let Some(dir) = home.filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join(".cache").join("venu").join(name);
+    }
+    PathBuf::from(format!("/tmp/venu-{uid}")).join(name)
+}
+
+fn current_uid() -> u32 {
+    std::fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .unwrap_or(0)
+}
+
+fn is_private_venu_dir(dir: &Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "venu" || n.starts_with("venu-"))
+}
+
+fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    if is_private_venu_dir(parent) {
+        if let Some(grandparent) = parent.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(grandparent)?;
+        }
+        match std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(parent)
+        {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(parent)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "venu directory path must be a real directory",
+                    ));
+                }
+                if meta.uid() != current_uid() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "venu directory is not owned by the current user",
+                    ));
+                }
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+/// Reads an existing valid webhook token at `path` (enforcing `0o600` permissions),
+/// or generates and atomically installs a fresh 64-character lowercase hex token from `/dev/urandom`.
+pub fn ensure_webhook_token_at(path: &Path) -> std::io::Result<String> {
+    ensure_parent_dir(path)?;
+    let uid = current_uid();
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "webhook token path must not be a symlink",
+            ));
+        }
+        if meta.is_file() && meta.uid() == uid {
+            if let Ok(contents) = std::fs::read_to_string(path) {
+                let token = contents.trim();
+                if token.len() >= 32 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                    return Ok(token.to_string());
+                }
+            }
+        }
+    }
+
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_path = parent.join(format!(".venu-token.{}.{nanos}.tmp", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+    if let Err(err) = file
+        .write_all(token.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)))
+        .and_then(|()| std::fs::rename(&tmp_path, path))
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(token)
+}
+
+/// Ensures the default webhook token file exists and returns its token.
+pub fn ensure_default_webhook_token() -> std::io::Result<String> {
+    ensure_webhook_token_at(&default_webhook_token_path())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let ab = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(ab ^ bb);
+    }
+    diff == 0
+}
+
+fn split_http_head_body(req: &str) -> (&str, Option<&str>) {
+    match (req.find("\r\n\r\n"), req.find("\n\n")) {
+        (Some(a), Some(b)) if b < a => (&req[..b], Some(&req[b + 2..])),
+        (Some(a), _) => (&req[..a], Some(&req[a + 4..])),
+        (None, Some(b)) => (&req[..b], Some(&req[b + 2..])),
+        (None, None) => (req, None),
+    }
+}
+
+fn extract_auth_token(req: &str) -> Option<&str> {
+    let (head, _) = split_http_head_body(req);
+    for line in head.lines().skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.eq_ignore_ascii_case("authorization") {
+            let value = value.trim();
+            if value
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("Bearer "))
+            {
+                let token = value[7..].trim();
+                if !token.is_empty() {
+                    return Some(token);
+                }
+            }
+        } else if name.eq_ignore_ascii_case("x-venu-token") {
+            let token = value.trim();
+            if !token.is_empty() {
+                return Some(token);
+            }
+        }
+    }
+    None
 }
 
 /// Normalized activity state from `/activity`.
@@ -92,6 +285,7 @@ pub struct WebhookConfig {
     pub port: u16,
     pub unix_socket: Option<PathBuf>,
     pub allowed_apps: Vec<String>,
+    pub auth_token: Option<String>,
 }
 
 impl Default for WebhookConfig {
@@ -100,6 +294,7 @@ impl Default for WebhookConfig {
             port: DEFAULT_WEBHOOK_PORT,
             unix_socket: Some(default_unix_socket_path()),
             allowed_apps: Vec::new(),
+            auth_token: None,
         }
     }
 }
@@ -127,15 +322,17 @@ impl WebhookServer {
 
         let events = Arc::new(Mutex::new(Vec::new()));
         let allowed_apps = Arc::new(RwLock::new(config.allowed_apps));
+        let auth_token = Arc::new(config.auth_token);
         let stop = Arc::new(AtomicBool::new(false));
 
         let tcp_handle = {
             let events = Arc::clone(&events);
             let allowed = Arc::clone(&allowed_apps);
+            let auth = Arc::clone(&auth_token);
             let stop = Arc::clone(&stop);
             thread::Builder::new()
                 .name("venu-webhook-tcp".to_string())
-                .spawn(move || accept_tcp_loop(listener, events, allowed, stop))?
+                .spawn(move || accept_tcp_loop(listener, events, allowed, auth, stop))?
         };
 
         let mut unix_socket_bound = None;
@@ -146,10 +343,11 @@ impl WebhookServer {
                     unix_socket_bound = Some(sock_path);
                     let events = Arc::clone(&events);
                     let allowed = Arc::clone(&allowed_apps);
+                    let auth = Arc::clone(&auth_token);
                     let stop = Arc::clone(&stop);
                     unix_handle = thread::Builder::new()
                         .name("venu-webhook-unix".to_string())
-                        .spawn(move || accept_unix_loop(u_listener, events, allowed, stop))
+                        .spawn(move || accept_unix_loop(u_listener, events, allowed, auth, stop))
                         .ok();
                 }
                 Err(err) => {
@@ -212,6 +410,7 @@ impl Drop for WebhookServer {
 }
 
 fn bind_unix_listener(path: &Path) -> std::io::Result<UnixListener> {
+    ensure_parent_dir(path)?;
     if std::fs::symlink_metadata(path).is_ok() {
         let _ = std::fs::remove_file(path);
     }
@@ -228,6 +427,7 @@ fn accept_tcp_loop(
     listener: TcpListener,
     events: Arc<Mutex<Vec<WebhookEvent>>>,
     allowed_apps: Arc<RwLock<Vec<String>>>,
+    auth_token: Arc<Option<String>>,
     stop: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Acquire) {
@@ -236,7 +436,7 @@ fn accept_tcp_loop(
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-                handle_stream(stream, &events, &allowed_apps);
+                handle_stream(stream, &events, &allowed_apps, auth_token.as_deref());
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(SOCKET_ACCEPT_POLL);
@@ -253,6 +453,7 @@ fn accept_unix_loop(
     listener: UnixListener,
     events: Arc<Mutex<Vec<WebhookEvent>>>,
     allowed_apps: Arc<RwLock<Vec<String>>>,
+    auth_token: Arc<Option<String>>,
     stop: Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Acquire) {
@@ -261,7 +462,7 @@ fn accept_unix_loop(
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-                handle_unix_stream(stream, &events, &allowed_apps);
+                handle_unix_stream(stream, &events, &allowed_apps, auth_token.as_deref());
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(SOCKET_ACCEPT_POLL);
@@ -320,11 +521,14 @@ fn read_http_request<R: Read>(stream: &mut R) -> ReadRequest {
 
         if header_end.is_none() {
             let text = String::from_utf8_lossy(&buf);
-            if let Some(pos) = text.find("\r\n\r\n") {
-                header_end = Some((pos, 4));
-                content_length = parse_content_length(&text[..pos]);
-            } else if let Some(pos) = text.find("\n\n") {
-                header_end = Some((pos, 2));
+            let chosen = match (text.find("\r\n\r\n"), text.find("\n\n")) {
+                (Some(a), Some(b)) if b < a => Some((b, 2)),
+                (Some(a), _) => Some((a, 4)),
+                (None, Some(b)) => Some((b, 2)),
+                (None, None) => None,
+            };
+            if let Some((pos, sep_len)) = chosen {
+                header_end = Some((pos, sep_len));
                 content_length = parse_content_length(&text[..pos]);
             }
         }
@@ -366,9 +570,10 @@ fn handle_stream(
     mut stream: TcpStream,
     events: &Arc<Mutex<Vec<WebhookEvent>>>,
     allowed_apps: &Arc<RwLock<Vec<String>>>,
+    auth_token: Option<&str>,
 ) {
     let resp = match read_http_request(&mut stream) {
-        ReadRequest::Ok(req_str) => process_http_request(&req_str, events, allowed_apps),
+        ReadRequest::Ok(req_str) => process_http_request(&req_str, events, allowed_apps, auth_token, true),
         ReadRequest::TooLarge { .. } => http_response(
             "413 Payload Too Large",
             r#"{"status":"error","message":"Payload too large"}"#,
@@ -382,6 +587,7 @@ fn handle_unix_stream(
     mut stream: UnixStream,
     events: &Arc<Mutex<Vec<WebhookEvent>>>,
     allowed_apps: &Arc<RwLock<Vec<String>>>,
+    auth_token: Option<&str>,
 ) {
     let resp = match read_http_request(&mut stream) {
         ReadRequest::Ok(req_str) => {
@@ -394,7 +600,7 @@ fn handle_unix_stream(
                     r#"{"status":"error","message":"Invalid request"}"#.to_string() + "\n"
                 }
             } else {
-                process_http_request(&req_str, events, allowed_apps)
+                process_http_request(&req_str, events, allowed_apps, auth_token, false)
             }
         }
         ReadRequest::TooLarge { is_raw_json } => {
@@ -415,7 +621,6 @@ fn handle_unix_stream(
 fn http_response(status: &str, body: &str) -> String {
     format!(
         "HTTP/1.1 {status}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
          Content-Type: application/json\r\n\
          Content-Length: {}\r\n\r\n{}",
         body.len(),
@@ -427,6 +632,8 @@ fn process_http_request(
     req_str: &str,
     events: &Arc<Mutex<Vec<WebhookEvent>>>,
     allowed_apps: &Arc<RwLock<Vec<String>>>,
+    auth_token: Option<&str>,
+    enforce_auth: bool,
 ) -> String {
     let first_line = req_str.lines().next().unwrap_or("");
     let path = first_line
@@ -439,7 +646,6 @@ fn process_http_request(
 
     if first_line.starts_with("OPTIONS") {
         return "HTTP/1.1 204 No Content\r\n\
-                Access-Control-Allow-Origin: *\r\n\
                 Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n\
                 Access-Control-Allow-Headers: Content-Type\r\n\
                 Content-Length: 0\r\n\r\n"
@@ -449,16 +655,26 @@ fn process_http_request(
     if first_line.starts_with("GET") {
         return http_response(
             "200 OK",
-            r#"{"status":"running","service":"Venu Dynamic Notch"}"#,
+            &format!(
+                r#"{{"status":"running","service":"Venu Dynamic Notch","auth_required":{}}}"#,
+                auth_token.is_some()
+            ),
         );
     }
 
     if first_line.starts_with("POST") {
-        let body_opt = if let Some(pos) = req_str.find("\r\n\r\n") {
-            Some(&req_str[pos + 4..])
-        } else {
-            req_str.find("\n\n").map(|pos| &req_str[pos + 2..])
-        };
+        if enforce_auth
+            && auth_token.is_some_and(|expected| {
+                !extract_auth_token(req_str)
+                    .is_some_and(|got| constant_time_eq(expected.as_bytes(), got.as_bytes()))
+            })
+        {
+            return http_response(
+                "401 Unauthorized",
+                r#"{"status":"error","message":"Unauthorized"}"#,
+            );
+        }
+        let (_, body_opt) = split_http_head_body(req_str);
 
         if let Some(body_str) = body_opt {
             if let Some(resp_body) =
@@ -814,6 +1030,7 @@ mod tests {
             port: 0,
             unix_socket: None,
             allowed_apps: vec!["Claude".to_string()],
+            auth_token: None,
         })
         .unwrap();
         let port = server.port();
@@ -821,9 +1038,12 @@ mod tests {
         let get_resp = send_http(port, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(get_resp.contains("200 OK"));
         assert!(get_resp.contains("Venu Dynamic Notch"));
+        assert!(get_resp.contains(r#""auth_required":false"#));
+        assert!(!get_resp.contains("Access-Control-Allow-Origin"));
 
         let opt_resp = send_http(port, "OPTIONS / HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(opt_resp.contains("204 No Content"));
+        assert!(!opt_resp.contains("Access-Control-Allow-Origin"));
 
         let act_body = r#"{"app":"Claude","state":"start","extra":[1,2,3]}"#;
         let act_req = format!(
@@ -893,6 +1113,7 @@ mod tests {
             port: 0,
             unix_socket: None,
             allowed_apps: Vec::new(),
+            auth_token: None,
         })
         .unwrap();
         let port = server.port();
@@ -929,6 +1150,7 @@ mod tests {
             port: 0,
             unix_socket: Some(sock_path.clone()),
             allowed_apps: Vec::new(),
+            auth_token: None,
         })
         .unwrap();
 
@@ -970,18 +1192,197 @@ mod tests {
 
     #[test]
     fn resolve_unix_socket_path_prefers_xdg_runtime_dir() {
-        use std::ffi::OsStr;
         assert_eq!(
-            resolve_unix_socket_path(Some(OsStr::new("/run/user/1000"))),
+            resolve_unix_socket_path(Some(OsStr::new("/run/user/1000")), None, None, 1000),
             PathBuf::from("/run/user/1000/venu-agent.sock")
         );
         assert_eq!(
-            resolve_unix_socket_path(Some(OsStr::new(""))),
-            PathBuf::from(DEFAULT_UNIX_SOCKET)
+            resolve_unix_socket_path(Some(OsStr::new("")), None, None, 5),
+            PathBuf::from("/tmp/venu-5/venu-agent.sock")
         );
         assert_eq!(
-            resolve_unix_socket_path(None),
-            PathBuf::from(DEFAULT_UNIX_SOCKET)
+            resolve_unix_socket_path(None, None, None, 5),
+            PathBuf::from("/tmp/venu-5/venu-agent.sock")
         );
+    }
+
+    #[test]
+    fn resolve_unix_socket_path_follows_xdg_cache_and_uid_fallbacks() {
+        assert_eq!(
+            resolve_unix_socket_path(
+                Some(OsStr::new("/run/user/12")),
+                Some(OsStr::new("/cache")),
+                Some(OsStr::new("/home/u")),
+                12
+            ),
+            PathBuf::from("/run/user/12/venu-agent.sock")
+        );
+        assert_eq!(
+            resolve_unix_socket_path(None, Some(OsStr::new("/cache")), Some(OsStr::new("/home/u")), 12),
+            PathBuf::from("/cache/venu/venu-agent.sock")
+        );
+        assert_eq!(
+            resolve_unix_socket_path(
+                Some(OsStr::new("")),
+                Some(OsStr::new("")),
+                Some(OsStr::new("/home/u")),
+                12
+            ),
+            PathBuf::from("/home/u/.cache/venu/venu-agent.sock")
+        );
+        assert_eq!(
+            resolve_unix_socket_path(None, None, None, 12),
+            PathBuf::from("/tmp/venu-12/venu-agent.sock")
+        );
+    }
+
+    #[test]
+    fn ensure_webhook_token_creates_0600_hex_token_and_reuses_it() {
+        let base = std::env::temp_dir().join(format!("venu-token-test-{}", std::process::id()));
+        let dir = base.join("venu");
+        let path = dir.join(WEBHOOK_TOKEN_NAME);
+        let _ = std::fs::remove_dir_all(&base);
+
+        let token = ensure_webhook_token_at(&path).unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(ensure_webhook_token_at(&path).unwrap(), token);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        std::fs::write(&path, "short-bad").unwrap();
+        let regenerated = ensure_webhook_token_at(&path).unwrap();
+        assert_eq!(regenerated.len(), 64);
+        assert_ne!(regenerated, "short-bad");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn webhook_tcp_requires_bearer_or_x_venu_token_when_configured() {
+        let expected = "abcDEF0123456789abcdef0123456789";
+        let mut server = WebhookServer::start(WebhookConfig {
+            port: 0,
+            unix_socket: None,
+            allowed_apps: Vec::new(),
+            auth_token: Some(expected.into()),
+        })
+        .unwrap();
+        let port = server.port();
+
+        let get_resp = send_http(port, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(get_resp.contains("200 OK"));
+        assert!(get_resp.contains(r#""auth_required":true"#));
+        assert!(!get_resp.contains("Access-Control-Allow-Origin"));
+
+        let opt_resp = send_http(port, "OPTIONS / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(opt_resp.contains("204 No Content"));
+        assert!(!opt_resp.contains("Access-Control-Allow-Origin"));
+
+        let body = r#"{"title":"auth"}"#;
+        let req = |header: &str| {
+            format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\n{header}Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        for header in [
+            "",
+            "Authorization: Bearer wrong\r\n",
+            "X-Venu-Token: wrong\r\n",
+        ] {
+            let resp = send_http(port, &req(header));
+            assert!(resp.contains("401 Unauthorized"), "got: {resp}");
+            assert!(resp.contains("Unauthorized"), "got: {resp}");
+            assert!(server.drain_events().is_empty());
+        }
+        assert!(
+            send_http(
+                port,
+                &req("Authorization: bEaReR abcDEF0123456789abcdef0123456789\r\n")
+            )
+            .contains("200 OK")
+        );
+        assert!(
+            send_http(
+                port,
+                &req("X-Venu-Token: abcDEF0123456789abcdef0123456789\r\n")
+            )
+            .contains("200 OK")
+        );
+        assert_eq!(server.drain_events().len(), 2);
+        server.stop();
+    }
+
+    #[test]
+    fn webhook_unix_socket_accepts_without_http_token_even_when_tcp_auth_enabled() {
+        let path = std::env::temp_dir().join(format!("venu-auth-unix-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut server = WebhookServer::start(WebhookConfig {
+            port: 0,
+            unix_socket: Some(path.clone()),
+            allowed_apps: Vec::new(),
+            auth_token: Some("abcDEF0123456789abcdef0123456789".into()),
+        })
+        .unwrap();
+
+        let tcp_resp = send_http(
+            server.port(),
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16\r\n\r\n{\"title\":\"nope\"}",
+        );
+        assert!(tcp_resp.contains("401 Unauthorized"));
+        assert!(server.drain_events().is_empty());
+
+        {
+            let mut client = UnixStream::connect(&path).unwrap();
+            client.write_all(br#"{"title":"raw-unix"}"#).unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.contains(r#""delivered":true"#), "got: {response}");
+        }
+        {
+            let mut client = UnixStream::connect(&path).unwrap();
+            let body = r#"{"title":"http-unix"}"#;
+            write!(
+                client,
+                "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.contains("200 OK"), "got: {response}");
+        }
+        {
+            let mut client = UnixStream::connect(&path).unwrap();
+            let body = r#"{"title":"http-unix-with-token"}"#;
+            write!(
+                client,
+                "POST / HTTP/1.1\r\nAuthorization: Bearer abcDEF0123456789abcdef0123456789\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.contains("200 OK"), "got: {response}");
+        }
+
+        assert_eq!(server.drain_events().len(), 3);
+        server.stop();
     }
 }

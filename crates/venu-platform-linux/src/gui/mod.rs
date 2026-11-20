@@ -50,6 +50,7 @@ pub fn open_settings_window(config: Arc<RwLock<AppConfig>>, dirty: Arc<AtomicBoo
 
 /// Convenience wrapper for launching Settings from a standalone `--settings` process.
 pub fn open_settings_standalone(config: AppConfig) {
+    crate::calendar_bridge::init();
     let shared_cfg = Arc::new(RwLock::new(config));
     let dirty = Arc::new(AtomicBool::new(false));
     open_settings_window(shared_cfg, dirty);

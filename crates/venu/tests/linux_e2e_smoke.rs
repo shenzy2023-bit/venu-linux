@@ -1,0 +1,225 @@
+#![cfg(target_os = "linux")]
+
+use std::fs;
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use venu_platform_linux::ipc::{ControlCommand, ControlServer};
+
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+struct TempEnv {
+    root: PathBuf,
+    home: PathBuf,
+    runtime_dir: PathBuf,
+    config_home: PathBuf,
+    cache_home: PathBuf,
+    data_home: PathBuf,
+}
+
+impl TempEnv {
+    fn new() -> Self {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("venu-e2e-{}-{id}", std::process::id()));
+        let env = Self {
+            home: root.join("home"),
+            runtime_dir: root.join("run"),
+            config_home: root.join("cfg"),
+            cache_home: root.join("cache"),
+            data_home: root.join("data"),
+            root,
+        };
+        fs::create_dir_all(&env.home).expect("create isolated home");
+        fs::create_dir_all(&env.runtime_dir).expect("create isolated runtime directory");
+        fs::set_permissions(&env.runtime_dir, fs::Permissions::from_mode(0o700))
+            .expect("secure isolated runtime directory");
+        fs::create_dir_all(&env.config_home).expect("create isolated config directory");
+        fs::create_dir_all(&env.cache_home).expect("create isolated cache directory");
+        fs::create_dir_all(&env.data_home).expect("create isolated data directory");
+        env
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_venu"));
+        command
+            .env("HOME", &self.home)
+            .env("XDG_RUNTIME_DIR", &self.runtime_dir)
+            .env("XDG_CONFIG_HOME", &self.config_home)
+            .env("XDG_CACHE_HOME", &self.cache_home)
+            .env("XDG_DATA_HOME", &self.data_home)
+            .env_remove("VENU_SETTINGS_CHILD")
+            .env_remove("LOCALAPPDATA")
+            .env_remove("APPDATA");
+        command
+    }
+}
+
+impl Drop for TempEnv {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn output(command: &mut Command) -> Output {
+    command.output().expect("run Venu command")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn assert_success(result: &Output) {
+    assert!(
+        result.status.success(),
+        "expected success; stdout: {}\nstderr: {}",
+        text(&result.stdout),
+        text(&result.stderr)
+    );
+}
+
+#[test]
+fn setup_hooks_dry_run_apply_and_remove_roundtrip() {
+    let env = TempEnv::new();
+    let hooks = env.home.join(".local/share/venu/hooks");
+    fs::create_dir_all(&hooks).expect("create hook scripts directory");
+    for name in [
+        "claude-activity.sh",
+        "claude-notify.sh",
+        "claude-usage.sh",
+        "codex-notify.sh",
+        "antigravity-notify.sh",
+    ] {
+        let script = hooks.join(name);
+        fs::write(&script, "#!/bin/sh\nexit 0\n").expect("write dummy hook script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
+            .expect("make dummy hook executable");
+    }
+
+    let claude_dir = env.home.join(".claude");
+    let codex_dir = env.home.join(".codex");
+    let gemini_dir = env.home.join(".gemini");
+    let claude = claude_dir.join("settings.json");
+    let codex = codex_dir.join("config.toml");
+    let gemini = gemini_dir.join("config/hooks.json");
+
+    let dry_run = output(env.command().args(["--setup-hooks", "--dry-run"]));
+    assert_success(&dry_run);
+    assert!(text(&dry_run.stdout).contains("Venu hook dry-run setup"));
+    assert!(!claude_dir.exists() && !claude.exists());
+    assert!(!codex_dir.exists() && !codex.exists());
+    assert!(!gemini_dir.exists() && !gemini.exists());
+
+    let setup = output(env.command().arg("--setup-hooks"));
+    assert_success(&setup);
+    let claude_content = fs::read_to_string(&claude).expect("read Claude settings");
+    let codex_content = fs::read_to_string(&codex).expect("read Codex config");
+    let gemini_content = fs::read_to_string(&gemini).expect("read Antigravity hooks");
+    for name in ["claude-activity.sh", "claude-notify.sh", "claude-usage.sh"] {
+        assert!(claude_content.contains(name), "Claude config missing {name}");
+    }
+    assert!(codex_content.contains("codex-notify.sh"));
+    assert!(gemini_content.contains("antigravity-notify.sh"));
+
+    let remove = output(env.command().args(["--setup-hooks", "--remove"]));
+    assert_success(&remove);
+    for content in [
+        fs::read_to_string(&claude).expect("read removed Claude settings"),
+        fs::read_to_string(&codex).expect("read removed Codex config"),
+        fs::read_to_string(&gemini).expect("read removed Antigravity hooks"),
+    ] {
+        for name in [
+            "claude-activity.sh",
+            "claude-notify.sh",
+            "claude-usage.sh",
+            "codex-notify.sh",
+            "antigravity-notify.sh",
+        ] {
+            assert!(!content.contains(name), "removed config still contains {name}");
+        }
+    }
+    let claude_backup =
+        fs::read_to_string(claude.with_extension("json.venu-bak")).expect("read Claude backup");
+    let codex_backup =
+        fs::read_to_string(codex.with_extension("toml.venu-bak")).expect("read Codex backup");
+    let gemini_backup =
+        fs::read_to_string(gemini.with_extension("json.venu-bak")).expect("read Gemini backup");
+    for name in ["claude-activity.sh", "claude-notify.sh", "claude-usage.sh"] {
+        assert!(claude_backup.contains(name), "Claude backup missing {name}");
+    }
+    assert!(codex_backup.contains("codex-notify.sh"));
+    assert!(gemini_backup.contains("antigravity-notify.sh"));
+
+    let remove_again = output(env.command().args(["--setup-hooks", "--remove"]));
+    assert_success(&remove_again);
+    assert!(text(&remove_again.stdout).contains("No changes needed."));
+}
+
+#[test]
+fn toggle_and_click_through_fail_cleanly_without_running_instance() {
+    let env = TempEnv::new();
+    for flag in ["--toggle", "--click-through"] {
+        let result = output(env.command().arg(flag));
+        assert!(!result.status.success(), "{flag} unexpectedly succeeded");
+        assert!(
+            text(&result.stderr).contains("no running instance found"),
+            "{flag} stderr: {}",
+            text(&result.stderr)
+        );
+    }
+}
+
+#[test]
+fn control_ipc_single_instance_commands_roundtrip() {
+    let env = TempEnv::new();
+    let mut server = ControlServer::bind_at(env.runtime_dir.join("venu-control.sock"), None)
+        .expect("bind test control server");
+
+    let toggle = output(env.command().arg("--toggle"));
+    assert_success(&toggle);
+    assert!(text(&toggle.stdout).contains("toggled notch"));
+    assert_eq!(server.poll_command(), Some(ControlCommand::Toggle));
+
+    let click_through = output(env.command().arg("--click-through"));
+    assert_success(&click_through);
+    assert!(text(&click_through.stdout).contains("toggled click-through"));
+    assert_eq!(server.poll_command(), Some(ControlCommand::ClickThrough));
+
+    let settings = output(&mut env.command());
+    assert_success(&settings);
+    assert!(text(&settings.stdout).contains("already running; forwarded settings request"));
+    assert_eq!(server.poll_command(), Some(ControlCommand::Settings));
+    assert_eq!(server.poll_command(), None);
+}
+
+#[test]
+fn smoke_secs_exits_cleanly_when_wayland_available() {
+    let wayland_display = match std::env::var_os("WAYLAND_DISPLAY") {
+        Some(v) if !v.is_empty() => v,
+        _ => {
+            eprintln!("skipping Wayland smoke test: WAYLAND_DISPLAY is not set");
+            return;
+        }
+    };
+    let env = TempEnv::new();
+    let display_path = PathBuf::from(&wayland_display);
+    if !display_path.is_absolute() {
+        if let Some(real_runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let real_socket = PathBuf::from(real_runtime_dir).join(&display_path);
+            if real_socket.exists() {
+                symlink(real_socket, env.runtime_dir.join(&display_path))
+                    .expect("link Wayland socket into isolated runtime directory");
+            }
+        }
+    }
+
+    let result = output(env.command().args(["--smoke-secs", "2"]));
+    assert!(
+        result.status.success(),
+        "smoke run failed; stdout: {}\nstderr: {}",
+        text(&result.stdout),
+        text(&result.stderr)
+    );
+    assert!(text(&result.stdout).contains("venu exited cleanly"));
+    assert!(!text(&result.stderr).contains("Address already in use"));
+}

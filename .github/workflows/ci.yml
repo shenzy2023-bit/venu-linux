@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libwayland-dev libxkbcommon-dev libdbus-1-dev libssl-dev pkg-config clang
+      - run: cargo fetch --locked
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: RUSTFLAGS="-D warnings" cargo test --workspace --offline
+      - run: RUSTFLAGS="-D warnings" cargo build --release --offline -p venu
+
+  fedora-build:
+    runs-on: ubuntu-latest
+    container: fedora:44
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Fedora dependencies
+        run: dnf install -y rust cargo clippy rustfmt clang pkgconf-pkg-config wayland-devel libxkbcommon-devel dbus-devel openssl-devel rpm-build git systemd-rpm-macros
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fetch --locked
+      - run: RUSTFLAGS="-D warnings" cargo test --workspace --offline
+      - run: RUSTFLAGS="-D warnings" cargo build --release --offline -p venu
+      - run: ./packaging/linux/install.sh --dry-run
+      - run: rpmspec -P packaging/linux/venu.spec >/dev/null

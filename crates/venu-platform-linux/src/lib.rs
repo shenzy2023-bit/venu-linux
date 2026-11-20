@@ -4,6 +4,7 @@
 
 pub mod audio;
 pub mod autostart;
+pub mod calendar_bridge;
 pub mod clipboard;
 pub mod dialogs;
 pub mod edge_overlay;

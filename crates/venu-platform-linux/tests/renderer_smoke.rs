@@ -263,3 +263,49 @@ fn measure_text_and_evict_image() {
 
     assert_eq!(pixel_at(&r, 10, 10), [0, 0, 0, 255]);
 }
+
+#[test]
+fn hidpi_scales_1_25_1_5_2_0_render_unclipped_notch() {
+    use venu_core::config::{AppConfig, SlideKind};
+    use venu_core::notch::paint::{PaintInputs, Painter};
+    use venu_core::notch::scene;
+    use venu_core::notch::state::NotchState;
+
+    let mut cfg = AppConfig::default();
+    cfg.notch.set_deck(vec![SlideKind::Controls], |_| true);
+    let state = NotchState::new(&cfg);
+    let shape = scene::current_shape(&cfg, &state, 640.0);
+    let scene = scene::build_scene(&cfg, &state, &shape);
+    let inputs = PaintInputs::default();
+    let mut counts = Vec::new();
+
+    for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+        let phys_w = (640.0 * scale).round() as u32;
+        let phys_h = (240.0 * scale).round() as u32;
+        let mut renderer = LinuxRenderer::new();
+        Painter::new().paint(
+            &mut renderer,
+            phys_w,
+            phys_h,
+            scale,
+            &cfg,
+            &state,
+            shape,
+            &scene,
+            &inputs,
+        );
+        assert_eq!((renderer.pixmap().width(), renderer.pixmap().height()), (phys_w, phys_h));
+        let center = pixel_at(&renderer, (320.0 * scale).round() as u32, (20.0 * scale).round() as u32);
+        assert!(center[3] > 200 && center[0] < 40 && center[1] < 40 && center[2] < 40, "scale={scale}, center={center:?}");
+        let outside = pixel_at(&renderer, (10.0 * scale).round() as u32, (10.0 * scale).round() as u32);
+        assert_eq!(outside, [0, 0, 0, 0], "scale={scale}, outside={outside:?}");
+        let count = renderer.pixmap().data().chunks_exact(4).filter(|px| px[3] > 0).count();
+        counts.push((scale, count));
+    }
+
+    let count_1x = counts[0].1;
+    let count_2x = counts[3].1;
+    assert!(count_2x > count_1x * 3, "1x={count_1x}, 2x={count_2x}");
+    let ratio = count_2x as f32 / count_1x as f32;
+    assert!((3.5..=4.5).contains(&ratio), "pixel ratio={ratio}");
+}

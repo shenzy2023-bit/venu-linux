@@ -58,16 +58,40 @@ impl fmt::Display for ControlBindError {
 impl std::error::Error for ControlBindError {}
 
 /// Returns the default control socket path:
-/// `$XDG_RUNTIME_DIR/venu-control.sock` when set and non-empty,
-/// otherwise `/tmp/venu-control-<uid>.sock`.
+/// `$XDG_RUNTIME_DIR/venu-control.sock`, `$XDG_CACHE_HOME/venu/venu-control.sock`,
+/// `$HOME/.cache/venu/venu-control.sock`, or `/tmp/venu-control-<uid>.sock`.
 pub fn default_control_socket_path() -> PathBuf {
-    resolve_control_socket_path(std::env::var_os("XDG_RUNTIME_DIR").as_deref(), current_uid())
+    resolve_control_socket_path_with_cache(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        current_uid(),
+    )
 }
 
 /// Resolves a control socket path from an optional `XDG_RUNTIME_DIR` and UID.
 pub fn resolve_control_socket_path(xdg_runtime_dir: Option<&OsStr>, uid: u32) -> PathBuf {
+    resolve_control_socket_path_with_cache(xdg_runtime_dir, None, None, uid)
+}
+
+/// Resolves a control socket path across XDG runtime, cache, home, and UID fallback locations.
+pub fn resolve_control_socket_path_with_cache(
+    xdg_runtime_dir: Option<&OsStr>,
+    xdg_cache_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    uid: u32,
+) -> PathBuf {
     if let Some(dir) = xdg_runtime_dir.filter(|v| !v.is_empty()) {
         return PathBuf::from(dir).join(CONTROL_SOCKET_NAME);
+    }
+    if let Some(dir) = xdg_cache_home.filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("venu").join(CONTROL_SOCKET_NAME);
+    }
+    if let Some(dir) = home.filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir)
+            .join(".cache")
+            .join("venu")
+            .join(CONTROL_SOCKET_NAME);
     }
     PathBuf::from(format!("/tmp/venu-control-{uid}.sock"))
 }
@@ -123,6 +147,15 @@ impl ControlServer {
                         parent.display()
                     ))
                 })?;
+                if parent.file_name() == Some(OsStr::new("venu")) {
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|e| {
+                            ControlBindError::Io(format!(
+                                "failed to set 0700 permissions on {}: {e}",
+                                parent.display()
+                            ))
+                        })?;
+                }
             }
         }
 
@@ -379,6 +412,43 @@ mod tests {
 
         let fallback = resolve_control_socket_path(None, 1042);
         assert_eq!(fallback, PathBuf::from("/tmp/venu-control-1042.sock"));
+    }
+
+    #[test]
+    fn resolves_control_socket_cache_home_and_home_fallbacks() {
+        assert_eq!(
+            resolve_control_socket_path_with_cache(None, Some(OsStr::new("/cache")), None, 4),
+            PathBuf::from("/cache/venu/venu-control.sock")
+        );
+        assert_eq!(
+            resolve_control_socket_path_with_cache(None, None, Some(OsStr::new("/home/u")), 4),
+            PathBuf::from("/home/u/.cache/venu/venu-control.sock")
+        );
+        assert_eq!(
+            resolve_control_socket_path_with_cache(
+                Some(OsStr::new("")),
+                Some(OsStr::new("")),
+                Some(OsStr::new("")),
+                4
+            ),
+            PathBuf::from("/tmp/venu-control-4.sock")
+        );
+    }
+
+    #[test]
+    fn bind_sets_venu_parent_directory_to_0700() {
+        let dir = std::env::temp_dir()
+            .join(format!("venu-ipc-parent-{}", std::process::id()))
+            .join("venu");
+        let path = dir.join("control.sock");
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        let server = ControlServer::bind_at(path, None).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        drop(server);
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[test]

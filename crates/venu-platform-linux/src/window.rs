@@ -2,6 +2,7 @@
 //! for Linux (`smithay-client-toolkit` 0.21 + `ext_background_effect_v1`).
 
 use std::num::NonZeroU32;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -45,20 +46,20 @@ use venu_core::config::{
     AppConfig, ClipboardConfig, MouseTrigger, NotchAlign, NotchConfig, SlideKind,
 };
 use venu_core::flash::FlashClock;
-use venu_core::notch::anim::lerp;
 use venu_core::notch::geom::{NotchShape, Point as GeomPoint, Segment};
+use venu_core::notch::{calendar, scene::{self, HOVER_SLOP, TargetContext}};
 use venu_core::notch::layout::{self, Hit, PodCandidates, Rect, ShelfRow, Target};
 use venu_core::notch::menu::{self, MenuCommand, MenuRow, MenuView};
 use venu_core::notch::notify::{self, NotificationLevel, UsageSnapshot};
 use venu_core::notch::paint::{
-    Motion, PaintInputs, Painter, PodDraw, Scene, SegmentDraw, StatsView, Toggle, ToggleStates,
+    Motion, PaintInputs, Painter, Scene, StatsView, Toggle, ToggleStates,
 };
 use venu_core::notch::shelf::{self, FolderWatcher, Icon, ShelfBackend};
 use venu_core::notch::state::{Badge, NotchState};
 use venu_core::notch::timer;
 use venu_core::platform::{
     AudioControl, Clipboard, GlobalHotkeys, ImageData, MediaProvider, MediaSnapshot,
-    NotificationProvider, PowerProvider, PowerState, Renderer2D, SystemStats,
+    NotificationProvider, PowerProvider, Renderer2D, SystemStats,
 };
 
 use crate::audio::LinuxAudioControl;
@@ -85,21 +86,65 @@ use crate::webhook::{
 const MIN_SURFACE_W: u32 = 1080;
 const SURFACE_H: u32 = 520;
 
-/// Extra hover slop around the notch silhouette, in logical pixels.
-const HOVER_SLOP: f32 = 4.0;
-/// Peak growth of the closed pill under the cursor.
-const PEEK_GROW_W: f32 = 6.0;
-const PEEK_GROW_H: f32 = 2.0;
-
 /// Linux evdev mouse button codes (`<linux/input-event-codes.h>`).
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
+const BTN_SIDE: u32 = 0x113;
+const BTN_EXTRA: u32 = 0x114;
+const BTN_FORWARD: u32 = 0x115;
+const BTN_BACK: u32 = 0x116;
 
 /// Samples per cubic when flattening `NotchShape` for `wl_region` scanlines.
 const SCANLINE_SAMPLES: usize = 32;
 /// Cadence for polling system stats, power, audio, toggles, and clipboard.
 const SLOW_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+struct SmokeTempDir(Option<PathBuf>);
+
+impl SmokeTempDir {
+    fn create() -> Result<Self, String> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for attempt in 0..16u32 {
+            let suffix = if attempt == 0 {
+                format!("venu-smoke-{pid}")
+            } else {
+                format!("venu-smoke-{pid}-{attempt}")
+            };
+            let path = base.join(suffix);
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self(Some(path))),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(format!("failed to create smoke directory: {err}")),
+            }
+        }
+        Err("failed to create unique smoke directory after 16 attempts".to_owned())
+    }
+
+    fn none() -> Self { Self(None) }
+    fn path(&self) -> Option<&Path> { self.0.as_deref() }
+}
+
+impl Drop for SmokeTempDir {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn matches_mouse_trigger(trigger: MouseTrigger, button: u32, modifiers: &Modifiers) -> bool {
+    match trigger {
+        MouseTrigger::Off => false,
+        MouseTrigger::MiddleClick => button == BTN_MIDDLE,
+        MouseTrigger::BackButton => button == BTN_SIDE || button == BTN_BACK,
+        MouseTrigger::ForwardButton => button == BTN_EXTRA || button == BTN_FORWARD,
+        MouseTrigger::CtrlClick => button == BTN_LEFT && modifiers.ctrl,
+        MouseTrigger::AltClick => button == BTN_LEFT && modifiers.alt,
+        MouseTrigger::ShiftClick => button == BTN_LEFT && modifiers.shift,
+    }
+}
 
 struct LinuxFolderWatcher {
     _watcher: Option<RecommendedWatcher>,
@@ -310,18 +355,80 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         registry_queue_init(&conn).map_err(|e| format!("Wayland registry init failed: {e}"))?;
     let qh = event_queue.handle();
 
-    let compositor =
-        CompositorState::bind(&globals, &qh).map_err(|e| format!("wl_compositor missing: {e}"))?;
-    let layer_shell =
-        LayerShell::bind(&globals, &qh).map_err(|e| format!("zwlr_layer_shell_v1 missing: {e}"))?;
-    let shm = Shm::bind(&globals, &qh).map_err(|e| format!("wl_shm missing: {e}"))?;
+    let ipc_wake: Arc<dyn Fn() + Send + Sync> = {
+        let wake_conn = conn.clone();
+        let wake_qh = qh.clone();
+        Arc::new(move || {
+            let _ = wake_conn.display().sync(&wake_qh, WakeCallback);
+            let _ = wake_conn.flush();
+        })
+    };
+    let smoke_dir = if options.smoke_secs.is_some() {
+        SmokeTempDir::create()?
+    } else {
+        SmokeTempDir::none()
+    };
+    let control_ipc = if let Some(dir) = smoke_dir.path() {
+        match ControlServer::bind_at(dir.join("venu-control.sock"), Some(ipc_wake.clone())) {
+            Ok(server) => Some(server),
+            Err(err) => { eprintln!("[venu-ipc] smoke control server disabled: {err}"); None }
+        }
+    } else {
+        match ControlServer::bind_with_wake(Some(ipc_wake.clone())) {
+            Ok(server) => Some(server),
+            Err(ControlBindError::AlreadyRunning) => return Err("another venu instance is already running (use `venu --settings`, `venu --toggle`, or `venu --click-through`)".to_owned()),
+            Err(err) => { eprintln!("[venu-ipc] control server disabled: {err}"); None }
+        }
+    };
 
+    let webhook = if cfg.notch.notifications.enabled {
+        if let Some(dir) = smoke_dir.path() {
+            match WebhookServer::start(WebhookConfig {
+                port: 0,
+                unix_socket: Some(dir.join("venu-agent.sock")),
+                allowed_apps: cfg.notch.notifications.allowed_apps.clone(),
+                auth_token: None,
+            }) {
+                Ok(server) => Some(server),
+                Err(err) => { eprintln!("[venu-webhook] failed to start server: {err}"); None }
+            }
+        } else {
+            let port = cfg.notch.notifications.webhook_port;
+            match crate::webhook::ensure_default_webhook_token() {
+                Ok(token) => match WebhookServer::start(WebhookConfig {
+                    port,
+                    unix_socket: Some(default_unix_socket_path()),
+                    allowed_apps: cfg.notch.notifications.allowed_apps.clone(),
+                    auth_token: Some(token),
+                }) {
+                    Ok(server) => Some(server),
+                    Err(err) => {
+                        if err.kind() == std::io::ErrorKind::AddrInUse {
+                            eprintln!("[venu-webhook] port {port} is already in use; check for another listener or set notifications.webhook_port");
+                        } else {
+                            eprintln!("[venu-webhook] failed to start server: {err}");
+                        }
+                        None
+                    }
+                },
+                Err(err) => {
+                    eprintln!("[venu-webhook] failed to initialize auth token: {err}; webhook server disabled");
+                    None
+                }
+            }
+        }
+    } else { None };
+
+    let compositor = CompositorState::bind(&globals, &qh).map_err(|e| format!("wl_compositor missing: {e}"))?;
+    let layer_shell = LayerShell::bind(&globals, &qh).map_err(|e| format!("zwlr_layer_shell_v1 missing: {e}"))?;
+    let shm = Shm::bind(&globals, &qh).map_err(|e| format!("wl_shm missing: {e}"))?;
     let (init_w, init_h) = compute_surface_size(&cfg, None);
     let pool = SlotPool::new((init_w * init_h * 4) as usize, &shm)
         .map_err(|e| format!("failed to create wl_shm pool: {e}"))?;
 
     shelf::set_backend(Arc::new(LinuxShelfBackend));
-
+    crate::calendar_bridge::init();
+    calendar::configure(&cfg.notch.calendar.source, cfg.notch.calendar.refresh_mins);
     let state = NotchState::new(&cfg);
 
     let media = LinuxMediaProvider::new();
@@ -331,56 +438,7 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
 
     let mut notifications = LinuxNotificationProvider::new();
     notifications.set_enabled(cfg.notch.notifications.enabled);
-    notifications.set_toast_duration_secs(
-        cfg.notch.notifications.toast_duration_secs.max(1.0) as u64,
-    );
-
-    let webhook = if cfg.notch.notifications.enabled {
-        match WebhookServer::start(WebhookConfig {
-            port: cfg.notch.notifications.webhook_port,
-            unix_socket: Some(default_unix_socket_path()),
-            allowed_apps: cfg.notch.notifications.allowed_apps.clone(),
-        }) {
-            Ok(server) => Some(server),
-            Err(err) => {
-                eprintln!("[venu-webhook] failed to start server: {err}");
-                None
-            }
-        }
-    } else {
-        None
-    };
-
-    let ipc_wake: Arc<dyn Fn() + Send + Sync> = {
-        let wake_conn = conn.clone();
-        let wake_qh = qh.clone();
-        Arc::new(move || {
-            let _ = wake_conn.display().sync(&wake_qh, WakeCallback);
-            let _ = wake_conn.flush();
-        })
-    };
-    let control_ipc = if options.smoke_secs.is_some() {
-        let smoke_sock = std::env::temp_dir()
-            .join(format!("venu-control-smoke-{}.sock", std::process::id()));
-        match ControlServer::bind_at(smoke_sock, Some(ipc_wake)) {
-            Ok(server) => Some(server),
-            Err(err) => {
-                eprintln!("[venu-ipc] smoke control server disabled: {err}");
-                None
-            }
-        }
-    } else {
-        match ControlServer::bind_with_wake(Some(ipc_wake)) {
-            Ok(server) => Some(server),
-            Err(ControlBindError::AlreadyRunning) => {
-                return Err("another venu instance is already running".to_owned());
-            }
-            Err(err) => {
-                eprintln!("[venu-ipc] control server disabled: {err}");
-                None
-            }
-        }
-    };
+    notifications.set_toast_duration_secs(cfg.notch.notifications.toast_duration_secs.max(1.0) as u64);
 
     let mut hotkeys = LinuxGlobalHotkeys::new();
     let mut hotkey_info_logged = false;
@@ -465,6 +523,7 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         cursor: None,
         left_down: false,
         right_down: false,
+        modifiers: Modifiers::default(),
         scroll_accum: 0.0,
         keyboard_interactivity: KeyboardInteractivity::None,
 
@@ -697,6 +756,7 @@ pub struct LinuxAppLoop {
     cursor: Option<(f32, f32)>,
     left_down: bool,
     right_down: bool,
+    modifiers: Modifiers,
     scroll_accum: f32,
     keyboard_interactivity: KeyboardInteractivity,
 
@@ -726,127 +786,30 @@ impl LinuxAppLoop {
         );
     }
 
-    fn surface_center_x(&self) -> f32 {
-        self.width as f32 * 0.5 + self.cfg.notch.offset_x as f32
-    }
-
-    fn surface_top(&self) -> f32 {
-        self.cfg.notch.offset_y.max(0) as f32
-    }
-
-    fn blended_size(&self, of: fn(&AppConfig, SlideKind) -> (f32, f32)) -> (f32, f32) {
-        let slides = self.cfg.notch.effective_slides();
-        if slides.is_empty() {
-            return (
-                self.cfg.notch.collapsed_width as f32,
-                self.cfg.notch.collapsed_height as f32,
-            );
-        }
-        let last = slides.len().saturating_sub(1) as f32;
-        let pos = self.state.carousel.value.clamp(0.0, last);
-        let i0 = pos.floor() as usize;
-        let i1 = (i0 + 1).min(slides.len() - 1);
-        let f = pos - i0 as f32;
-        let (w0, h0) = of(&self.cfg, slides[i0]);
-        let (w1, h1) = of(&self.cfg, slides[i1]);
-        (lerp(w0, w1, f), lerp(h0, h1, f))
-    }
-
     fn current_shape(&self) -> NotchShape {
-        let t = self.state.expand.value.clamp(0.0, 1.0);
-        let (open_w, open_h) = self.blended_size(slide_expanded_size);
-        let (shut_w, shut_h) = self.blended_size(slide_collapsed_size);
-
-        let (split_l, split_r) = self.state.split_widths();
-        let shut_w = shut_w + split_l + split_r;
-        let open_w = open_w.max(shut_w);
-
-        let tp = self.state.toast_progress.value.clamp(0.0, 1.0);
-        let base_w = lerp(shut_w, 380.0, tp);
-        let base_h = lerp(shut_h, 44.0, tp);
-
-        let peek = self.state.peek.value.clamp(0.0, 1.2) * (1.0 - t);
-        let base_w = base_w + PEEK_GROW_W * peek;
-        let base_h = base_h + PEEK_GROW_H * peek;
-
-        let w = lerp(base_w, open_w, t);
-        let h = lerp(base_h, open_h, t);
-
-        let look = &self.cfg.notch.shape;
-        let radius_bottom = look.radius_at(base_h, t);
-        let attached = self.cfg.notch.offset_y <= 0;
-        let (flare, radius_top) = if attached {
-            (look.shoulder_at(t), 0.0)
-        } else {
-            (0.0, radius_bottom)
-        };
-
-        let cx = self.surface_center_x();
-        let top = self.surface_top();
-        NotchShape {
-            left: cx - w * 0.5,
-            top,
-            right: cx + w * 0.5,
-            bottom: top + h,
-            radius_top,
-            radius_bottom,
-            flare,
-        }
+        scene::current_shape(&self.cfg, &self.state, self.width as f32)
     }
 
     fn build_scene(&self, shape: &NotchShape) -> Scene {
-        let mut scene = Scene::default();
-        let (split_l, split_r) = self.state.split_widths();
-        if let Some(kind) = self.state.split[0].visible() {
-            scene.segments[0] = Some(SegmentDraw {
-                kind,
-                left: shape.left,
-                right: shape.left + split_l,
-                alpha: self.state.split[0].amount(),
-            });
-        }
-        if let Some(kind) = self.state.split[1].visible() {
-            scene.segments[1] = Some(SegmentDraw {
-                kind,
-                left: shape.right - split_r,
-                right: shape.right,
-                alpha: self.state.split[1].amount(),
-            });
-        }
+        scene::build_scene(&self.cfg, &self.state, shape)
+    }
 
-        let pod_shoulder = layout::pod_shoulder(shape.flare);
-        for (i, slot) in self.state.pods.iter().enumerate() {
-            let Some(kind) = slot.visible() else {
-                continue;
-            };
-            let amount = slot.amount();
-            let (left, right) = layout::pod_span(
-                i,
-                amount,
-                shape.left,
-                shape.right,
-                shape.flare,
-                kind.width(),
-                pod_shoulder,
-            );
-            let pill_h = self.cfg.notch.collapsed_height as f32;
-            let radius = self.cfg.notch.shape.radius_at(pill_h, 0.0);
-            let floating = shape.flare <= 0.5;
-            scene.pods[i] = Some(PodDraw {
-                kind,
-                shape: NotchShape {
-                    left,
-                    top: shape.top,
-                    right,
-                    bottom: shape.top + pill_h,
-                    radius_top: if floating { radius } else { 0.0 },
-                    radius_bottom: radius,
-                    flare: if floating { 0.0 } else { pod_shoulder },
-                },
-                alpha: amount,
-            });
+    fn target_context(&self) -> TargetContext {
+        let active_slide = self.cfg.notch.effective_slides().get(self.state.active).copied();
+        let (shelf_pinned, shelf_recent) = if active_slide == Some(SlideKind::Shelf) {
+            let snapshot = shelf::snapshot();
+            (snapshot.pinned.len(), snapshot.recent.len())
+        } else { (0, 0) };
+        let notif_count = if active_slide == Some(SlideKind::Notifications) {
+            notify::global_store().read().items.len()
+        } else { 0 };
+        TargetContext {
+            shelf_pinned,
+            shelf_recent,
+            clipboard_count: self.clipboard_history.len(),
+            status_items: self.cfg.status.items.len(),
+            notif_count,
         }
-        scene
     }
 
     fn poll_fullscreen(&mut self) {
@@ -1058,6 +1021,7 @@ impl LinuxAppLoop {
             let reloaded = AppConfig::load();
             if reloaded != self.cfg {
                 self.cfg = reloaded;
+                calendar::configure(&self.cfg.notch.calendar.source, self.cfg.notch.calendar.refresh_mins);
                 self.notifications
                     .set_enabled(self.cfg.notch.notifications.enabled);
                 self.notifications.set_toast_duration_secs(
@@ -1086,7 +1050,7 @@ impl LinuxAppLoop {
         let stats_snap = self.stats.sample();
         let power_state = self.power.power_state();
         let mut new_stats = StatsView::from(&stats_snap);
-        new_stats.power_value = format_power_value(power_state);
+        new_stats.power_value = scene::format_power_value(power_state);
         if new_stats != self.stats_view {
             self.stats_view = new_stats;
             changed = true;
@@ -1265,7 +1229,7 @@ impl LinuxAppLoop {
         let on_pill = self
             .cursor
             .is_some_and(|(x, y)| hit_shape.contains(x, y));
-        let on_pod = self.cursor.and_then(|(x, y)| pod_at(&scene, x, y));
+        let on_pod = self.cursor.and_then(|(x, y)| scene::pod_at(&scene, x, y));
         let menu_up = self.menu.as_ref().is_some_and(|m| !m.closing);
         let on_menu = menu_up
             && self
@@ -1314,7 +1278,7 @@ impl LinuxAppLoop {
             let live = PodCandidates {
                 agent: notify::has_activity(),
                 timer: timer::view(&self.cfg.notch.timer).running,
-                calendar: false,
+                calendar: crate::calendar_bridge::has_upcoming_meeting(self.cfg.notch.pods.calendar_lead_mins),
                 media: self.media_snapshot.has_session && !self.media_snapshot.title.is_empty(),
             };
             layout::wanted_pods(&self.cfg.notch.pods, live, &on_pill)
@@ -1361,16 +1325,19 @@ impl LinuxAppLoop {
             menu: self.menu.as_ref(),
         };
 
-        let scale = self.scale.max(1) as f32;
+        let scale_i = self.scale.max(1);
+        let buf_w = self.width.saturating_mul(scale_i as u32).max(1);
+        let buf_h = self.height.saturating_mul(scale_i as u32).max(1);
+        let scale = scale_i as f32;
         if self.suppressed_by_fullscreen {
-            self.renderer.begin_frame(self.width, self.height, scale);
+            self.renderer.begin_frame(buf_w, buf_h, scale);
             self.renderer.clear([0.0, 0.0, 0.0, 0.0]);
             self.renderer.end_frame();
         } else {
             self.painter.paint(
                 &mut self.renderer,
-                self.width,
-                self.height,
+                buf_w,
+                buf_h,
                 scale,
                 &self.cfg,
                 &self.state,
@@ -1397,21 +1364,23 @@ impl LinuxAppLoop {
         let Some(layer) = self.layer.as_ref() else {
             return;
         };
-        let width = self.width;
-        let height = self.height;
-        let stride = width as i32 * 4;
+        let scale_i = self.scale.max(1);
+        let buf_w = self.width.saturating_mul(scale_i as u32).max(1);
+        let buf_h = self.height.saturating_mul(scale_i as u32).max(1);
+        let stride = buf_w as i32 * 4;
 
         let (buffer, canvas) = self
             .pool
-            .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
+            .create_buffer(buf_w as i32, buf_h as i32, stride, wl_shm::Format::Argb8888)
             .expect("create wl_shm buffer");
 
         self.renderer.write_argb8888(canvas);
         self.frames += 1;
 
+        layer.wl_surface().set_buffer_scale(scale_i);
         layer
             .wl_surface()
-            .damage_buffer(0, 0, width as i32, height as i32);
+            .damage_buffer(0, 0, buf_w as i32, buf_h as i32);
 
         if keep_animating {
             self.frame_pending = true;
@@ -1464,117 +1433,7 @@ impl LinuxAppLoop {
     }
 
     fn target_at(&self, shape: NotchShape, x: f32, y: f32) -> Option<Target> {
-        self.targets(shape).into_iter().find(|t| t.contains(x, y))
-    }
-
-    fn targets(&self, shape: NotchShape) -> Vec<Target> {
-        use venu_core::notch::geom;
-        let mut out = Vec::new();
-        let slides = self.cfg.notch.effective_slides();
-        let Some(slide) = slides.get(self.state.active).copied() else {
-            return out;
-        };
-        let raw = geom::slide_body(shape);
-        match slide {
-            SlideKind::Media => {
-                for (i, button) in geom::media_transport_buttons(raw).into_iter().enumerate() {
-                    out.push(Target::round(Hit::Media(i as u8), button));
-                }
-            }
-            SlideKind::Timer => {
-                for (i, button) in geom::timer_buttons(raw).into_iter().enumerate() {
-                    out.push(Target::round(Hit::Timer(i as u8), button));
-                }
-            }
-            SlideKind::Controls => {
-                for (i, tile) in geom::toggle_tiles(raw).into_iter().enumerate() {
-                    out.push(Target::rect(Hit::Toggle(i as u8), tile, 12.0));
-                }
-            }
-            SlideKind::Shelf => {
-                let snap = shelf::snapshot();
-                let grid = layout::shelf_layout(raw, snap.pinned.len(), snap.recent.len());
-                for tile in grid.tiles {
-                    out.push(Target::rect(
-                        Hit::Shelf(tile.row, tile.index),
-                        tile.rect,
-                        10.0,
-                    ));
-                }
-            }
-            SlideKind::Clipboard if self.cfg.notch.clipboard.enabled => {
-                let count = self.clipboard_history.len();
-                if count > 0 {
-                    out.push(Target::rect(
-                        Hit::ClipClear,
-                        layout::clipboard_clear_button(raw),
-                        8.0,
-                    ));
-                }
-                for (i, row) in layout::clipboard_rows(raw, count).into_iter().enumerate() {
-                    out.push(Target::rect(Hit::Clip(i), row, 7.0));
-                }
-            }
-            SlideKind::Status => {
-                out.push(Target::round(Hit::StatusPlus, geom::status_plus_button(raw)));
-                let list =
-                    layout::status_list(geom::status_list_column(raw), self.cfg.status.items.len());
-                for (i, row) in list.items.into_iter().enumerate() {
-                    out.push(Target::rect(Hit::StatusRow(i), row.inset(-4.0, 0.0), 8.0));
-                }
-                if let Some(add) = list.add {
-                    out.push(Target::rect(Hit::StatusAdd, add.inset(-4.0, 0.0), 8.0));
-                }
-                let split = raw.left + (raw.right - raw.left) * venu_core::notch::theme::SPLIT_RATIO;
-                out.push(Target::rect(
-                    Hit::Focus,
-                    Rect::new(raw.left - 6.0, raw.top + 20.0, split - 12.0, raw.bottom),
-                    10.0,
-                ));
-            }
-            SlideKind::Notifications => {
-                let store = notify::global_store();
-                let store = store.read();
-                if self.state.selected_notification_id.is_some() {
-                    out.push(Target::rect(
-                        Hit::NotifBack,
-                        geom::notification_back_button(raw),
-                        8.0,
-                    ));
-                    out.push(Target::rect(
-                        Hit::NotifDismiss,
-                        geom::notification_dismiss_button(raw),
-                        8.0,
-                    ));
-                } else {
-                    if !store.items.is_empty() {
-                        out.push(Target::rect(
-                            Hit::NotifClear,
-                            geom::notification_clear_button(raw),
-                            8.0,
-                        ));
-                    }
-                    let rows = geom::notification_row_count(raw).min(store.items.len());
-                    for i in 0..rows {
-                        out.push(Target::rect(
-                            Hit::NotifRow(i),
-                            geom::notification_item_rect(raw, i),
-                            8.0,
-                        ));
-                    }
-                }
-            }
-            _ => {}
-        }
-        if self.state.is_open() && slides.len() > 1 {
-            for (i, r) in layout::slide_dot_rects(shape, slides.len())
-                .into_iter()
-                .enumerate()
-            {
-                out.push(Target::rect(Hit::SlideDot(i), r, 6.0));
-            }
-        }
-        out
+        scene::target_at(&self.cfg, &self.state, shape, self.target_context(), x, y)
     }
 
     fn handle_left_click(&mut self, x: f32, y: f32) {
@@ -1869,77 +1728,6 @@ impl LinuxAppLoop {
     }
 }
 
-fn format_power_value(power: PowerState) -> String {
-    match power.battery_percent {
-        Some(pct) if power.charging => format!("+{:.0}%", pct),
-        Some(pct) if power.on_ac => format!("AC {:.0}%", pct),
-        Some(pct) => format!("{:.0}%", pct),
-        None if power.on_ac => "AC".to_string(),
-        None => String::new(),
-    }
-}
-
-fn pod_at(scene: &Scene, x: f32, y: f32) -> Option<layout::PodKind> {
-    scene
-        .pods
-        .iter()
-        .flatten()
-        .find(|p| p.shape.contains(x, y))
-        .map(|p| p.kind)
-}
-
-fn override_or(value: u32, base: f32, floor: f32) -> f32 {
-    if value > 0 {
-        (value as f32).max(floor)
-    } else {
-        base
-    }
-}
-
-fn slide_collapsed_size(cfg: &AppConfig, slide: SlideKind) -> (f32, f32) {
-    let base_w = cfg.notch.collapsed_width as f32;
-    let base_h = cfg.notch.collapsed_height as f32;
-    match slide {
-        SlideKind::Marquee => (
-            override_or(cfg.marquee.collapsed_width, base_w, 40.0),
-            override_or(cfg.marquee.collapsed_height, base_h, 16.0),
-        ),
-        SlideKind::Stats => (base_w.max(260.0), base_h.max(30.0)),
-        SlideKind::Media => (base_w.max(300.0), base_h),
-        _ => (base_w, base_h),
-    }
-}
-
-fn slide_expanded_size(cfg: &AppConfig, slide: SlideKind) -> (f32, f32) {
-    let (min_w, min_h) = slide_collapsed_size(cfg, slide);
-    let base_w = (cfg.notch.expanded_width as f32).max(min_w);
-    let base_h = (cfg.notch.expanded_height as f32).max(min_h);
-    match slide {
-        SlideKind::Wallpaper => (
-            override_or(cfg.wallpaper.panel_width, base_w, min_w),
-            override_or(cfg.wallpaper.panel_height, base_h, min_h),
-        ),
-        SlideKind::Marquee => (
-            override_or(cfg.marquee.panel_width, base_w, min_w),
-            override_or(cfg.marquee.panel_height, base_h, min_h),
-        ),
-        SlideKind::Stats => (base_w.max(min_w), base_h.max(164.0)),
-        SlideKind::Media => (
-            override_or(
-                cfg.notch.media.panel_width,
-                venu_core::config::MediaConfig::AUTO_WIDTH.max(min_w),
-                min_w,
-            ),
-            override_or(
-                cfg.notch.media.panel_height,
-                venu_core::config::MediaConfig::AUTO_HEIGHT.max(min_h),
-                min_h,
-            ),
-        ),
-        _ => (base_w, base_h),
-    }
-}
-
 /// Compute the logical `(width, height)` for the layer-shell surface so the
 /// expanded panel, its top flares, satellite pods, and horizontal offset
 /// fit without clipping.
@@ -1948,8 +1736,8 @@ fn compute_surface_size(cfg: &AppConfig, output_width: Option<u32>) -> (u32, u32
     let mut max_expanded_h = cfg.notch.expanded_height as f32;
     let mut widest_pill = cfg.notch.collapsed_width as f32;
     for &slide in cfg.notch.effective_slides() {
-        let (ew, eh) = slide_expanded_size(cfg, slide);
-        let (cw, ch) = slide_collapsed_size(cfg, slide);
+        let (ew, eh) = scene::slide_expanded_size(cfg, slide);
+        let (cw, ch) = scene::slide_collapsed_size(cfg, slide);
         max_expanded_w = max_expanded_w.max(ew).max(cw);
         max_expanded_h = max_expanded_h.max(eh).max(ch);
         widest_pill = widest_pill.max(cw);
@@ -1997,11 +1785,17 @@ impl CompositorHandler for LinuxAppLoop {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         new_factor: i32,
     ) {
-        self.scale = new_factor.max(1);
-        self.request_redraw();
+        if self
+            .layer
+            .as_ref()
+            .is_some_and(|l| l.wl_surface() == surface)
+        {
+            self.scale = new_factor.max(1);
+            self.request_redraw();
+        }
     }
 
     fn transform_changed(
@@ -2194,6 +1988,7 @@ impl KeyboardHandler for LinuxAppLoop {
         _surface: &wl_surface::WlSurface,
         _: u32,
     ) {
+        self.modifiers = Modifiers::default();
     }
 
     fn press_key(
@@ -2292,10 +2087,11 @@ impl KeyboardHandler for LinuxAppLoop {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _serial: u32,
-        _modifiers: Modifiers,
+        modifiers: Modifiers,
         _raw_modifiers: RawModifiers,
         _layout: u32,
     ) {
+        self.modifiers = modifiers;
     }
 }
 
@@ -2340,11 +2136,14 @@ impl PointerHandler for LinuxAppLoop {
                         self.state.dirty = true;
                         self.state.flash(Badge::ClickThrough);
                         self.request_redraw();
+                    } else if matches_mouse_trigger(self.cfg.notch.input.mouse_trigger, button, &self.modifiers) {
+                        self.state.toggle_open();
+                        self.request_redraw();
                     } else if button == BTN_LEFT {
                         self.handle_left_click(pos.0, pos.1);
                     } else if button == BTN_RIGHT {
                         self.open_context_menu(pos.0, pos.1);
-                    } else if button == BTN_MIDDLE {
+                    } else if button == BTN_MIDDLE && self.cfg.notch.input.mouse_trigger == MouseTrigger::Off {
                         self.state.toggle_open();
                         self.request_redraw();
                     }
@@ -2485,6 +2284,35 @@ impl Dispatch<wl_region::WlRegion, ()> for LinuxAppLoop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_triggers_match_buttons_and_modifiers() {
+        let mut modifiers = Modifiers::default();
+        assert!(!matches_mouse_trigger(MouseTrigger::Off, BTN_MIDDLE, &modifiers));
+        assert!(matches_mouse_trigger(MouseTrigger::MiddleClick, BTN_MIDDLE, &modifiers));
+        assert!(matches_mouse_trigger(MouseTrigger::BackButton, BTN_SIDE, &modifiers));
+        assert!(matches_mouse_trigger(MouseTrigger::BackButton, BTN_BACK, &modifiers));
+        assert!(matches_mouse_trigger(MouseTrigger::ForwardButton, BTN_EXTRA, &modifiers));
+        assert!(matches_mouse_trigger(MouseTrigger::ForwardButton, BTN_FORWARD, &modifiers));
+        modifiers.ctrl = true;
+        assert!(matches_mouse_trigger(MouseTrigger::CtrlClick, BTN_LEFT, &modifiers));
+        modifiers.ctrl = false;
+        modifiers.alt = true;
+        assert!(matches_mouse_trigger(MouseTrigger::AltClick, BTN_LEFT, &modifiers));
+        modifiers.alt = false;
+        modifiers.shift = true;
+        assert!(matches_mouse_trigger(MouseTrigger::ShiftClick, BTN_LEFT, &modifiers));
+        assert!(!matches_mouse_trigger(MouseTrigger::ShiftClick, BTN_RIGHT, &modifiers));
+    }
+
+    #[test]
+    fn smoke_temp_dir_removes_directory_on_drop() {
+        let dir = SmokeTempDir::create().unwrap();
+        let path = dir.path().unwrap().to_path_buf();
+        assert!(path.is_dir());
+        drop(dir);
+        assert!(!path.exists());
+    }
 
     #[test]
     fn scanline_rects_non_empty_and_inset_smaller() {
