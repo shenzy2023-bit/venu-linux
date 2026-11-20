@@ -30,8 +30,8 @@
 ### 1. `RUSTFLAGS="-D warnings" cargo check --workspace --offline`
 
 ```text
-    Checking venu-platform-linux v0.6.1 (/home/efe/project/deneme/crates/venu-platform-linux)
-    Checking venu v0.6.1 (/home/efe/project/deneme/crates/venu)
+    Checking venu-platform-linux v0.6.1 (<repo>/crates/venu-platform-linux)
+    Checking venu v0.6.1 (<repo>/crates/venu)
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.63s
 ```
 Exit code: `0`

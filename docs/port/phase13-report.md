@@ -47,9 +47,9 @@ Command: `RUSTFLAGS="-D warnings" cargo build --release --offline -p venu`
 Exit code: `0`
 
 ```text
-   Compiling venu-core v0.6.1 (/home/efe/project/deneme/crates/venu-core)
-   Compiling venu-platform-linux v0.6.1 (/home/efe/project/deneme/crates/venu-platform-linux)
-   Compiling venu v0.6.1 (/home/efe/project/deneme/crates/venu)
+   Compiling venu-core v0.6.1 (<repo>/crates/venu-core)
+   Compiling venu-platform-linux v0.6.1 (<repo>/crates/venu-platform-linux)
+   Compiling venu v0.6.1 (<repo>/crates/venu)
     Finished `release` profile [optimized] target(s) in 15.68s
 ```
 

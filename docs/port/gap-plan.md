@@ -14,11 +14,11 @@ Audit basis: `venu-src/src` module list vs `crates/venu-platform-linux/src`, `pa
 | G6 | 8 features only "Implemented (Needs Live Check)": multi-monitor, hover, Esc/outside-click, mouse triggers, scroll, calendar ICS, single instance, hotkeys. | ledger | Medium |
 | G7 | Pixel parity vs Windows is unproven: only self-generated golden PNGs; no Windows reference renders. Icons are substitute vectors (not Segoe Fluent). | Phase 3a | Medium |
 | G8 | HiDPI / fractional scale untested. | ledger | Medium |
-| G9 | Docs inconsistency: README says socket `/tmp/venu-agent.sock`, code uses `$XDG_RUNTIME_DIR/venu-agent.sock`. | README-LINUX.md L69 | Low |
+| G9 | Docs inconsistency: README says socket `/tmp/venu-agent.sock`, code uses `$XDG_RUNTIME_DIR/venu-agent.sock`. | `README.md` | Low |
 
 ## Plan
 
-Workers: Gemini 4 Hydrogen Medium via `agy -p ... --model gemini-4-hydrogen-medium --dangerously-skip-permissions --add-dir /home/efe/project/deneme`; cargo always `--offline`; Codex CLI for read-only review. Each phase ends with `RUSTFLAGS="-D warnings" cargo test --workspace --offline` and a release smoke run.
+Conventions: cargo always `--offline`; read-only verification before merging. Each phase ends with `RUSTFLAGS="-D warnings" cargo test --workspace --offline` and a release smoke run.
 
 ### P8 — FlashScreen (G1)
 1. Read `flash/{mod,renderer}.rs` and `FlashConfig`; move timing/animation math into `venu-core/src/flash.rs` (pure, tested).
@@ -49,5 +49,5 @@ Try in order: KGlobalAccel `setShortcut`/component registration with correct sig
 4. Calendar: test with a real ICS URL.
 5. Final Codex read-only review; update `parity-ledger.md` honestly (no "Verified" without evidence).
 
-### Order & cost
-P10 (fastest, highest user value) → P8 → P9 → P11 → P12. Estimated one Hydrogen worker each; Codex only for the final review.
+### Order
+P10 (fastest, highest user value) → P8 → P9 → P11 → P12.

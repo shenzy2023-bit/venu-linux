@@ -2,11 +2,11 @@
 
 **Environment:** Fedora 44, KDE Plasma 6.8.2 (KWin Wayland), `layer-notch` (`smithay-client-toolkit 0.21.1`, `tiny-skia 0.12.0`, `wayland-protocols 0.32.13`, `zbus 5.19.0`).
 
-## Summary of Code Changes (`spikes/layer-notch`)
-- [`src/outputs.rs`](../../../spikes/layer-notch/src/outputs.rs): Added `list_outputs` and `find_output` using `OutputState` (`wl_output` / `zxdg_output_manager_v1`) to report output name, logical position, logical size, and scale, and to select a target `WlOutput` by name.
-- [`src/fullscreen.rs`](../../../spikes/layer-notch/src/fullscreen.rs): Added `fullscreen_active(output: &str) -> bool` using `org.kde.kwin.Scripting` D-Bus (`loadScript` -> `run` -> `callDBus` callback to a temporary `zbus` object on our unique bus name -> `unloadScript`).
-- [`src/main.rs`](../../../spikes/layer-notch/src/main.rs): Added `--static` (single draw on configure, no animation, no `wl_surface.frame` callbacks), `--list-outputs`, `--output <NAME>`, and `--watch-fullscreen <SECS>` flags.
-- [`src/bin/backdrop.rs`](../../../spikes/layer-notch/src/bin/backdrop.rs): Added `PointerHandler` event logging (`Enter`, `Leave`, `Press`, `Release`), `--windowed` flag, `f` key fullscreen toggle (`set_fullscreen` / `unset_fullscreen`), and `window.commit()` on non-resizing `configure` events.
+## Summary of Code Changes (early `layer-notch` prototype, later ported to `venu-platform-linux`)
+- `outputs.rs`: Added `list_outputs` and `find_output` using `OutputState` (`wl_output` / `zxdg_output_manager_v1`) to report output name, logical position, logical size, and scale, and to select a target `WlOutput` by name.
+- `fullscreen.rs`: Added `fullscreen_active(output: &str) -> bool` using `org.kde.kwin.Scripting` D-Bus (`loadScript` -> `run` -> `callDBus` callback to a temporary `zbus` object on our unique bus name -> `unloadScript`).
+- `main.rs`: Added `--static` (single draw on configure, no animation, no `wl_surface.frame` callbacks), `--list-outputs`, `--output <NAME>`, and `--watch-fullscreen <SECS>` flags.
+- `backdrop.rs`: Added `PointerHandler` event logging (`Enter`, `Leave`, `Press`, `Release`), `--windowed` flag, `f` key fullscreen toggle (`set_fullscreen` / `unset_fullscreen`), and `window.commit()` on non-resizing `configure` events.
 
 ---
 

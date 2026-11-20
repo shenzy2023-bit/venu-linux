@@ -31,7 +31,7 @@ When no media artwork was present (`artwork()` returning `None`), `self.media_ar
 - Created `packaging/linux/venu.service`
 - Created `packaging/linux/install.sh` and `packaging/linux/uninstall.sh` (`chmod +x`)
 - Created `packaging/linux/venu.spec` and added `[package.metadata.generate-rpm]` to `crates/venu/Cargo.toml`
-- Created `README-LINUX.md` with Fedora 44 KDE Plasma 6 build, install, hook usage, Wayland differences, and MIT attribution to Nakul (`imnakul/venu---Dynamic-Notch-for-Windows`)
+- Created initial Linux documentation (merged into root `README.md`) with Fedora 44 KDE Plasma 6 build, install, hook usage, Wayland differences, and MIT attribution to Nakul Srivastava (`imnakul/venu---Dynamic-Notch-for-Windows`)
 - Updated `docs/port/parity-ledger.md` (`PKG-01` marked `Verified`, totals updated to 40/51 Verified, 0 Pending)
 
 ## 4. Verification Outputs

@@ -39,3 +39,11 @@ jobs:
       - run: RUSTFLAGS="-D warnings" cargo build --release --offline -p venu
       - run: ./packaging/linux/install.sh --dry-run
       - run: rpmspec -P packaging/linux/venu.spec >/dev/null
+
+  security-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

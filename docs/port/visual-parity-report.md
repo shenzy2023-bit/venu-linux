@@ -1,6 +1,6 @@
 # Visual Parity Report: Venu Windows vs. Fedora 44 / KDE Plasma 6 Wayland Port
 
-> **Scope note:** Comparative visual and architectural audit between upstream Windows (`venu-src/` v0.6.1 and `crates/venu-platform-win/`) and the Linux port (`crates/venu-core/` and `crates/venu-platform-linux/`). Image metrics were collected with Python `3.14.10` (`Pillow 12.3.0` + PNG `IHDR` parsing); synthesis was refined via `hermes` CLI (`v0.22.5`, `gemini-2.5-flash`, session `local-ca11867ac1086cab45c0b2ea46f44f07b51f56aadbb62fd4b91b34dedf8e59b5`) and every number, symbol name, and path was re-verified directly against repository files.
+> **Scope note:** Comparative visual and architectural audit between upstream Windows (`v0.6.1`, `crates/venu-platform-win/` and upstream reference captures) and the Linux port (`crates/venu-core/` and `crates/venu-platform-linux/`). Image metrics were collected with Python `3.14.10` (`Pillow 12.3.0` + PNG `IHDR` parsing) and every number, symbol name, and path was verified directly against repository files.
 
 ---
 

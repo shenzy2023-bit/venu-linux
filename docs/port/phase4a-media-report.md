@@ -1,7 +1,7 @@
 # Phase 4a Report – Linux MPRIS2 Media Provider (`media.rs`)
 
 ## Implemented
-- Created [`crates/venu-platform-linux/src/media.rs`](file:///home/efe/project/deneme/crates/venu-platform-linux/src/media.rs) implementing `LinuxMediaProvider` (`impl MediaProvider`):
+- Created [`crates/venu-platform-linux/src/media.rs`](../../crates/venu-platform-linux/src/media.rs) implementing `LinuxMediaProvider` (`impl MediaProvider`):
   - Background thread (`venu-mpris`) polling `org.mpris.MediaPlayer2.*` on the D-Bus session bus via `zbus::blocking::Connection::session()`.
   - Prioritizes `Playing` players over `Paused` (and `Stopped` with metadata over empty `Stopped`), extracting `PlaybackStatus`, `Position`, and `Metadata` (`xesam:title`, `xesam:artist`, `xesam:album`, `mpris:artUrl`, `mpris:length`).
   - Decodes `mpris:artUrl` (`file://` with percent-decoding, `http://`/`https://` via `ureq`, and `data:image/...;base64,` via built-in base64 decoder) into `Option<ImageData>`, resizing images larger than 512×512 (`FilterType::Triangle`) and caching by URL.

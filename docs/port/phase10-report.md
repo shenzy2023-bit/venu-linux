@@ -16,7 +16,7 @@
    - `crates/venu/src/main.rs`: added `--setup-hooks`, `--dry-run`, and `--remove` CLI flags.
    - `packaging/linux/install.sh`: added optional `--wire-hooks` flag (invoking `venu --setup-hooks` or `venu --setup-hooks --dry-run` in dry-run mode) and a hint when omitted.
 
-3. **Documentation (`README-LINUX.md`)**:
+3. **Documentation (`README-LINUX.md`, now merged into [`README.md`](../../README.md))**:
    - Updated the Unix socket path from `/tmp/venu-agent.sock` to `$XDG_RUNTIME_DIR/venu-agent.sock` (matching `webhook.rs`).
    - Documented `venu --setup-hooks [--dry-run|--remove]`.
 
@@ -48,8 +48,8 @@ RUSTFLAGS="-D warnings" cargo build --release --offline -p venu
 
 Output:
 ```text
-   Compiling venu-platform-linux v0.6.1 (/home/efe/project/deneme/crates/venu-platform-linux)
-   Compiling venu v0.6.1 (/home/efe/project/deneme/crates/venu)
+   Compiling venu-platform-linux v0.6.1 (<repo>/crates/venu-platform-linux)
+   Compiling venu v0.6.1 (<repo>/crates/venu)
     Finished `release` profile [optimized] target(s) in 13.59s
 ```
 
@@ -58,39 +58,39 @@ Output:
 Dry-run:
 ```text
 $ ./target/release/venu --setup-hooks --dry-run
-Venu hook dry-run setup (hooks_dir: /home/efe/project/deneme/scripts/notch-hooks)
-  - would update /home/efe/.claude/settings.json
-  - would update /home/efe/.codex/config.toml
-  - would create /home/efe/.gemini/config/hooks.json
-  backup: /home/efe/.claude/settings.json.venu-bak
-  backup: /home/efe/.codex/config.toml.venu-bak
+Venu hook dry-run setup (hooks_dir: <repo>/scripts/notch-hooks)
+  - would update ~/.claude/settings.json
+  - would update ~/.codex/config.toml
+  - would create ~/.gemini/config/hooks.json
+  backup: ~/.claude/settings.json.venu-bak
+  backup: ~/.codex/config.toml.venu-bak
 ```
 
 Live setup:
 ```text
 $ ./target/release/venu --setup-hooks
-Venu hook setup (hooks_dir: /home/efe/project/deneme/scripts/notch-hooks)
-  - updated /home/efe/.claude/settings.json
-  - updated /home/efe/.codex/config.toml
-  - created /home/efe/.gemini/config/hooks.json
-  backup: /home/efe/.claude/settings.json.venu-bak
-  backup: /home/efe/.codex/config.toml.venu-bak
+Venu hook setup (hooks_dir: <repo>/scripts/notch-hooks)
+  - updated ~/.claude/settings.json
+  - updated ~/.codex/config.toml
+  - created ~/.gemini/config/hooks.json
+  backup: ~/.claude/settings.json.venu-bak
+  backup: ~/.codex/config.toml.venu-bak
 ```
 
 Second run (idempotency check):
 ```text
 $ ./target/release/venu --setup-hooks
-Venu hook setup (hooks_dir: /home/efe/project/deneme/scripts/notch-hooks)
+Venu hook setup (hooks_dir: <repo>/scripts/notch-hooks)
   No changes needed.
 ```
 
 Backup and config files verified on disk:
 ```text
--rw-r--r--. 1 efe efe 809 Kas 13 09:06 /home/efe/.claude/settings.json
--rw-r--r--. 1 efe efe  22 Kas 13 09:06 /home/efe/.claude/settings.json.venu-bak
--rw-------. 1 efe efe 171 Kas 13 09:06 /home/efe/.codex/config.toml
--rw-------. 1 efe efe  97 Kas 13 09:06 /home/efe/.codex/config.toml.venu-bak
--rw-r--r--. 1 efe efe 233 Kas 13 09:06 /home/efe/.gemini/config/hooks.json
+-rw-r--r--. 1 user user 809 Kas 13 09:06 ~/.claude/settings.json
+-rw-r--r--. 1 user user  22 Kas 13 09:06 ~/.claude/settings.json.venu-bak
+-rw-------. 1 user user 171 Kas 13 09:06 ~/.codex/config.toml
+-rw-------. 1 user user  97 Kas 13 09:06 ~/.codex/config.toml.venu-bak
+-rw-r--r--. 1 user user 233 Kas 13 09:06 ~/.gemini/config/hooks.json
 ```
 
 ### 4. End-to-End Live Webhook Check (`--smoke-secs 8`)

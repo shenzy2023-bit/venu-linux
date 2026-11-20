@@ -59,7 +59,7 @@ install -m0755 scripts/notch-hooks/*.sh %{buildroot}%{_datadir}/venu/hooks/
 
 %files
 %license LICENSE
-%doc README-LINUX.md
+%doc README.md CHANGELOG.md
 %{_bindir}/venu
 %{_datadir}/icons/hicolor/256x256/apps/venu.png
 %{_datadir}/applications/venu.desktop
@@ -69,5 +69,5 @@ install -m0755 scripts/notch-hooks/*.sh %{buildroot}%{_datadir}/venu/hooks/
 %{_datadir}/venu/hooks/*.sh
 
 %changelog
-* Fri Nov 13 2026 Efe <efe@localhost> - 0.6.1-1
-- Initial Fedora 44 KDE Plasma 6 Wayland release
+* Fri Nov 20 2026 Venu Linux Contributors - 0.6.1-1
+- Fedora 44 KDE Plasma 6 Wayland release (v0.6.1-linux.1)

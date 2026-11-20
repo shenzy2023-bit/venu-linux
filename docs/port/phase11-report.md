@@ -20,7 +20,7 @@
    - Inspected `busctl --user introspect org.kde.kglobalaccel /kglobalaccel` on Plasma 6.8.2: `setForeignShortcut` expects `(asai)` Qt keycodes and `globalShortcutPressed` is not exposed on `/kglobalaccel`, while `org.freedesktop.portal.GlobalShortcuts` requires an interactive portal session.
    - Consolidated hotkey registration failure logging in `crates/venu-platform-linux/src/window.rs` to a single concise informational line pointing to `venu --toggle` / `venu --click-through` in KDE System Settings.
    - Updated `packaging/linux/venu.desktop` with `[Desktop Action Toggle]`, `[Desktop Action ClickThrough]`, and `[Desktop Action Settings]`.
-   - Updated `README-LINUX.md` to document `venu --toggle`, `venu --click-through`, and KDE Custom Shortcuts setup.
+   - Updated `README-LINUX.md` (now merged into [`README.md`](../../README.md)) to document `venu --toggle`, `venu --click-through`, and KDE Custom Shortcuts setup.
    - Updated `docs/port/parity-ledger.md` (`SYS-03` → `Verified`, `CTRL-07` updated with CLI/KDE action status).
 
 ---
@@ -48,8 +48,8 @@ RUSTFLAGS="-D warnings" cargo build --release --offline -p venu
 ```
 Observed output:
 ```text
-   Compiling venu-platform-linux v0.6.1 (/home/efe/project/deneme/crates/venu-platform-linux)
-   Compiling venu v0.6.1 (/home/efe/project/deneme/crates/venu)
+   Compiling venu-platform-linux v0.6.1 (<repo>/crates/venu-platform-linux)
+   Compiling venu v0.6.1 (<repo>/crates/venu)
     Finished `release` profile [optimized] target(s) in 13.71s
 ```
 

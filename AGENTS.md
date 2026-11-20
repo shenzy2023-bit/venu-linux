@@ -9,28 +9,31 @@ kept as a read-only reference in `venu-src/` (nested git clone, tag v0.6.1).
 
 | Path | Role |
 |---|---|
-| `crates/venu-core` | Platform-independent logic: config (`config.rs`), notch state/layout/geometry/paint (`notch/*`), calendar, timers, flash/edge math. No OS APIs. |
-| `crates/venu-platform-linux` | Linux backend: layer-shell window (`window.rs`), tiny-skia/cosmic-text renderer, egui Settings (`gui/`), D-Bus media/notifications/power/tray, webhook + IPC sockets, hotkeys, flash, edge overlay, hook wiring. |
+| `crates/venu-core` | Platform-independent logic: `config/` (`mod`, `edge`, `features`, `flash`, `input`, `notch`), `notch/*` (including `usage.rs` multi-provider store and `geom.rs::shape_scanline_rects`), `launch.rs` (`validate_open_target`), calendar, timers, flash/edge math. No OS APIs. |
+| `crates/venu-platform-linux` | Linux backend: layer-shell window (`window/{mod,layer,pointer,keyboard,menu,helpers}.rs`), tiny-skia/cosmic-text renderer, optional egui Settings (`gui/mod.rs`, `gui/page_*.rs`, `gui/control_pages.rs`, gated by `settings-ui` feature), D-Bus media/notifications/power/tray, webhook + IPC + `runtime_dir.rs`, `usage_poller.rs` (`codexbar`), hotkeys, flash, edge overlay, hook wiring. |
 | `crates/venu-platform-win` | Windows backend (Win32/D2D/WinRT). Compiles only on Windows; reference for parity. Do not edit for Linux work. |
-| `crates/venu` | Binary. Selects the backend by `cfg(target_os)`, parses CLI flags. |
-| `packaging/linux` | `install.sh`, `uninstall.sh`, `.desktop`, systemd user unit, RPM spec. |
+| `crates/venu` | Binary. Selects the backend by `cfg(target_os)`, parses CLI flags, forwards `settings-ui` feature (`default = ["settings-ui"]`). |
+| `packaging/linux` | `install.sh`, `uninstall.sh`, `.desktop`, systemd user unit, single RPM spec (`packaging/linux/venu.spec`). |
 | `scripts/notch-hooks` | POSIX bash hooks for Claude Code / Codex / Antigravity → webhook. |
-| `docs/port` | ADRs, per-phase task briefs/reports, `parity-ledger.md`, golden PNGs. |
-| `spikes/layer-notch` | Early layer-shell prototype. Not part of the workspace. |
+| `docs/port` | ADRs, per-phase reports (`docs/port/tasks/` removed), `parity-ledger.md`, golden PNGs. |
 | `venu-src/` | Upstream Windows code. Read-only. |
 
 ## Build / test / run
 
 ```bash
-sudo dnf install rust cargo gcc pkgconf-pkg-config wayland-devel libxkbcommon-devel dbus-devel openssl-devel
-RUSTFLAGS="-D warnings" cargo test  --workspace --offline
-RUSTFLAGS="-D warnings" cargo build --release --offline -p venu
+sudo dnf install rust cargo clippy rustfmt gcc pkgconf-pkg-config wayland-devel libxkbcommon-devel dbus-devel openssl-devel
+cargo fmt --all -- --check
+cargo clippy --locked --offline --workspace --all-targets -- -D warnings
+cargo clippy --locked --offline -p venu --no-default-features --all-targets -- -D warnings
+RUSTFLAGS="-D warnings" cargo test --locked --offline --workspace
+RUSTFLAGS="-D warnings" cargo build --release --locked --offline -p venu
+RUSTFLAGS="-D warnings" cargo build --release --no-default-features --locked --offline -p venu # headless runtime without egui Settings UI
 target/release/venu --smoke-secs 5     # headless-ish smoke run, exits by itself
 ./packaging/linux/install.sh --dry-run # then without flag; --enable-service for systemd
 ```
 
-Expected baseline: all tests pass (core 125, linux 66, golden 9, renderer 7, e2e 4).
-`cargo clippy` is not installed here; `sudo dnf install clippy rustfmt` if needed.
+Expected baseline: all **230 tests** pass (`core 136`, `linux 73`, `golden 9`, `renderer 7`, `e2e 5`; with `--no-default-features`: `linux 72`).
+Root `Cargo.toml` enables `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`).
 
 CLI: `venu`, `--settings`, `--toggle`, `--click-through`, `--output <name>`,
 `--smoke-secs N`, `--setup-hooks [--dry-run|--remove]`.
@@ -42,17 +45,17 @@ CLI: `venu`, `--settings`, `--toggle`, `--click-through`, `--output <name>`,
 3. Always pass `--offline`. Never add a dependency without checking it is already in `Cargo.lock` or the user approves network use.
 4. Warnings are errors (`-D warnings`). Fix, don't `#[allow]`.
 5. Wayland constraints are real: no global pointer/hotkey grabs, no foreign window access. Use layer-shell, portals, D-Bus. Don't hack around them (no X11/XWayland fallbacks, no uinput).
-6. Runtime sockets & webhook token live in `$XDG_RUNTIME_DIR` (`venu-agent.sock`, `venu-control.sock`, `venu-webhook.token`, `0600`), falling back to `$XDG_CACHE_HOME/venu/` → `~/.cache/venu/` → `/tmp/venu-<uid>/` (`0700`). Webhook binds `127.0.0.1:18923` with mandatory Bearer/`X-Venu-Token` auth on TCP `POST`. Don't use bare world-writable `/tmp` file paths.
+6. Runtime sockets, preview signal & webhook token live in `$XDG_RUNTIME_DIR` (`venu-agent.sock`, `venu-control.sock`, `venu-webhook.token`, `venu-flash-preview`, `0600`), falling back via `runtime_dir.rs` to `$XDG_CACHE_HOME/venu/` → `~/.cache/venu/` → `/tmp/venu-<uid>/` (`0700`). Webhook binds `127.0.0.1:18923` with mandatory Bearer/`X-Venu-Token` auth on TCP `POST`. Don't use bare world-writable `/tmp` file paths.
 7. Don't touch the user's `~/.claude/settings.json`, `~/.codex/config.toml` or `~/.config/systemd/user` except through `venu --setup-hooks` / `install.sh`, and always keep it idempotent + reversible with backup.
 8. Parity ledger honesty: mark an item `Verified` only with a test, golden PNG or recorded command output. Update `docs/port/parity-ledger.md` with the change.
-9. Never commit `target/`, `spikes/*/target`, `venu-src/target`. Screenshots in the repo must be notch-region crops only.
-10. UI/visual changes: follow the user's global rules (design on Stitch and get approval before editing UI code; no AI-slop copy).
+9. Never commit `target/`, `graphify-out/`, `venu-src/target`. Screenshots in the repo must be notch-region crops only.
+10. UI/visual changes: follow the user's global rules (design on Stitch and get approval before editing UI code; no AI-slop copy). Multi-provider AI Usage UI changes (`paint_usage` and Settings AI Usage tab) are currently staged on Stitch (Project `14688668702509633029`) awaiting user approval.
 11. Honour MIT attribution (Nakul Srivastava) in README/LICENSE/packaging.
 
 ## Verifying changes
 
 - Logic: `cargo test -p venu-core --offline`.
-- Rendering: `cargo test -p venu-platform-linux --offline` (golden PNGs in `docs/port/spikes/golden`; regenerate only deliberately).
+- Rendering: `cargo test -p venu-platform-linux --offline` (deterministic compare-only checks against golden PNGs in `docs/port/spikes/golden`; pass `UPDATE_GOLDEN=1` only when intentionally regenerating baselines).
 - Live behaviour (hover, scroll, multi-monitor, HiDPI, hotkeys) needs a real Plasma session: run `target/release/venu` and check manually. Say so explicitly if you could not.
 - Before claiming done: tests + release build + `--smoke-secs 3` output, quoted.
 
@@ -61,5 +64,6 @@ CLI: `venu`, `--settings`, `--toggle`, `--click-through`, `--output <name>`,
 - Single-instance `ControlServer` binds before `WebhookServer`, and `--smoke-secs` runs use an isolated `SmokeTempDir` with `port: 0` + temp sockets so smoke checks never collide with a running `venu.service` on port `18923`.
 - Global hotkeys: `KGlobalAccel.doRegister` is unavailable on Plasma 6.8 and the `GlobalShortcuts` portal only attaches if shortcuts are already pre-bound in a session. Supported path is KDE Custom Shortcuts (`[services][venu.desktop]`) bound to `venu --toggle` / `venu --click-through`.
 - `MouseTrigger`: `CtrlClick`/`AltClick`/`ShiftClick` while the notch is closed are constrained on Wayland because closed surfaces use `KeyboardInteractivity::None` and do not receive `wl_keyboard.modifiers`; `MiddleClick`, `BackButton`, and `ForwardButton` arrive over `wl_pointer`.
-- `golden_renders` integration tests rewrite `docs/port/spikes/golden/*.png` with current local clock timestamps when executed; run `git checkout -- docs/port/spikes/golden/` unless deliberately regenerating goldens.
-- Packaging uses `packaging/linux/venu.png` and does not depend on `venu-src/` (`git archive` + `rpmbuild -bb packaging/linux/venu.spec` verified offline with populated `~/.cargo`).
+- `golden_renders` compares rendered PNGs pixel-for-pixel using `PaintInputs.clock_override` and fixed notification timestamps; test runs do NOT overwrite `docs/port/spikes/golden/*.png` unless `UPDATE_GOLDEN=1` is set.
+- Packaging uses `packaging/linux/venu.spec` + `packaging/linux/venu.png` and does not depend on `venu-src/` (`git archive` + `rpmspec -P packaging/linux/venu.spec`).
+- Local `graphify` extraction outputs live in `graphify-out/` (gitignored).

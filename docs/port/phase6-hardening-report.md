@@ -1,7 +1,7 @@
 # Phase 6a – Security Hardening, Release Build & Performance Report
 
 **Date:** 2026-11-13  
-**Workspace:** `/home/efe/project/deneme`  
+**Workspace:** `<repo>`  
 **Scope:** `crates/venu-platform-linux/src/{webhook.rs,clipboard.rs,autostart.rs,notifications.rs,hotkeys.rs,window.rs}`, `crates/venu-core/src/notch/shelf.rs`
 
 ---
