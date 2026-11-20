@@ -5,6 +5,7 @@ use crate::config::{AppConfig, MediaConfig, SlideKind};
 use crate::notch::anim::lerp;
 use crate::notch::geom::{self, NotchShape};
 use crate::notch::layout::{self, Hit, Rect, Target};
+use crate::notch::notify;
 use crate::notch::paint::{PodDraw, Scene, SegmentDraw};
 use crate::notch::state::NotchState;
 use crate::notch::theme;
@@ -320,6 +321,18 @@ pub fn hit_targets(
                         8.0,
                     ));
                 }
+            }
+        }
+        SlideKind::Usage => {
+            let store = notify::provider_usage_store();
+            let guard = store.read();
+            let visible = notify::visible_providers(&guard, &cfg.notch.usage.providers);
+            let per_page = layout::usage_rows_per_page(raw);
+            let total_pages = visible.len().div_ceil(per_page.max(1));
+            if total_pages > 1 {
+                let (prev, next) = layout::usage_page_rects(raw);
+                out.push(Target::rect(Hit::UsagePage(-1), prev, 5.0));
+                out.push(Target::rect(Hit::UsagePage(1), next, 5.0));
             }
         }
         _ => {}
@@ -769,5 +782,55 @@ mod tests {
             }),
             ""
         );
+    }
+
+    #[test]
+    fn usage_page_targets_appear_only_with_multiple_pages() {
+        let store = notify::provider_usage_store();
+        let saved = store.read().clone();
+
+        let make = |id: &str| notify::ProviderUsage {
+            id: id.to_string(),
+            label: id.to_string(),
+            plan: None,
+            context_used_pct: Some(25.0),
+            cost_usd: None,
+            windows: Vec::new(),
+            updated_at_secs: 100,
+            stale: false,
+        };
+        *store.write() = notify::UsageStore {
+            providers: vec![
+                make("claude"),
+                make("codex"),
+                make("antigravity"),
+                make("cursor"),
+            ],
+            last_poll_secs: 100,
+            last_poll_ok: true,
+        };
+
+        let mut cfg = slide_cfg(vec![SlideKind::Usage]);
+        cfg.notch.usage.providers = vec![
+            "claude".to_string(),
+            "codex".to_string(),
+            "antigravity".to_string(),
+            "cursor".to_string(),
+        ];
+        let mut state = state_at(&cfg, 0, 0.0);
+        state.expand.set(1.0);
+        let shape = current_shape(&cfg, &state, 1200.0);
+
+        let hits = hit_targets(&cfg, &state, shape, TargetContext::default());
+        assert!(hits.iter().any(|t| t.hit == Hit::UsagePage(-1)));
+        assert!(hits.iter().any(|t| t.hit == Hit::UsagePage(1)));
+
+        cfg.notch.usage.providers.truncate(2);
+        let hits_single = hit_targets(&cfg, &state, shape, TargetContext::default());
+        assert!(!hits_single
+            .iter()
+            .any(|t| matches!(t.hit, Hit::UsagePage(_))));
+
+        *store.write() = saved;
     }
 }

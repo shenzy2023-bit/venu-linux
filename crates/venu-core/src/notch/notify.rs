@@ -522,45 +522,9 @@ pub struct UsagePayload {
 
 pub use super::usage::{
     apply_codexbar_poll_result, mark_codexbar_poll_failed, parse_codexbar_json,
-    provider_usage_revision, provider_usage_store, update_provider_from_hook, ProviderUsage,
-    RateWindow, UsageStore,
+    provider_usage_revision, provider_usage_store, update_provider_from_hook, visible_providers,
+    ProviderUsage, RateWindow, UsageStore,
 };
-
-static USAGE_STORE: parking_lot::RwLock<Option<Arc<RwLock<UsageSnapshot>>>> =
-    parking_lot::RwLock::new(None);
-
-/// Bumped on every `/usage` post, so the notch repaints when one lands.
-static USAGE_REVISION: AtomicU64 = AtomicU64::new(0);
-
-pub fn usage_revision() -> u64 {
-    USAGE_REVISION.load(Ordering::Acquire)
-}
-
-pub(crate) fn bump_usage_revision() {
-    USAGE_REVISION.fetch_add(1, Ordering::AcqRel);
-}
-
-pub fn usage_store() -> Arc<RwLock<UsageSnapshot>> {
-    let read = USAGE_STORE.read();
-    if let Some(store) = read.as_ref() {
-        return Arc::clone(store);
-    }
-    drop(read);
-    let mut write = USAGE_STORE.write();
-    if let Some(store) = write.as_ref() {
-        return Arc::clone(store);
-    }
-    let store = Arc::new(RwLock::new(UsageSnapshot::default()));
-    *write = Some(Arc::clone(&store));
-    store
-}
-
-/// Replaces the stored AI usage snapshot and bumps [`usage_revision`].
-pub fn update_usage(snapshot: UsageSnapshot) {
-    let store = usage_store();
-    *store.write() = snapshot;
-    USAGE_REVISION.fetch_add(1, Ordering::AcqRel);
-}
 
 // ---------------------------------------------------------------------------
 // Activities: long-running work an agent or script reports over `/activity`

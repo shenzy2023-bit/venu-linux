@@ -1,10 +1,12 @@
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use venu_core::config::{AppConfig, BorderEffect, EffectScope, SlideKind};
+use venu_core::i18n::Language;
 use venu_core::notch::geom::NotchShape;
 use venu_core::notch::layout::Rect;
 use venu_core::notch::menu::{glyph as menu_glyph, Half, MenuCommand, MenuRow, MenuView};
-use venu_core::notch::notify::{self, NotificationLevel};
+use venu_core::notch::notify::{self, NotificationLevel, ProviderUsage, RateWindow, UsageStore};
 use venu_core::notch::paint::{
     Clock, PaintInputs, Painter, Scene, SegmentDraw, StatsView, ToggleStates,
 };
@@ -680,4 +682,189 @@ fn golden_edge_marquee() {
     );
 
     verify_or_update_golden(&renderer, "golden_edge_marquee.png");
+}
+
+static USAGE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn with_usage_fixture(fixture: UsageStore, f: impl FnOnce()) {
+    let _guard = USAGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct Restore(UsageStore);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let store = notify::provider_usage_store();
+            *store.write() = self.0.clone();
+        }
+    }
+    let store = notify::provider_usage_store();
+    let prev = {
+        let mut w = store.write();
+        let prev = w.clone();
+        *w = fixture;
+        prev
+    };
+    let _restore = Restore(prev);
+    f();
+}
+
+fn fixture_three_providers(stale: bool, last_poll_ok: bool) -> UsageStore {
+    UsageStore {
+        providers: vec![
+            ProviderUsage {
+                id: "claude".to_string(),
+                label: "Claude".to_string(),
+                plan: Some("Max".to_string()),
+                context_used_pct: Some(24.0),
+                cost_usd: Some(4.82),
+                windows: vec![
+                    RateWindow {
+                        label: "5h".to_string(),
+                        used_pct: 34.0,
+                        resets_at: Some("4h 38m".to_string()),
+                        resets_at_secs: None,
+                        window_minutes: Some(300),
+                    },
+                    RateWindow {
+                        label: "7d".to_string(),
+                        used_pct: 18.0,
+                        resets_at: Some("5d 20h".to_string()),
+                        resets_at_secs: None,
+                        window_minutes: Some(10_080),
+                    },
+                ],
+                updated_at_secs: 1_795_173_265,
+                stale,
+            },
+            ProviderUsage {
+                id: "codex".to_string(),
+                label: "Codex".to_string(),
+                plan: Some("Pro".to_string()),
+                context_used_pct: None,
+                cost_usd: None,
+                windows: vec![
+                    RateWindow {
+                        label: "5h".to_string(),
+                        used_pct: 62.0,
+                        resets_at: Some("2h 15m".to_string()),
+                        resets_at_secs: None,
+                        window_minutes: Some(300),
+                    },
+                    RateWindow {
+                        label: "7d".to_string(),
+                        used_pct: 41.0,
+                        resets_at: Some("4d 12h".to_string()),
+                        resets_at_secs: None,
+                        window_minutes: Some(10_080),
+                    },
+                ],
+                updated_at_secs: 1_795_173_265,
+                stale,
+            },
+            ProviderUsage {
+                id: "antigravity".to_string(),
+                label: "Antigravity".to_string(),
+                plan: Some("Ultra".to_string()),
+                context_used_pct: None,
+                cost_usd: None,
+                windows: vec![
+                    RateWindow {
+                        label: "Claude".to_string(),
+                        used_pct: 91.0,
+                        resets_at: Some("42m".to_string()),
+                        resets_at_secs: None,
+                        window_minutes: Some(300),
+                    },
+                    RateWindow {
+                        label: "Gemini Pro".to_string(),
+                        used_pct: 12.0,
+                        resets_at: Some("6d 8h".to_string()),
+                        resets_at_secs: None,
+                        window_minutes: Some(10_080),
+                    },
+                ],
+                updated_at_secs: 1_795_173_265,
+                stale,
+            },
+        ],
+        last_poll_secs: 1_795_173_265,
+        last_poll_ok,
+    }
+}
+
+fn render_usage_golden(filename: &str, lang: Language, fixture: UsageStore) {
+    let (win_w, win_h) = (640u32, 300u32);
+    let mut cfg = AppConfig {
+        language: lang,
+        ..AppConfig::default()
+    };
+    cfg.notch.set_deck(vec![SlideKind::Usage], |_| true);
+
+    let mut state = NotchState::new(&cfg);
+    state.expand.value = 1.0;
+    state.active = 0;
+    state.carousel.value = 0.0;
+
+    let shape = expanded_shape(win_w as f32);
+    let scene = Scene::default();
+    let inputs = PaintInputs {
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
+
+    with_usage_fixture(fixture, || {
+        let mut painter = Painter::new();
+        let mut renderer = LinuxRenderer::new();
+        painter.paint(
+            &mut renderer,
+            win_w,
+            win_h,
+            1.0,
+            &cfg,
+            &state,
+            shape,
+            &scene,
+            &inputs,
+        );
+
+        save_and_assert_golden(&renderer, filename, win_w, win_h, (win_w / 2, 110), (4, 4));
+    });
+}
+
+#[test]
+fn golden_usage_three_providers() {
+    render_usage_golden(
+        "golden_usage_three_providers.png",
+        Language::En,
+        fixture_three_providers(false, true),
+    );
+}
+
+#[test]
+fn golden_usage_stale() {
+    render_usage_golden(
+        "golden_usage_stale.png",
+        Language::En,
+        fixture_three_providers(true, false),
+    );
+}
+
+#[test]
+fn golden_usage_empty() {
+    render_usage_golden(
+        "golden_usage_empty.png",
+        Language::En,
+        UsageStore {
+            providers: Vec::new(),
+            last_poll_secs: 0,
+            last_poll_ok: true,
+        },
+    );
+}
+
+#[test]
+fn golden_usage_turkish() {
+    render_usage_golden(
+        "golden_usage_turkish.png",
+        Language::Tr,
+        fixture_three_providers(false, true),
+    );
 }

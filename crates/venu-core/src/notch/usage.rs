@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::calendar::days_from_civil;
-use super::notify::{update_usage, UsageSnapshot};
+use super::notify::UsageSnapshot;
 
 /// Maximum age before an unrefreshed hook provider is marked stale during a partial poll.
 const HOOK_FRESH_WINDOW_SECS: u64 = 5 * 60;
@@ -77,7 +77,6 @@ pub fn provider_usage_revision() -> u64 {
 
 pub(crate) fn bump_provider_usage_revision() {
     PROVIDER_USAGE_REVISION.fetch_add(1, Ordering::AcqRel);
-    super::notify::bump_usage_revision();
 }
 
 /// Canonical display label for known AI provider IDs.
@@ -184,12 +183,39 @@ impl UsageStore {
     }
 }
 
-/// Updates both the multi-provider store and (for `"claude"`) the legacy snapshot store.
+/// Returns non-empty usage snapshots filtered and ordered by `configured` IDs.
+///
+/// Providers with neither rate windows nor context percentage are omitted.
+/// When `configured` is empty, all non-empty providers are returned in store order.
+pub fn visible_providers(store: &UsageStore, configured: &[String]) -> Vec<ProviderUsage> {
+    let non_empty = |p: &&ProviderUsage| !p.windows.is_empty() || p.context_used_pct.is_some();
+    if configured.is_empty() {
+        return store.providers.iter().filter(non_empty).cloned().collect();
+    }
+    let mut out = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for raw_id in configured {
+        let id = raw_id.trim().to_ascii_lowercase();
+        if id.is_empty() || seen.iter().any(|s| s == &id) {
+            continue;
+        }
+        seen.push(id.clone());
+        if let Some(found) = store
+            .providers
+            .iter()
+            .filter(non_empty)
+            .find(|p| p.id == id)
+        {
+            out.push(found.clone());
+        }
+    }
+    out
+}
+
+/// Updates the multi-provider usage store from a `/usage` webhook payload, keeping
+/// existing `codexbar` rate-limit windows when the hook omitted them.
 pub fn update_provider_from_hook(provider: &str, snapshot: UsageSnapshot) {
     let id = normalize_provider_id(provider);
-    if id == "claude" {
-        update_usage(snapshot.clone());
-    }
 
     let mut windows = Vec::new();
     if let Some(win) = hook_rate_window(
@@ -1033,5 +1059,42 @@ mod tests {
             format_window_reset(&fallback, SAMPLE_NOW, Language::Tr).as_deref(),
             Some("5g 20s")
         );
+    }
+
+    #[test]
+    fn visible_providers_filters_orders_and_hides_empty_entries() {
+        let make = |id: &str, has_data: bool| ProviderUsage {
+            id: id.to_string(),
+            label: provider_display_label(id),
+            plan: None,
+            context_used_pct: if has_data { Some(12.0) } else { None },
+            cost_usd: None,
+            windows: Vec::new(),
+            updated_at_secs: SAMPLE_NOW,
+            stale: false,
+        };
+        let store = UsageStore {
+            providers: vec![
+                make("antigravity", true),
+                make("codex", false),
+                make("claude", true),
+            ],
+            last_poll_secs: SAMPLE_NOW,
+            last_poll_ok: true,
+        };
+
+        let configured = vec![
+            "claude".to_string(),
+            "codex".to_string(),
+            "antigravity".to_string(),
+            "claude".to_string(),
+        ];
+        let vis = visible_providers(&store, &configured);
+        let ids: Vec<&str> = vis.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["claude", "antigravity"]);
+
+        let unfiltered = visible_providers(&store, &[]);
+        let unfiltered_ids: Vec<&str> = unfiltered.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(unfiltered_ids, vec!["antigravity", "claude"]);
     }
 }

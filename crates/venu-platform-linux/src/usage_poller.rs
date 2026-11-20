@@ -6,6 +6,8 @@
 //! degrades silently when `codexbar` is not installed.
 
 use std::io::{ErrorKind, Read};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -23,6 +25,7 @@ const MAX_CODEXBAR_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PollCommandResult {
     Ok(String),
+    Partial(String),
     NotFound,
     Failed,
 }
@@ -86,6 +89,7 @@ impl UsagePoller {
             state.enabled = cfg.codexbar_enabled;
             state.interval = new_interval;
             state.providers = cfg.providers.clone();
+            state.codexbar_available = true;
             state.dirty = true;
             cv.notify_all();
         }
@@ -146,9 +150,24 @@ fn poller_loop(
             continue;
         }
 
+        let Some(bin_path) = resolve_codexbar_binary() else {
+            if let Ok(mut state) = lock.lock() {
+                state.codexbar_available = false;
+            }
+            continue;
+        };
+        let bin_str = bin_path.to_string_lossy();
+
         let outcome = poll_once_with(
-            "codexbar",
-            &["usage", "--provider", "all", "--format", "json"],
+            &bin_str,
+            &[
+                "usage",
+                "--provider",
+                "all",
+                "--format",
+                "json",
+                "--json-only",
+            ],
             &providers,
             POLL_TIMEOUT,
             now_epoch_secs(),
@@ -180,6 +199,35 @@ fn poller_loop(
     }
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+fn resolve_codexbar_binary() -> Option<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("codexbar");
+            if is_executable_file(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let candidate = PathBuf::from(home).join(".local/bin/codexbar");
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Returns whether an executable `codexbar` binary is currently available.
+pub fn is_codexbar_available() -> bool {
+    resolve_codexbar_binary().is_some()
+}
+
 fn now_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -194,20 +242,22 @@ fn poll_once_with(
     timeout: Duration,
     now_secs: u64,
 ) -> PollOutcome {
-    match run_codexbar_command(bin, args, timeout) {
-        PollCommandResult::Ok(raw) => match parse_codexbar_json(&raw, providers, now_secs) {
-            Ok(parsed) => {
-                apply_codexbar_poll_result(parsed, now_secs);
-                PollOutcome::Updated
-            }
-            Err(_) => {
-                // Do not log raw stdout/stderr: it may contain account emails.
-                mark_codexbar_poll_failed(now_secs);
-                PollOutcome::Failed
-            }
-        },
-        PollCommandResult::NotFound => PollOutcome::NotFound,
+    let (raw, allow_empty) = match run_codexbar_command(bin, args, timeout) {
+        PollCommandResult::Ok(raw) => (raw, true),
+        PollCommandResult::Partial(raw) => (raw, false),
+        PollCommandResult::NotFound => return PollOutcome::NotFound,
         PollCommandResult::Failed => {
+            mark_codexbar_poll_failed(now_secs);
+            return PollOutcome::Failed;
+        }
+    };
+    match parse_codexbar_json(&raw, providers, now_secs) {
+        Ok(parsed) if allow_empty || !parsed.is_empty() => {
+            apply_codexbar_poll_result(parsed, now_secs);
+            PollOutcome::Updated
+        }
+        _ => {
+            // Do not log raw stdout/stderr: it may contain account emails.
             mark_codexbar_poll_failed(now_secs);
             PollOutcome::Failed
         }
@@ -265,14 +315,20 @@ fn run_codexbar_command(bin: &str, args: &[&str], timeout: Duration) -> PollComm
     let Some(status) = status else {
         return PollCommandResult::Failed;
     };
-    if !status.success() || buf.len() > MAX_CODEXBAR_OUTPUT_BYTES {
+    if buf.len() > MAX_CODEXBAR_OUTPUT_BYTES {
         return PollCommandResult::Failed;
     }
-
-    match String::from_utf8(buf) {
-        Ok(text) => PollCommandResult::Ok(text),
-        Err(_) => PollCommandResult::Failed,
+    if status.success() {
+        return String::from_utf8(buf)
+            .map(PollCommandResult::Ok)
+            .unwrap_or(PollCommandResult::Failed);
     }
+    if buf.is_empty() {
+        return PollCommandResult::Failed;
+    }
+    String::from_utf8(buf)
+        .map(PollCommandResult::Partial)
+        .unwrap_or(PollCommandResult::Failed)
 }
 
 #[cfg(test)]
@@ -327,5 +383,89 @@ mod tests {
         let poller = UsagePoller::start(&cfg, None);
         assert!(poller.codexbar_available());
         drop(poller);
+    }
+
+    #[test]
+    fn executable_file_check_rejects_missing_and_non_exec() {
+        let missing = PathBuf::from("/nonexistent/venu-missing-codexbar-bin");
+        assert!(!is_executable_file(&missing));
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "venu-codexbar-exec-check-{}.sh",
+            std::process::id()
+        ));
+        std::fs::write(&temp_path, b"#!/bin/sh\nexit 0\n").unwrap();
+
+        let mut perms = std::fs::metadata(&temp_path).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&temp_path, perms).unwrap();
+        let non_exec_ok = !is_executable_file(&temp_path);
+
+        let mut perms = std::fs::metadata(&temp_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&temp_path, perms).unwrap();
+        let exec_ok = is_executable_file(&temp_path);
+
+        let _ = std::fs::remove_file(&temp_path);
+        assert!(non_exec_ok);
+        assert!(exec_ok);
+    }
+
+    fn with_restored_usage_store(f: impl FnOnce()) {
+        static STORE_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = STORE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = venu_core::notch::usage::provider_usage_store();
+        let prev = store.read().clone();
+        struct Restore(venu_core::notch::usage::UsageStore);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                *venu_core::notch::usage::provider_usage_store().write() = self.0.clone();
+            }
+        }
+        let _restore = Restore(prev);
+        f();
+    }
+
+    #[test]
+    fn nonzero_exit_with_valid_json_stdout_parses_available_providers() {
+        with_restored_usage_store(|| {
+            let script = r#"printf '%s' '[{"provider":"claude","error":{"code":1,"message":"not configured"}},{"provider":"codex","rateWindowLabels":{"primary":"Session"},"usage":{"loginMethod":"free","primary":{"usedPercent":19,"resetsAt":"2026-12-08T16:02:50Z"}}}]'; exit 1"#;
+            let outcome = poll_once_with(
+                "sh",
+                &["-c", script],
+                &["claude".to_string(), "codex".to_string()],
+                Duration::from_secs(2),
+                1_795_173_265,
+            );
+            assert_eq!(outcome, PollOutcome::Updated);
+            let store = venu_core::notch::usage::provider_usage_store();
+            let snapshot = store.read();
+            let codex = snapshot
+                .providers
+                .iter()
+                .find(|p| p.id == "codex")
+                .expect("expected codex provider after partial poll");
+            assert_eq!(codex.windows[0].used_pct, 19.0);
+        });
+    }
+
+    #[test]
+    fn nonzero_exit_with_all_errors_marks_poll_failed() {
+        with_restored_usage_store(|| {
+            let script = r#"printf '%s' '[{"provider":"claude","error":{"code":1,"message":"not configured"}}]' ; exit 1"#;
+            let outcome = poll_once_with(
+                "sh",
+                &["-c", script],
+                &["claude".to_string()],
+                Duration::from_secs(2),
+                1_795_173_265,
+            );
+            assert_eq!(outcome, PollOutcome::Failed);
+            assert!(
+                !venu_core::notch::usage::provider_usage_store()
+                    .read()
+                    .last_poll_ok
+            );
+        });
     }
 }

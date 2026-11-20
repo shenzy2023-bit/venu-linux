@@ -31,7 +31,12 @@ impl SettingsApp {
 
     /// "This slide is not in the deck. Add it" — shown on a slide's own tab
     /// when it is switched off, so setting it up never dead-ends.
-    fn deck_hint(ui: &mut egui::Ui, cfg: &mut AppConfig, kind: SlideKind, changed: &mut bool) {
+    pub(super) fn deck_hint(
+        ui: &mut egui::Ui,
+        cfg: &mut AppConfig,
+        kind: SlideKind,
+        changed: &mut bool,
+    ) {
         if cfg.notch.slides.contains(&kind) {
             return;
         }

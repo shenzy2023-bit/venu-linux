@@ -24,6 +24,7 @@ mod page_general;
 mod page_notifications;
 mod page_prefs;
 mod page_slides;
+mod page_usage;
 pub mod theme;
 pub mod wallpaper;
 pub static SHOW_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -505,6 +506,13 @@ const PAGES: &[Page] = &[
                 keywords: "calendar events meetings ical ics google outlook agenda",
                 keywords_tr: "takvim etkinlik toplant\u{0131} ajanda",
                 draw: SettingsApp::tab_slides_calendar,
+            },
+            Tab {
+                title: "AI Usage",
+                title_tr: "AI Kullan\u{0131}m\u{0131}",
+                keywords: "ai usage codexbar claude codex antigravity rate limit quota polling",
+                keywords_tr: "ai kullan\u{0131}m codexbar claude codex antigravity kota limit sorgulama aral\u{0131}k",
+                draw: SettingsApp::tab_slides_usage,
             },
         ],
     },

@@ -150,6 +150,24 @@ impl LinuxAppLoop {
                         store.write().mark_read(id);
                     }
                 }
+                Hit::UsagePage(delta) => {
+                    let store = notify::provider_usage_store();
+                    let visible =
+                        notify::visible_providers(&store.read(), &self.cfg.notch.usage.providers);
+                    let body = venu_core::notch::geom::slide_body(shape);
+                    let per_page = venu_core::notch::layout::usage_rows_per_page(body).max(1);
+                    let total_pages = visible.len().div_ceil(per_page).max(1);
+                    let current = self.state.usage_page.min(total_pages - 1);
+                    self.state.usage_page = if delta < 0 {
+                        if current == 0 {
+                            total_pages - 1
+                        } else {
+                            current - 1
+                        }
+                    } else {
+                        (current + 1) % total_pages
+                    };
+                }
                 Hit::SlideDot(idx) => {
                     self.state.cancel_edit();
                     self.state

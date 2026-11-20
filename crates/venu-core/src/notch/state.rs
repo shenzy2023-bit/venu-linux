@@ -108,6 +108,8 @@ pub struct NotchState {
 
     /// Currently inspected notification in Notification Center expanded slide.
     pub selected_notification_id: Option<u64>,
+    /// Current 0-based page in the AI Usage expanded slide when >3 providers exist.
+    pub usage_page: usize,
 
     /// Set when something the user changed needs writing back to disk.
     pub dirty: bool,
@@ -181,6 +183,7 @@ impl NotchState {
             marquee_offset: 0.0,
             elapsed: 0.0,
             selected_notification_id: None,
+            usage_page: 0,
             dirty: false,
             badge_time: 0.0,
             badge: Badge::ClickThrough,

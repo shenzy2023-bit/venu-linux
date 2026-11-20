@@ -1658,22 +1658,37 @@ impl Painter {
             }
 
             SlideKind::Usage => {
-                let snapshot = notify::usage_store().read().clone();
+                let store = notify::provider_usage_store().read().clone();
+                let providers = notify::visible_providers(&store, &cfg.notch.usage.providers);
+                let is_stale = !providers.is_empty()
+                    && (providers.iter().any(|p| p.stale) || !store.last_poll_ok);
+                let picked = providers.iter().max_by(|a, b| {
+                    let pa = usage_provider_peak_pct(a).unwrap_or(-1.0);
+                    let pb = usage_provider_peak_pct(b).unwrap_or(-1.0);
+                    pa.total_cmp(&pb)
+                });
                 let dot_r = 3.0;
                 let dot_x = shape.left + pad + dot_r;
-                self.dot(
-                    r,
-                    dot_x,
-                    cy,
-                    dot_r,
-                    theme::fade(cfg.notch.accent, alpha * 0.8),
-                );
+                let dot_color = if is_stale {
+                    theme::fade([0.96, 0.62, 0.04, 1.0], alpha * 0.9)
+                } else if let Some(top) = picked {
+                    theme::fade(usage_provider_color(&top.id, cfg.notch.accent), alpha * 0.9)
+                } else {
+                    theme::fade(cfg.notch.accent, alpha * 0.8)
+                };
+                self.dot(r, dot_x, cy, dot_r, dot_color);
 
                 let text_x = dot_x + dot_r + 9.0;
                 let avail = (shape.right - pad - text_x).max(10.0);
-                let text = match snapshot.context_used_pct {
-                    Some(pct) => format!("Context {:.0}%", pct),
-                    None => "Claude usage".to_string(),
+                let text = match picked {
+                    Some(top) => match usage_provider_peak_pct(top) {
+                        Some(pct) => format!("{} {:.0}%", top.label, pct.clamp(0.0, 100.0)),
+                        None => match top.cost_usd {
+                            Some(cost) => format!("{} ${:.2}", top.label, cost),
+                            None => top.label.clone(),
+                        },
+                    },
+                    None => s.usage_pill_fallback.to_string(),
                 };
 
                 let style = TextStyle {
@@ -2257,7 +2272,7 @@ impl Painter {
             SlideKind::Shelf => self.paint_shelf(r, cfg, body, alpha),
             SlideKind::Clipboard => self.paint_clipboard(r, cfg, inputs, body, alpha),
             SlideKind::Notifications => self.paint_notifications(r, cfg, state, body, alpha),
-            SlideKind::Usage => self.paint_usage(r, cfg, body, alpha),
+            SlideKind::Usage => self.paint_usage(r, cfg, state, body, alpha),
             SlideKind::Stats => self.paint_stats(r, cfg, inputs, body, alpha),
             SlideKind::Timer => self.paint_timer(r, cfg, body, alpha),
             SlideKind::Calendar => self.paint_calendar(r, cfg, body, alpha),
@@ -2606,122 +2621,368 @@ impl Painter {
         }
     }
 
-    fn paint_usage(&mut self, r: &mut dyn Renderer2D, cfg: &AppConfig, body: Rect, alpha: f32) {
+    fn paint_usage(
+        &mut self,
+        r: &mut dyn Renderer2D,
+        cfg: &AppConfig,
+        state: &NotchState,
+        body: Rect,
+        alpha: f32,
+    ) {
+        let s = NotchStrings::for_lang(cfg.language);
         let family = &cfg.notch.font_family;
-        let snapshot = notify::usage_store().read().clone();
+        let store = notify::provider_usage_store().read().clone();
+        let providers = notify::visible_providers(&store, &cfg.notch.usage.providers);
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let per_page = layout::usage_rows_per_page(body).max(1);
+        let total_pages = providers.len().div_ceil(per_page);
+        let page = if total_pages > 0 {
+            state.usage_page % total_pages
+        } else {
+            0
+        };
+        let is_stale =
+            !providers.is_empty() && (providers.iter().any(|p| p.stale) || !store.last_poll_ok);
 
         self.label(
             r,
             family,
-            "CLAUDE CODE USAGE",
+            s.usage_title,
             theme::SIZE_LABEL,
             FontWeight::Bold,
             theme::TRACK_LABEL,
-            body.right - body.left,
+            (body.right - body.left - 120.0).max(60.0),
             body.left,
             body.top,
             theme::fade(self.pal.text_lo, alpha * 0.9),
         );
 
-        if snapshot.updated_at_secs == 0 {
+        let mut right_cursor = body.right;
+        if total_pages > 1 {
+            let (prev_r, next_r) = layout::usage_page_rects(body);
+            let btn_bg = theme::fade(self.pal.well, alpha * 1.8);
+            self.fill_rrect(r, prev_r, 4.0, btn_bg);
+            self.fill_rrect(r, next_r, 4.0, btn_bg);
+
+            let glyph_style = TextStyle {
+                family: Some(family.clone()),
+                size: 11.5,
+                weight: FontWeight::SemiBold,
+                align: TextAlign::Center,
+                valign: TextVAlign::Center,
+                ..Default::default()
+            };
+            self.draw_text_styled(
+                r,
+                "\u{2039}",
+                &glyph_style,
+                prev_r,
+                theme::fade(self.pal.text_hi, alpha * 0.85),
+            );
+            self.draw_text_styled(
+                r,
+                "\u{203A}",
+                &glyph_style,
+                next_r,
+                theme::fade(self.pal.text_hi, alpha * 0.85),
+            );
+
+            let count_rect = Rect::new(prev_r.right, prev_r.top, next_r.left, prev_r.bottom);
+            let count_style = TextStyle {
+                family: Some(GEIST_MONO.to_string()),
+                size: 9.5,
+                weight: FontWeight::SemiBold,
+                align: TextAlign::Center,
+                valign: TextVAlign::Center,
+                ..Default::default()
+            };
+            self.draw_text_styled(
+                r,
+                &format!("{}/{}", page + 1, total_pages),
+                &count_style,
+                count_rect,
+                theme::fade(self.pal.text_mid, alpha * 0.9),
+            );
+            right_cursor = prev_r.left - 8.0;
+        }
+
+        if is_stale {
+            let stale_style = TextStyle {
+                family: Some(GEIST_MONO.to_string()),
+                size: 8.5,
+                weight: FontWeight::Bold,
+                align: TextAlign::Center,
+                valign: TextVAlign::Center,
+                ..Default::default()
+            };
+            let measured = r.measure_text(s.usage_stale, &stale_style, 100.0);
+            let badge_w = (measured.width + 12.0).max(40.0);
+            let badge_rect = Rect::new(
+                right_cursor - badge_w,
+                body.top - 1.0,
+                right_cursor,
+                body.top + 15.0,
+            );
+            self.fill_rrect(
+                r,
+                badge_rect,
+                4.0,
+                theme::fade([0.96, 0.62, 0.04, 1.0], alpha * 0.22),
+            );
+            self.draw_text_styled(
+                r,
+                s.usage_stale,
+                &stale_style,
+                badge_rect,
+                theme::fade([0.98, 0.76, 0.24, 1.0], alpha * 0.95),
+            );
+        }
+
+        if providers.is_empty() {
             self.label(
                 r,
                 family,
-                "Waiting for the Claude Code status line\u{2026}",
+                s.usage_no_data_title,
                 theme::SIZE_BODY,
                 FontWeight::SemiBold,
                 0.0,
                 body.right - body.left,
                 body.left,
-                body.top + 28.0,
-                theme::fade(self.pal.text_hi, alpha * 0.85),
+                body.top + 32.0,
+                theme::fade(self.pal.text_hi, alpha * 0.88),
+            );
+            let hint_style = TextStyle {
+                family: Some(family.clone()),
+                size: theme::SIZE_LABEL,
+                weight: FontWeight::Normal,
+                wrap: true,
+                ..Default::default()
+            };
+            self.draw_text_styled(
+                r,
+                s.usage_no_data_hint,
+                &hint_style,
+                Rect::new(body.left, body.top + 54.0, body.right, body.bottom),
+                theme::fade(self.pal.text_mid, alpha * 0.85),
             );
             return;
         }
 
-        if let Some(cost) = snapshot.cost_usd {
-            self.label(
-                r,
-                GEIST_MONO,
-                &format!("${:.2} session", cost),
-                theme::SIZE_LEAD - 2.0,
-                FontWeight::Bold,
-                0.0,
-                body.right - body.left,
-                body.left,
-                body.top + 2.0,
-                theme::fade(cfg.notch.accent, alpha),
-            );
-        }
+        let start = page * per_page;
+        let end = (start + per_page).min(providers.len());
+        let slice = &providers[start..end];
+        let top_y = body.top + 24.0;
+        let gap = 5.0;
+        let avail_h = (body.bottom - top_y).max(38.0);
+        let card_h = ((avail_h - gap * (slice.len().saturating_sub(1) as f32))
+            / slice.len() as f32)
+            .clamp(38.0, 56.0);
 
-        let rows: [(&str, Option<f32>, Option<&str>); 3] = [
-            ("CONTEXT WINDOW", snapshot.context_used_pct, None),
-            (
-                "5-HOUR LIMIT",
-                snapshot.rate_5h_pct,
-                snapshot.rate_5h_resets_at.as_deref(),
-            ),
-            (
-                "7-DAY LIMIT",
-                snapshot.rate_7d_pct,
-                snapshot.rate_7d_resets_at.as_deref(),
-            ),
-        ];
-
-        let row_h = 26.0;
-        let mut y = body.top + 34.0;
-        let bar_w = body.right - body.left;
-
-        for (label_text, pct, resets_at) in rows {
-            let Some(pct) = pct else {
-                y += row_h;
-                continue;
+        for (idx, provider) in slice.iter().enumerate() {
+            let card_top = top_y + idx as f32 * (card_h + gap);
+            let card = Rect {
+                left: body.left,
+                top: card_top,
+                right: body.right,
+                bottom: card_top + card_h,
             };
+            let accent = usage_provider_color(&provider.id, cfg.notch.accent);
+            self.fill_rrect(r, card, 8.0, theme::fade(self.pal.well, alpha * 1.4));
 
-            let mut caption = format!("{}  {:.0}%", label_text, pct);
-            if let Some(resets) = resets_at {
-                caption.push_str("  \u{00B7}  resets ");
-                caption.push_str(resets);
+            let compact = card_h < 43.0;
+            let hdr_y = card.top + if compact { 3.5 } else { 5.0 };
+            let dot_y = hdr_y + 6.5;
+            let dot_color = if provider.stale {
+                [0.96, 0.62, 0.04, 1.0]
+            } else {
+                accent
+            };
+            self.dot(
+                r,
+                card.left + 10.0,
+                dot_y,
+                3.0,
+                theme::fade(dot_color, alpha),
+            );
+
+            let name_style = TextStyle {
+                family: Some(family.clone()),
+                size: 11.0,
+                weight: FontWeight::SemiBold,
+                ellipsis: true,
+                ..Default::default()
+            };
+            let name_x = card.left + 18.0;
+            let name_m = r.measure_text(&provider.label, &name_style, 130.0);
+            self.draw_text_styled(
+                r,
+                &provider.label,
+                &name_style,
+                Rect::new(name_x, hdr_y, name_x + 130.0, hdr_y + 15.0),
+                theme::fade(self.pal.text_hi, alpha),
+            );
+
+            let mut cost_w = 0.0f32;
+            if let Some(cost) = provider.cost_usd {
+                let cost_txt = format!("${:.2}", cost);
+                let cost_style = TextStyle {
+                    family: Some(GEIST_MONO.to_string()),
+                    size: 9.5,
+                    weight: FontWeight::SemiBold,
+                    align: TextAlign::Right,
+                    ..Default::default()
+                };
+                cost_w = r.measure_text(&cost_txt, &cost_style, 70.0).width + 8.0;
+                self.draw_text_styled(
+                    r,
+                    &cost_txt,
+                    &cost_style,
+                    Rect::new(
+                        card.right - 78.0,
+                        hdr_y + 1.0,
+                        card.right - 10.0,
+                        hdr_y + 15.0,
+                    ),
+                    theme::fade(self.pal.text_mid, alpha * 0.9),
+                );
             }
 
-            self.label(
-                r,
-                GEIST_MONO,
-                &caption,
-                theme::SIZE_LABEL - 1.0,
-                FontWeight::Bold,
-                theme::TRACK_LABEL * 0.5,
-                bar_w,
-                body.left,
-                y,
-                theme::fade(self.pal.text_lo, alpha * 0.9),
-            );
+            if let Some(plan) = provider
+                .plan
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && !p.contains('@'))
+            {
+                let plan_x = name_x + name_m.width.min(120.0) + 7.0;
+                let max_plan_w = (card.right - 12.0 - cost_w - plan_x).max(0.0);
+                if max_plan_w >= 26.0 {
+                    let plan_style = TextStyle {
+                        family: Some(GEIST_MONO.to_string()),
+                        size: 8.5,
+                        weight: FontWeight::SemiBold,
+                        align: TextAlign::Center,
+                        valign: TextVAlign::Center,
+                        ellipsis: true,
+                        ..Default::default()
+                    };
+                    let pm = r.measure_text(plan, &plan_style, max_plan_w - 8.0);
+                    let pill_w = (pm.width + 10.0).min(max_plan_w);
+                    let pill_rect = Rect::new(plan_x, hdr_y, plan_x + pill_w, hdr_y + 13.0);
+                    self.fill_rrect(r, pill_rect, 3.5, theme::fade(self.pal.well, alpha * 2.2));
+                    self.draw_text_styled(
+                        r,
+                        plan,
+                        &plan_style,
+                        pill_rect,
+                        theme::fade(self.pal.text_mid, alpha * 0.9),
+                    );
+                }
+            }
 
-            let bar_y = y + 15.0;
-            let track = Rect {
-                left: body.left,
-                top: bar_y,
-                right: body.left + bar_w,
-                bottom: bar_y + 4.0,
-            };
-            self.fill_rrect(r, track, 2.0, theme::fade(self.pal.well, alpha * 2.4));
+            let mut bars: Vec<(String, f32, Option<String>)> = Vec::with_capacity(2);
+            for w in provider.windows.iter().take(2) {
+                bars.push((
+                    w.label.clone(),
+                    w.used_pct,
+                    crate::notch::usage::format_window_reset(w, now_secs, cfg.language),
+                ));
+            }
+            if bars.len() < 2 {
+                if let Some(ctx) = provider.context_used_pct {
+                    bars.push((s.usage_context_short.to_string(), ctx, None));
+                }
+            }
+            if bars.is_empty() {
+                continue;
+            }
 
-            let fill_color = if pct >= 90.0 {
-                [0.94, 0.27, 0.27, 1.0]
-            } else if pct >= 70.0 {
-                [1.00, 0.65, 0.00, 1.0]
+            let bar_bottom = card.bottom - if compact { 4.5 } else { 6.0 };
+            let bar_y = bar_bottom - 3.5;
+            let metric_top = (bar_y - 12.5).max(hdr_y + 14.0);
+            let inner_left = card.left + 10.0;
+            let inner_w = (card.right - card.left - 20.0).max(40.0);
+            let col_gap = 10.0;
+            let col_w = if bars.len() == 2 {
+                (inner_w - col_gap) * 0.5
             } else {
-                cfg.notch.accent
+                inner_w
             };
-            let filled = Rect {
-                left: body.left,
-                top: bar_y,
-                right: body.left + bar_w * (pct / 100.0).clamp(0.0, 1.0),
-                bottom: bar_y + 4.0,
-            };
-            self.fill_rrect(r, filled, 2.0, theme::fade(fill_color, alpha));
 
-            y += row_h;
+            for (col_idx, (lbl, raw_pct, reset_opt)) in bars.iter().enumerate() {
+                let pct = raw_pct.clamp(0.0, 100.0);
+                let col_x = inner_left + col_idx as f32 * (col_w + col_gap);
+                let left_txt = format!("{} {:.0}%", lbl, pct);
+                let left_style = TextStyle {
+                    family: Some(GEIST_MONO.to_string()),
+                    size: 8.8,
+                    weight: FontWeight::SemiBold,
+                    ellipsis: true,
+                    ..Default::default()
+                };
+                let left_m = r.measure_text(&left_txt, &left_style, col_w);
+                let mut left_max = col_w;
+
+                if let Some(reset_txt) = reset_opt.as_deref().filter(|t| !t.is_empty()) {
+                    let avail_reset = col_w - left_m.width.min(col_w * 0.65) - 6.0;
+                    if avail_reset >= 24.0 {
+                        let reset_style = TextStyle {
+                            family: Some(GEIST_MONO.to_string()),
+                            size: 8.3,
+                            weight: FontWeight::Normal,
+                            align: TextAlign::Right,
+                            ellipsis: true,
+                            ..Default::default()
+                        };
+                        let reset_w = r
+                            .measure_text(reset_txt, &reset_style, avail_reset)
+                            .width
+                            .min(avail_reset);
+                        left_max = (col_w - reset_w - 6.0).max(30.0);
+                        self.draw_text_styled(
+                            r,
+                            reset_txt,
+                            &reset_style,
+                            Rect::new(
+                                col_x + col_w - avail_reset,
+                                metric_top,
+                                col_x + col_w,
+                                metric_top + 12.0,
+                            ),
+                            theme::fade(self.pal.text_mid, alpha * 0.72),
+                        );
+                    }
+                }
+
+                self.draw_text_styled(
+                    r,
+                    &left_txt,
+                    &left_style,
+                    Rect::new(col_x, metric_top, col_x + left_max, metric_top + 12.0),
+                    theme::fade(self.pal.text_mid, alpha * 0.95),
+                );
+
+                let track = Rect::new(col_x, bar_y, col_x + col_w, bar_y + 3.5);
+                self.fill_rrect(r, track, 1.75, theme::fade(self.pal.well, alpha * 2.4));
+
+                let fill_color = if provider.stale {
+                    [0.85, 0.62, 0.20, 1.0]
+                } else if pct >= 90.0 {
+                    [0.94, 0.27, 0.27, 1.0]
+                } else if pct >= 70.0 {
+                    [0.96, 0.62, 0.04, 1.0]
+                } else {
+                    accent
+                };
+                let fill_w = col_w * (pct / 100.0);
+                if fill_w > 0.5 {
+                    let filled = Rect::new(col_x, bar_y, col_x + fill_w, bar_y + 3.5);
+                    self.fill_rrect(r, filled, 1.75, theme::fade(fill_color, alpha));
+                }
+            }
         }
     }
 
@@ -4287,6 +4548,27 @@ fn event_time_range(ev: &calendar::Event, twenty_four: bool, now: i64, lang: Lan
 
 fn one_line_clipboard(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Brand color accent for supported AI providers (`claude`, `codex`, `antigravity`).
+pub(super) fn usage_provider_color(id: &str, fallback: Rgba) -> Rgba {
+    match id {
+        "claude" => [0.85, 0.47, 0.34, 1.0],
+        "codex" => [0.06, 0.64, 0.50, 1.0],
+        "antigravity" => [0.39, 0.40, 0.95, 1.0],
+        _ => fallback,
+    }
+}
+
+/// Highest finite percentage reported across a provider's windows or context meter.
+fn usage_provider_peak_pct(provider: &notify::ProviderUsage) -> Option<f32> {
+    provider
+        .windows
+        .iter()
+        .map(|w| w.used_pct)
+        .chain(provider.context_used_pct)
+        .filter(|pct| pct.is_finite())
+        .reduce(f32::max)
 }
 
 #[cfg(test)]

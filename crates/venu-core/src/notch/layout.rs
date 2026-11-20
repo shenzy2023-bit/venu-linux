@@ -600,8 +600,37 @@ pub enum Hit {
     NotifClear,
     NotifBack,
     NotifDismiss,
+    /// Step AI Usage pagination backward (-1) or forward (+1).
+    UsagePage(i8),
     /// Bottom pagination dot for jumping directly to a slide.
     SlideDot(usize),
+}
+
+/// How many AI Usage provider cards fit cleanly on one page inside `body`.
+pub fn usage_rows_per_page(body: Rect) -> usize {
+    let header_h = 24.0;
+    let gap = 5.0;
+    let min_row_h = 38.0;
+    let avail_h = (body.bottom - (body.top + header_h)).max(min_row_h);
+    ((avail_h + gap) / (min_row_h + gap))
+        .floor()
+        .clamp(1.0, 3.0) as usize
+}
+
+/// Prev and Next hit rects for the AI Usage header pager (`< 1/2 >`).
+pub fn usage_page_rects(body: Rect) -> (Rect, Rect) {
+    let btn_w = 18.0;
+    let btn_h = 18.0;
+    let center_gap = 26.0;
+    let top = body.top - 2.0;
+    let next = Rect::new(body.right - btn_w, top, body.right, top + btn_h);
+    let prev = Rect::new(
+        next.left - center_gap - btn_w,
+        top,
+        next.left - center_gap,
+        top + btn_h,
+    );
+    (prev, next)
 }
 
 /// Hitboxes for the bottom pagination dots, matching `paint_pagination` in
