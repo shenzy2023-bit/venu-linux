@@ -25,6 +25,7 @@ pub struct RateWindow {
     pub label: String,
     pub used_pct: f32,
     pub resets_at: Option<String>,
+    pub resets_at_secs: Option<u64>,
     pub window_minutes: Option<u32>,
 }
 
@@ -191,27 +192,23 @@ pub fn update_provider_from_hook(provider: &str, snapshot: UsageSnapshot) {
     }
 
     let mut windows = Vec::new();
-    if let Some(pct) = snapshot.rate_5h_pct {
-        windows.push(RateWindow {
-            label: "5h".to_string(),
-            used_pct: pct.clamp(0.0, 100.0),
-            resets_at: snapshot
-                .rate_5h_resets_at
-                .as_deref()
-                .and_then(|s| format_reset_value(s, snapshot.updated_at_secs)),
-            window_minutes: Some(300),
-        });
+    if let Some(win) = hook_rate_window(
+        "5h",
+        snapshot.rate_5h_pct,
+        snapshot.rate_5h_resets_at.as_deref(),
+        snapshot.updated_at_secs,
+        300,
+    ) {
+        windows.push(win);
     }
-    if let Some(pct) = snapshot.rate_7d_pct {
-        windows.push(RateWindow {
-            label: "7d".to_string(),
-            used_pct: pct.clamp(0.0, 100.0),
-            resets_at: snapshot
-                .rate_7d_resets_at
-                .as_deref()
-                .and_then(|s| format_reset_value(s, snapshot.updated_at_secs)),
-            window_minutes: Some(10080),
-        });
+    if let Some(win) = hook_rate_window(
+        "7d",
+        snapshot.rate_7d_pct,
+        snapshot.rate_7d_resets_at.as_deref(),
+        snapshot.updated_at_secs,
+        10080,
+    ) {
+        windows.push(win);
     }
 
     let store = provider_usage_store();
@@ -450,6 +447,28 @@ fn extract_windows(
     windows
 }
 
+fn hook_rate_window(
+    label: &str,
+    pct: Option<f32>,
+    resets_at_raw: Option<&str>,
+    updated_at_secs: u64,
+    window_minutes: u32,
+) -> Option<RateWindow> {
+    let pct = pct?.clamp(0.0, 100.0);
+    let sanitized = resets_at_raw.and_then(sanitize_non_pii);
+    let resets_at_secs = sanitized.as_deref().and_then(parse_iso8601_utc_secs);
+    let resets_at = sanitized
+        .as_deref()
+        .and_then(|s| format_reset_value(s, updated_at_secs));
+    Some(RateWindow {
+        label: label.to_string(),
+        used_pct: pct,
+        resets_at,
+        resets_at_secs,
+        window_minutes: Some(window_minutes),
+    })
+}
+
 fn build_rate_window(
     win: &CodexbarWindow,
     label_hint: Option<&str>,
@@ -465,8 +484,9 @@ fn build_rate_window(
         .and_then(sanitize_non_pii)
         .unwrap_or_else(|| fallback_window_label(win.window_minutes, fallback));
 
-    let resets_at = win
-        .resets_at
+    let sanitized_reset = win.resets_at.as_deref().and_then(sanitize_non_pii);
+    let resets_at_secs = sanitized_reset.as_deref().and_then(parse_iso8601_utc_secs);
+    let resets_at = sanitized_reset
         .as_deref()
         .and_then(|s| format_reset_value(s, now_secs))
         .or_else(|| {
@@ -480,6 +500,7 @@ fn build_rate_window(
         label,
         used_pct: (pct as f32).clamp(0.0, 100.0),
         resets_at,
+        resets_at_secs,
         window_minutes: win.window_minutes,
     })
 }
@@ -514,9 +535,19 @@ fn format_reset_value(raw: &str, now_secs: u64) -> Option<String> {
 
 /// Formats a target UTC Unix timestamp into a compact countdown relative to `now_secs`.
 pub fn format_relative_countdown(target_secs: u64, now_secs: u64) -> String {
+    format_relative_countdown_for(target_secs, now_secs, crate::i18n::Language::En)
+}
+
+/// Formats a target UTC Unix timestamp into a localized compact countdown.
+pub fn format_relative_countdown_for(
+    target_secs: u64,
+    now_secs: u64,
+    lang: crate::i18n::Language,
+) -> String {
+    let s = crate::i18n::NotchStrings::for_lang(lang);
     let diff = target_secs.saturating_sub(now_secs);
     if diff < 60 {
-        return "now".to_string();
+        return s.usage_now.to_string();
     }
     let total_mins = diff / 60;
     let days = total_mins / 1440;
@@ -525,19 +556,75 @@ pub fn format_relative_countdown(target_secs: u64, now_secs: u64) -> String {
 
     if days > 0 {
         if hours > 0 {
-            format!("{days}d {hours}h")
+            format!(
+                "{days}{} {hours}{}",
+                s.usage_day_suffix, s.usage_hour_suffix
+            )
         } else {
-            format!("{days}d")
+            format!("{days}{}", s.usage_day_suffix)
         }
     } else if hours > 0 {
         if mins > 0 {
-            format!("{hours}h {mins}m")
+            format!(
+                "{hours}{} {mins}{}",
+                s.usage_hour_suffix, s.usage_min_suffix
+            )
         } else {
-            format!("{hours}h")
+            format!("{hours}{}", s.usage_hour_suffix)
         }
     } else {
-        format!("{mins}m")
+        format!("{mins}{}", s.usage_min_suffix)
     }
+}
+
+/// Formats a [`RateWindow`] reset countdown for the active [`Language`].
+///
+/// Recomputes live countdowns from `resets_at_secs` when available and otherwise
+/// falls back to localizing compact `now`/`d`/`h`/`m` strings stored in `resets_at`.
+pub fn format_window_reset(
+    window: &RateWindow,
+    now_secs: u64,
+    lang: crate::i18n::Language,
+) -> Option<String> {
+    if let Some(target_secs) = window.resets_at_secs {
+        return Some(format_relative_countdown_for(target_secs, now_secs, lang));
+    }
+    let raw = window.resets_at.as_deref().and_then(sanitize_non_pii)?;
+    if lang == crate::i18n::Language::En {
+        return Some(raw);
+    }
+    if raw == "now" {
+        return Some(
+            crate::i18n::NotchStrings::for_lang(lang)
+                .usage_now
+                .to_string(),
+        );
+    }
+    let s = crate::i18n::NotchStrings::for_lang(lang);
+    let tokens: Vec<String> = raw
+        .split_whitespace()
+        .map(|tok| {
+            if let Some(num) = tok
+                .strip_suffix('d')
+                .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                format!("{num}{}", s.usage_day_suffix)
+            } else if let Some(num) = tok
+                .strip_suffix('h')
+                .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                format!("{num}{}", s.usage_hour_suffix)
+            } else if let Some(num) = tok
+                .strip_suffix('m')
+                .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                format!("{num}{}", s.usage_min_suffix)
+            } else {
+                tok.to_string()
+            }
+        })
+        .collect();
+    Some(tokens.join(" "))
 }
 
 /// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[...](Z|±HH:MM)`) into Unix seconds.
@@ -738,6 +825,7 @@ mod tests {
                     label: "Session".to_string(),
                     used_pct: 11.0,
                     resets_at: Some("18d 4h".to_string()),
+                    resets_at_secs: None,
                     window_minutes: Some(43200),
                 }],
                 updated_at_secs: SAMPLE_NOW,
@@ -773,6 +861,7 @@ mod tests {
                     label: "Session".to_string(),
                     used_pct: 12.0,
                     resets_at: Some("18d 3h".to_string()),
+                    resets_at_secs: None,
                     window_minutes: Some(43200),
                 }],
                 updated_at_secs: SAMPLE_NOW + 120,
@@ -798,6 +887,7 @@ mod tests {
                 label: "5h".to_string(),
                 used_pct: 15.0,
                 resets_at: Some("2h".to_string()),
+                resets_at_secs: None,
                 window_minutes: Some(300),
             }],
             updated_at_secs: SAMPLE_NOW,
@@ -816,6 +906,7 @@ mod tests {
                     label: "Session".to_string(),
                     used_pct: 11.0,
                     resets_at: None,
+                    resets_at_secs: None,
                     window_minutes: None,
                 }],
                 updated_at_secs: SAMPLE_NOW + 20,
@@ -838,6 +929,7 @@ mod tests {
                     label: "5h".to_string(),
                     used_pct: 20.0,
                     resets_at: Some("3h".to_string()),
+                    resets_at_secs: None,
                     window_minutes: Some(300),
                 }],
                 updated_at_secs: SAMPLE_NOW + 40,
@@ -882,6 +974,64 @@ mod tests {
         assert_eq!(
             parse_iso8601_utc_secs("2026-11-20T12:00:00+0230"),
             Some(1795167000)
+        );
+    }
+
+    #[test]
+    fn countdown_localization_supports_en_and_tr() {
+        use crate::i18n::Language;
+
+        assert_eq!(
+            format_relative_countdown_for(SAMPLE_NOW + 30, SAMPLE_NOW, Language::Tr),
+            "\u{015f}imdi"
+        );
+        assert_eq!(
+            format_relative_countdown_for(SAMPLE_NOW + 39 * 60, SAMPLE_NOW, Language::Tr),
+            "39dk"
+        );
+        assert_eq!(
+            format_relative_countdown_for(
+                SAMPLE_NOW + 4 * 3600 + 38 * 60,
+                SAMPLE_NOW,
+                Language::Tr
+            ),
+            "4s 38dk"
+        );
+        assert_eq!(
+            format_relative_countdown_for(
+                SAMPLE_NOW + 5 * 86400 + 20 * 3600,
+                SAMPLE_NOW,
+                Language::Tr
+            ),
+            "5g 20s"
+        );
+
+        let win = RateWindow {
+            label: "5h".to_string(),
+            used_pct: 30.0,
+            resets_at: Some("4h 38m".to_string()),
+            resets_at_secs: Some(SAMPLE_NOW + 4 * 3600 + 38 * 60),
+            window_minutes: Some(300),
+        };
+        assert_eq!(
+            format_window_reset(&win, SAMPLE_NOW, Language::En).as_deref(),
+            Some("4h 38m")
+        );
+        assert_eq!(
+            format_window_reset(&win, SAMPLE_NOW, Language::Tr).as_deref(),
+            Some("4s 38dk")
+        );
+
+        let fallback = RateWindow {
+            label: "Session".to_string(),
+            used_pct: 10.0,
+            resets_at: Some("5d 20h".to_string()),
+            resets_at_secs: None,
+            window_minutes: None,
+        };
+        assert_eq!(
+            format_window_reset(&fallback, SAMPLE_NOW, Language::Tr).as_deref(),
+            Some("5g 20s")
         );
     }
 }

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::config::AppConfig;
 use crate::font_families::GEIST_MONO;
+use crate::i18n::NotchStrings;
 use crate::notch::geom;
 use crate::notch::layout::{self, Rect, ShelfRow};
 use crate::notch::menu::{self as menu_model, MenuRow, MenuView};
@@ -421,6 +422,7 @@ impl Painter {
         body: Rect,
         alpha: f32,
     ) {
+        let s = NotchStrings::for_lang(cfg.language);
         let family = &cfg.notch.font_family;
         let default_media = MediaSnapshot::default();
         let now = inputs.media.unwrap_or(&default_media);
@@ -440,7 +442,7 @@ impl Painter {
             self.centred_label(
                 r,
                 family,
-                "NOTHING PLAYING",
+                s.media_empty_title,
                 theme::SIZE_LABEL,
                 FontWeight::Bold,
                 body,
@@ -450,7 +452,7 @@ impl Painter {
             self.centred_label(
                 r,
                 family,
-                "Play something in any app and it shows up here.",
+                s.media_empty_hint,
                 11.5,
                 FontWeight::Medium,
                 body,
@@ -503,7 +505,7 @@ impl Painter {
         }
 
         let title = if now.title.trim().is_empty() {
-            "Unknown title"
+            s.media_unknown_title
         } else {
             now.title.trim()
         };
@@ -731,6 +733,7 @@ impl Painter {
         body: Rect,
         alpha: f32,
     ) {
+        let s = NotchStrings::for_lang(cfg.language);
         let family = &cfg.notch.font_family;
         let snap = shelf::snapshot();
 
@@ -747,7 +750,7 @@ impl Painter {
             self.centred_label(
                 r,
                 family,
-                "Drop files, folders or apps here",
+                s.shelf_empty_title,
                 13.0,
                 FontWeight::SemiBold,
                 body,
@@ -757,7 +760,7 @@ impl Painter {
             self.centred_label(
                 r,
                 family,
-                "Or add them in Settings \u{203A} Slides \u{203A} Shelf. Venu keeps the path, never a copy.",
+                s.shelf_empty_hint,
                 11.0,
                 FontWeight::Medium,
                 body,
@@ -770,8 +773,8 @@ impl Painter {
         let grid = layout::shelf_layout(body, snap.pinned.len(), snap.recent.len());
         for &(row, x, y) in &grid.headings {
             let heading = match row {
-                ShelfRow::Pinned => "PINNED".to_owned(),
-                ShelfRow::Recent => format!("NEWEST IN {}", snap.folder_name.to_uppercase()),
+                ShelfRow::Pinned => s.shelf_pinned_heading.to_owned(),
+                ShelfRow::Recent => s.shelf_newest_in(&snap.folder_name.to_uppercase()),
             };
             self.label(
                 r,
@@ -887,6 +890,7 @@ impl Painter {
         body: Rect,
         alpha: f32,
     ) {
+        let s = NotchStrings::for_lang(cfg.language);
         let family = &cfg.notch.font_family;
         let cy = (body.top + body.bottom) * 0.5;
 
@@ -902,7 +906,7 @@ impl Painter {
             self.centred_label(
                 r,
                 family,
-                "Clipboard history is off",
+                s.clip_off_title,
                 13.0,
                 FontWeight::SemiBold,
                 body,
@@ -912,7 +916,7 @@ impl Painter {
             self.centred_label(
                 r,
                 family,
-                "Turn it on in Settings \u{203A} Slides \u{203A} Clipboard. Kept in memory only.",
+                s.clip_off_hint,
                 11.0,
                 FontWeight::Medium,
                 body,
@@ -935,7 +939,7 @@ impl Painter {
         self.label(
             r,
             family,
-            &format!("CLIPBOARD  \u{00B7}  {}", items.len()),
+            &format!("{}  \u{00B7}  {}", s.clip_heading_prefix, items.len()),
             theme::SIZE_LABEL - 1.0,
             FontWeight::Bold,
             theme::TRACK_LABEL,
@@ -949,7 +953,7 @@ impl Painter {
             self.centred_label(
                 r,
                 family,
-                "Copy some text and it shows up here. Click a row to copy it again.",
+                s.clip_empty_hint,
                 12.0,
                 FontWeight::Medium,
                 body,
@@ -963,7 +967,7 @@ impl Painter {
         self.label(
             r,
             family,
-            "CLEAR",
+            s.clip_clear,
             theme::SIZE_LABEL - 1.0,
             FontWeight::Bold,
             theme::TRACK_LABEL,

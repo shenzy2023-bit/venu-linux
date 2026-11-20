@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::{AppConfig, NotificationGlowStyle, SlideKind};
 use crate::font_families::GEIST_MONO;
+use crate::i18n::{Language, NotchStrings, ToggleKind};
 use crate::notch::anim::{lerp, smoothstep};
 use crate::notch::calendar;
 use crate::notch::effects::{self, Extend, Mode};
@@ -32,30 +33,6 @@ use crate::stats_math::format_bytes;
 
 use super::paint_panels as panels;
 pub use panels::{shelf_entry_at, WAVE_BARS};
-
-const WEEKDAYS: [&str; 7] = [
-    "SUNDAY",
-    "MONDAY",
-    "TUESDAY",
-    "WEDNESDAY",
-    "THURSDAY",
-    "FRIDAY",
-    "SATURDAY",
-];
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
 
 const WALLPAPER_IMAGE_ID: ImageId = ImageId(1);
 const MEDIA_ART_IMAGE_ID: ImageId = ImageId(2);
@@ -86,12 +63,18 @@ impl Toggle {
     ];
 
     pub fn label(self) -> &'static str {
-        match self {
-            Toggle::Mic => "Microphone",
-            Toggle::Sound => "Sound",
-            Toggle::DarkMode => "Dark mode",
-            Toggle::KeepAwake => "Keep awake",
-        }
+        self.label_for(Language::En)
+    }
+
+    /// Returns the localized label for this quick-toggle switch.
+    pub const fn label_for(self, lang: Language) -> &'static str {
+        let kind = match self {
+            Toggle::Mic => ToggleKind::Mic,
+            Toggle::Sound => ToggleKind::Sound,
+            Toggle::DarkMode => ToggleKind::DarkMode,
+            Toggle::KeepAwake => ToggleKind::KeepAwake,
+        };
+        NotchStrings::for_lang(lang).toggle_label(kind)
     }
 
     /// A Segoe MDL2 Assets / Fluent Icons glyph for the tile, on and off.
@@ -1113,13 +1096,14 @@ impl Painter {
         // Full opacity for most of the dwell, then a fade out, so it reads as
         // a deliberate confirmation rather than a flicker.
         let alpha = (flash / 0.45).min(1.0);
+        let s = NotchStrings::for_lang(cfg.language);
         let text = match state.badge {
-            Badge::ClickThrough if cfg.notch.click_through => "CLICKS PASS THROUGH",
-            Badge::ClickThrough => "CLICKS LAND HERE",
-            Badge::HoverPaused(true) => "HOVER PAUSED",
-            Badge::HoverPaused(false) => "HOVER IS BACK ON",
-            Badge::Copied => "COPIED",
-            Badge::AddedToShelf => "ADDED TO SHELF",
+            Badge::ClickThrough if cfg.notch.click_through => s.badge_click_through_on,
+            Badge::ClickThrough => s.badge_click_through_off,
+            Badge::HoverPaused(true) => s.badge_hover_paused,
+            Badge::HoverPaused(false) => s.badge_hover_resumed,
+            Badge::Copied => s.badge_copied,
+            Badge::AddedToShelf => s.badge_added_to_shelf,
         };
 
         let size = theme::SIZE_LABEL;
@@ -1376,6 +1360,7 @@ impl Painter {
         shape: NotchShape,
         alpha: f32,
     ) {
+        let s = NotchStrings::for_lang(cfg.language);
         let family = &cfg.notch.font_family;
         let pad = theme::PILL_GUTTER;
         let cx = (shape.left + shape.right) * 0.5;
@@ -1399,7 +1384,7 @@ impl Painter {
                 let suffix = if cfg.notch.clock_24h {
                     String::new()
                 } else {
-                    clock.meridiem().to_string()
+                    s.meridiem(clock.hour24 < 12).to_string()
                 };
                 let mut suffix_w = 0.0;
                 let mut suffix_style = None;
@@ -1526,7 +1511,7 @@ impl Painter {
                     }
                 } else {
                     let label = if caption.is_empty() {
-                        "Wallpaper".to_string()
+                        s.wallpaper_pill_fallback.to_string()
                     } else {
                         caption
                     };
@@ -1601,7 +1586,7 @@ impl Painter {
                 };
                 let avail = (right_edge - text_x).max(10.0);
                 let text = if !now.has_session {
-                    "Nothing playing".to_string()
+                    s.media_pill_empty.to_string()
                 } else if now.artist.trim().is_empty() {
                     now.title.trim().to_string()
                 } else {
@@ -1652,7 +1637,7 @@ impl Painter {
                 let text = if let Some(latest) = store.items.first() {
                     format!("{}: {}", latest.app, latest.title)
                 } else {
-                    "No notifications".to_string()
+                    s.notif_pill_empty.to_string()
                 };
 
                 let style = TextStyle {
@@ -1813,11 +1798,11 @@ impl Painter {
                 let left = shape.left + pad;
                 self.dot(r, left + 4.0, cy, 3.5, theme::fade(tone, alpha));
                 let word = if !view.running && view.progress() > 0.0 {
-                    "PAUSED"
+                    s.timer_paused_pill
                 } else if view.phase == Phase::Focus {
-                    "FOCUS"
+                    s.timer_focus
                 } else {
-                    "BREAK"
+                    s.timer_break_pill
                 };
                 self.label(
                     r,
@@ -1850,18 +1835,24 @@ impl Painter {
                 let soon = calendar::upcoming(now, 5);
                 let next = soon.iter().find(|e| !e.all_day).or(soon.first()).cloned();
                 let (lead, title, tone) = match &next {
-                    Some(ev) if ev.all_day => {
-                        ("TODAY".to_owned(), ev.title.clone(), cfg.notch.accent)
-                    }
-                    Some(ev) if ev.start <= now => {
-                        ("NOW".to_owned(), ev.title.clone(), BREAK_GREEN)
-                    }
-                    Some(ev) => (
-                        span_short(ev.start - now).to_uppercase(),
+                    Some(ev) if ev.all_day => (
+                        s.cal_today_pill.to_owned(),
                         ev.title.clone(),
                         cfg.notch.accent,
                     ),
-                    None => ("CAL".to_owned(), "No events".to_owned(), self.pal.text_lo),
+                    Some(ev) if ev.start <= now => {
+                        (s.cal_now.to_owned(), ev.title.clone(), BREAK_GREEN)
+                    }
+                    Some(ev) => (
+                        s.span_short(ev.start - now).to_uppercase(),
+                        ev.title.clone(),
+                        cfg.notch.accent,
+                    ),
+                    None => (
+                        s.cal_cal_short.to_owned(),
+                        s.cal_no_events.to_owned(),
+                        self.pal.text_lo,
+                    ),
                 };
                 let left = shape.left + pad;
                 let (_, lead_sz) =
@@ -1918,11 +1909,7 @@ impl Painter {
                     cy,
                     theme::fade(cfg.notch.accent, alpha),
                 );
-                let text = match count {
-                    0 => "Shelf".to_owned(),
-                    1 => "1 pinned".to_owned(),
-                    n => format!("{n} pinned"),
-                };
+                let text = s.shelf_pinned(count);
                 self.label(
                     r,
                     family,
@@ -1947,12 +1934,12 @@ impl Painter {
                     theme::fade(cfg.notch.accent, alpha),
                 );
                 let text = if !cfg.notch.clipboard.enabled {
-                    "Clipboard off".to_owned()
+                    s.clip_pill_off.to_owned()
                 } else {
                     inputs
                         .clipboard_latest
                         .map(one_line_clipboard)
-                        .unwrap_or_else(|| "Nothing copied yet".to_owned())
+                        .unwrap_or_else(|| s.clip_pill_empty.to_owned())
                 };
                 self.label(
                     r,
@@ -2104,11 +2091,12 @@ impl Painter {
                 activity.map(|a| elapsed_text(a.elapsed_secs()))
             }
             PodKind::Calendar => {
+                let s = NotchStrings::for_lang(cfg.language);
                 let now = calendar::now_local();
                 let next = calendar::upcoming(now, 3).into_iter().find(|e| !e.all_day);
                 let (word, tone) = match &next {
-                    Some(ev) if ev.start <= now => ("NOW".to_owned(), BREAK_GREEN),
-                    Some(ev) => (span_short(ev.start - now), cfg.notch.accent),
+                    Some(ev) if ev.start <= now => (s.cal_now.to_owned(), BREAK_GREEN),
+                    Some(ev) => (s.span_short(ev.start - now), cfg.notch.accent),
                     None => ("--".to_owned(), self.pal.text_lo),
                 };
                 self.dot(r, glyph_x, cy, 3.5, theme::fade(tone, alpha));
@@ -2278,6 +2266,7 @@ impl Painter {
     }
 
     fn paint_timer(&mut self, r: &mut dyn Renderer2D, cfg: &AppConfig, body: Rect, alpha: f32) {
+        let s = NotchStrings::for_lang(cfg.language);
         let family = &cfg.notch.font_family;
         let view = timer::view(&cfg.notch.timer);
         let tone = if view.phase == Phase::Focus {
@@ -2287,9 +2276,9 @@ impl Painter {
         };
 
         let heading = if view.phase == Phase::Focus {
-            format!("FOCUS  \u{00B7}  ROUND {} OF {}", view.round, view.rounds)
+            s.timer_round(view.round, view.rounds)
         } else {
-            view.phase.label().to_owned()
+            s.phase_label(view.phase).to_owned()
         };
         self.label(
             r,
@@ -2368,6 +2357,7 @@ impl Painter {
 
     fn paint_calendar(&mut self, r: &mut dyn Renderer2D, cfg: &AppConfig, body: Rect, alpha: f32) {
         use crate::notch::calendar::Status;
+        let s = NotchStrings::for_lang(cfg.language);
         let family = &cfg.notch.font_family;
         let now = calendar::now_local();
         let mut events = calendar::upcoming(now, 5);
@@ -2379,16 +2369,10 @@ impl Painter {
 
         let Some(next) = events.first() else {
             let (head, line) = match calendar::status() {
-                Status::Unset => (
-                    "CALENDAR",
-                    "Add your calendar\u{2019}s iCal link in Settings \u{2192} Slides \u{2192} Calendar.",
-                ),
-                Status::Loading => ("CALENDAR", "Loading your calendar\u{2026}"),
-                Status::Failed(_) => (
-                    "CALENDAR",
-                    "Couldn\u{2019}t reach your calendar. Trying again soon.",
-                ),
-                Status::Ready => ("ALL CLEAR", "Nothing on your calendar this week."),
+                Status::Unset => (s.cal_heading, s.cal_unset_body),
+                Status::Loading => (s.cal_heading, s.cal_loading_body),
+                Status::Failed(_) => (s.cal_heading, s.cal_failed_body),
+                Status::Ready => (s.cal_all_clear, s.cal_ready_empty),
             };
             self.label(
                 r,
@@ -2417,14 +2401,11 @@ impl Painter {
 
         let live = next.start <= now;
         let when = if next.all_day {
-            "ALL DAY".to_owned()
+            s.cal_all_day_upper.to_owned()
         } else if live {
-            format!(
-                "NOW  \u{00B7}  {} LEFT",
-                span_text(next.end - now).to_uppercase()
-            )
+            s.cal_now_left(next.end - now)
         } else {
-            format!("IN {}", span_text(next.start - now).to_uppercase())
+            s.cal_in(next.start - now)
         };
         let tone = if live { BREAK_GREEN } else { cfg.notch.accent };
         self.label(
@@ -2452,7 +2433,7 @@ impl Painter {
             body.top + 20.0,
             theme::fade(self.pal.text_hi, alpha),
         );
-        let mut detail = event_time_range(next, cfg.notch.clock_24h, now);
+        let mut detail = event_time_range(next, cfg.notch.clock_24h, now, cfg.language);
         if !next.location.is_empty() {
             detail = format!("{detail}  \u{00B7}  {}", next.location);
         }
@@ -2491,12 +2472,16 @@ impl Painter {
                 break;
             }
             let time = if ev.all_day {
-                format!("{} all day", day_word(ev.start, now))
+                format!(
+                    "{} {}",
+                    day_word(ev.start, now, cfg.language),
+                    s.cal_all_day_lower
+                )
             } else {
                 format!(
                     "{} {}",
-                    day_word(ev.start, now),
-                    clock_text(ev.start, cfg.notch.clock_24h)
+                    day_word(ev.start, now, cfg.language),
+                    clock_text(ev.start, cfg.notch.clock_24h, cfg.language)
                 )
             };
             let time_w = 118.0;
@@ -2536,12 +2521,13 @@ impl Painter {
         body: Rect,
         alpha: f32,
     ) {
+        let s = NotchStrings::for_lang(cfg.language);
         let family = &cfg.notch.font_family;
         let states = inputs.toggles;
         self.label(
             r,
             family,
-            "QUICK TOGGLES",
+            s.toggles_heading,
             theme::SIZE_LABEL,
             FontWeight::Bold,
             theme::TRACK_LABEL,
@@ -2590,7 +2576,7 @@ impl Painter {
             self.label(
                 r,
                 family,
-                toggle.label(),
+                toggle.label_for(cfg.language),
                 theme::SIZE_BODY - 1.0,
                 FontWeight::SemiBold,
                 0.0,
@@ -2600,10 +2586,10 @@ impl Painter {
                 ink,
             );
             let word = match (toggle, state) {
-                (_, None) => "Unavailable",
-                (Toggle::Mic | Toggle::Sound, Some(false)) => "Muted",
-                (_, Some(true)) => "On",
-                (_, Some(false)) => "Off",
+                (_, None) => s.toggle_unavailable,
+                (Toggle::Mic | Toggle::Sound, Some(false)) => s.toggle_muted,
+                (_, Some(true)) => s.toggle_on,
+                (_, Some(false)) => s.toggle_off,
             };
             self.label(
                 r,
@@ -2747,6 +2733,7 @@ impl Painter {
         body: Rect,
         alpha: f32,
     ) {
+        let s = NotchStrings::for_lang(cfg.language);
         let family = &cfg.notch.font_family;
         let default_stats = StatsView::default();
         let stats = inputs.stats.unwrap_or(&default_stats);
@@ -2757,7 +2744,7 @@ impl Painter {
         self.label(
             r,
             family,
-            "YOUR PC",
+            s.stats_heading,
             theme::SIZE_LABEL - 0.5,
             FontWeight::Bold,
             theme::TRACK_LABEL,
@@ -2769,7 +2756,7 @@ impl Painter {
         self.label(
             r,
             family,
-            "Whole-system overview",
+            s.stats_subtitle,
             if compact { 11.0 } else { 13.0 },
             FontWeight::SemiBold,
             0.0,
@@ -2790,7 +2777,7 @@ impl Painter {
         self.label(
             r,
             family,
-            "LIVE \u{00B7} 1 SEC",
+            s.stats_live,
             8.5,
             FontWeight::Bold,
             0.55,
@@ -2801,9 +2788,9 @@ impl Painter {
         );
 
         let metrics = [
-            ("CPU", stats.cpu_pct, "All processors"),
-            ("RAM", stats.ram_pct, "Physical memory"),
-            ("GPU", stats.gpu_pct, "Busiest physical engine"),
+            ("CPU", stats.cpu_pct, s.stats_cpu_desc),
+            ("RAM", stats.ram_pct, s.stats_ram_desc),
+            ("GPU", stats.gpu_pct, s.stats_gpu_desc),
         ];
         let column_width = body_width / 3.0;
         let metrics_top = body.top + if compact { 39.0 } else { 42.0 };
@@ -2951,6 +2938,7 @@ impl Painter {
         body: Rect,
         alpha: f32,
     ) {
+        let s = NotchStrings::for_lang(cfg.language);
         let family = &cfg.notch.font_family;
         let notif_store = notify::global_store();
         let store = notif_store.read();
@@ -2969,7 +2957,7 @@ impl Painter {
                 self.label(
                     r,
                     family,
-                    "\u{2190} Back",
+                    s.notif_back,
                     theme::SIZE_LABEL - 0.5,
                     FontWeight::Bold,
                     0.0,
@@ -3081,7 +3069,7 @@ impl Painter {
                 self.label(
                     r,
                     family,
-                    "Dismiss",
+                    s.notif_dismiss,
                     theme::SIZE_LABEL,
                     FontWeight::Bold,
                     0.0,
@@ -3105,9 +3093,9 @@ impl Painter {
 
         let unread = store.unread_count();
         let heading = if unread > 0 {
-            format!("NOTIFICATIONS  \u{00B7}  {} NEW", unread)
+            s.notif_heading_unread(unread)
         } else {
-            "NOTIFICATIONS".to_string()
+            s.notif_heading.to_string()
         };
 
         self.label(
@@ -3128,7 +3116,7 @@ impl Painter {
             self.label(
                 r,
                 family,
-                "Clear all",
+                s.notif_clear,
                 theme::SIZE_LABEL - 0.5,
                 FontWeight::Bold,
                 0.2,
@@ -3170,7 +3158,7 @@ impl Painter {
             self.label(
                 r,
                 family,
-                "All caught up",
+                s.notif_empty_title,
                 theme::SIZE_LEAD - 2.0,
                 FontWeight::Bold,
                 0.0,
@@ -3182,7 +3170,7 @@ impl Painter {
             self.label(
                 r,
                 family,
-                "Notifications from Antigravity, Codex, Claude & allowed apps will appear here",
+                s.notif_empty_hint,
                 theme::SIZE_LABEL,
                 FontWeight::Medium,
                 0.0,
@@ -3298,8 +3286,9 @@ impl Painter {
         let left_w = (split - body.left - 18.0).max(40.0);
 
         // --- left: what right now is about ---------------------------------
+        let s = NotchStrings::for_lang(cfg.language);
         let heading = if cfg.status.heading.trim().is_empty() {
-            "TODAY"
+            s.status_today
         } else {
             cfg.status.heading.trim()
         };
@@ -3376,9 +3365,9 @@ impl Painter {
         let hint_alpha = alpha * smoothstep(0.85, 1.0, alpha);
         if hint_alpha > 0.01 {
             let hint = if state.editing {
-                "ENTER TO SAVE   ESC TO CANCEL"
+                s.status_hint_editing
             } else {
-                "CLICK TO EDIT"
+                s.status_hint_click
             };
             self.label(
                 r,
@@ -3410,7 +3399,7 @@ impl Painter {
         self.label(
             r,
             family,
-            "ON DECK",
+            s.status_on_deck,
             theme::SIZE_LABEL,
             FontWeight::Bold,
             theme::TRACK_LABEL,
@@ -3501,7 +3490,7 @@ impl Painter {
             } else if list.overflow > 0 {
                 ""
             } else {
-                "Add to the list"
+                s.status_add_to_list
             };
             let text_color = if adding {
                 self.pal.text_hi
@@ -3546,7 +3535,7 @@ impl Painter {
             self.label(
                 r,
                 family,
-                &format!("+{} MORE", list.overflow),
+                &s.plus_more(list.overflow),
                 theme::SIZE_LABEL - 1.0,
                 FontWeight::Bold,
                 theme::TRACK_LABEL,
@@ -3570,6 +3559,7 @@ impl Painter {
         body: Rect,
         alpha: f32,
     ) {
+        let s = NotchStrings::for_lang(cfg.language);
         let family = &cfg.notch.font_family;
         let clock = inputs.clock_override.unwrap_or_else(Clock::now);
         let time = clock.time_string(cfg.notch.clock_24h);
@@ -3600,7 +3590,7 @@ impl Painter {
             self.label(
                 r,
                 family,
-                clock.meridiem(),
+                s.meridiem(clock.hour24 < 12),
                 theme::SIZE_LABEL + 1.5,
                 FontWeight::Bold,
                 theme::TRACK_LABEL,
@@ -3615,8 +3605,8 @@ impl Painter {
         let rail_x = body.left + (body.right - body.left) * 0.56;
         let rail_w = (body.right - rail_x).max(60.0);
 
-        let weekday = WEEKDAYS[(clock.weekday as usize).min(6)];
-        let month = MONTHS[((clock.month as usize).max(1) - 1).min(11)];
+        let weekday = s.weekdays[(clock.weekday as usize).min(6)];
+        let month = s.months[((clock.month as usize).max(1) - 1).min(11)];
 
         self.label(
             r,
@@ -3665,7 +3655,7 @@ impl Painter {
         self.label(
             r,
             family,
-            &format!("{}% OF TODAY GONE", (frac * 100.0).round() as i32),
+            &s.day_gone((frac * 100.0).round() as i32),
             theme::SIZE_LABEL - 1.0,
             FontWeight::Bold,
             theme::TRACK_LABEL,
@@ -3684,12 +3674,13 @@ impl Painter {
         body: Rect,
         alpha: f32,
     ) {
+        let s = NotchStrings::for_lang(cfg.language);
         let family = &cfg.notch.font_family;
 
         self.label(
             r,
             family,
-            "MOVING TEXT",
+            s.marquee_heading,
             theme::SIZE_LABEL,
             FontWeight::Bold,
             theme::TRACK_LABEL,
@@ -3842,11 +3833,12 @@ impl Painter {
         let drawn = self.fill_with_image(r, cfg, inputs, art, radius, alpha);
 
         if !drawn {
+            let s = NotchStrings::for_lang(cfg.language);
             self.fill_rrect(r, art, radius, theme::fade(self.pal.well, alpha * 2.0));
             self.label(
                 r,
                 family,
-                "NO IMAGE SET",
+                s.wallpaper_empty_title,
                 theme::SIZE_LABEL,
                 FontWeight::Bold,
                 theme::TRACK_LABEL,
@@ -3858,7 +3850,7 @@ impl Painter {
             self.label(
                 r,
                 family,
-                "Choose one under Settings \u{203A} Notch",
+                s.wallpaper_empty_hint,
                 theme::SIZE_BODY,
                 FontWeight::Medium,
                 0.0,
@@ -4260,71 +4252,36 @@ fn elapsed_text(secs: u64) -> String {
     }
 }
 
-/// "45 min", "1 h 20 min", "3 d".
-fn span_text(mins: i64) -> String {
-    let m = mins.max(0);
-    if m < 60 {
-        format!("{} min", m.max(1))
-    } else if m < 1440 {
-        let (h, r) = (m / 60, m % 60);
-        if r == 0 {
-            format!("{h} h")
-        } else {
-            format!("{h} h {r} min")
-        }
-    } else {
-        format!("{} d", m / 1440)
-    }
-}
-
-/// The pill's short form of [`span_text`]: "45m", "1h20", "3d".
-fn span_short(mins: i64) -> String {
-    let m = mins.max(0);
-    if m < 60 {
-        format!("{}m", m.max(1))
-    } else if m < 1440 {
-        let (h, r) = (m / 60, m % 60);
-        if r == 0 {
-            format!("{h}h")
-        } else {
-            format!("{h}h{r:02}")
-        }
-    } else {
-        format!("{}d", m / 1440)
-    }
-}
-
 /// Clock time of a local-minutes timestamp.
-fn clock_text(at: i64, twenty_four: bool) -> String {
+fn clock_text(at: i64, twenty_four: bool, lang: Language) -> String {
     let m = at.rem_euclid(1440);
     let (h, mm) = (m / 60, m % 60);
     if twenty_four {
         format!("{h:02}:{mm:02}")
     } else {
         let h12 = if h % 12 == 0 { 12 } else { h % 12 };
-        format!("{h12}:{mm:02} {}", if h < 12 { "AM" } else { "PM" })
+        let mer = NotchStrings::for_lang(lang).meridiem(h < 12);
+        format!("{h12}:{mm:02} {mer}")
     }
 }
 
 /// "Today", "Tmrw" or a weekday, for the event list.
-fn day_word(at: i64, now: i64) -> &'static str {
+fn day_word(at: i64, now: i64, lang: Language) -> &'static str {
     let (d, today) = (at.div_euclid(1440), now.div_euclid(1440));
-    match d - today {
-        0 => "Today",
-        1 => "Tmrw",
-        _ => ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][calendar::weekday(d) as usize],
-    }
+    let delta = d - today;
+    NotchStrings::for_lang(lang).day_word(delta, calendar::weekday(d) as usize)
 }
 
-fn event_time_range(ev: &calendar::Event, twenty_four: bool, now: i64) -> String {
+fn event_time_range(ev: &calendar::Event, twenty_four: bool, now: i64, lang: Language) -> String {
+    let s = NotchStrings::for_lang(lang);
     if ev.all_day {
-        return format!("{}, all day", day_word(ev.start, now));
+        return format!("{}, {}", day_word(ev.start, now, lang), s.cal_all_day_lower);
     }
     format!(
         "{}, {} \u{2013} {}",
-        day_word(ev.start, now),
-        clock_text(ev.start, twenty_four),
-        clock_text(ev.end, twenty_four)
+        day_word(ev.start, now, lang),
+        clock_text(ev.start, twenty_four, lang),
+        clock_text(ev.end, twenty_four, lang)
     )
 }
 

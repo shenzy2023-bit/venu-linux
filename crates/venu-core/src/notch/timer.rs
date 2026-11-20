@@ -23,11 +23,12 @@ pub enum Phase {
 
 impl Phase {
     pub fn label(self) -> &'static str {
-        match self {
-            Phase::Focus => "FOCUS",
-            Phase::ShortBreak => "SHORT BREAK",
-            Phase::LongBreak => "LONG BREAK",
-        }
+        self.label_for(crate::i18n::Language::En)
+    }
+
+    /// Returns the localized phase heading for `lang`.
+    pub const fn label_for(self, lang: crate::i18n::Language) -> &'static str {
+        crate::i18n::NotchStrings::for_lang(lang).phase_label(self)
     }
 
     fn length(self, cfg: &TimerConfig) -> Duration {

@@ -13,6 +13,7 @@ use venu_core::config::{
     ShelfConfig, SlideKind,
 };
 use venu_core::notch::keys::{self, HotkeyStatus};
+use venu_core::Language;
 
 /// Colour for a problem the user can fix right here.
 const WARNING: Color32 = Color32::from_rgb(244, 160, 92);
@@ -21,17 +22,22 @@ impl SettingsApp {
     // -- General › Controls ----------------------------------------------------
 
     pub(super) fn tab_notch_controls(ui: &mut egui::Ui, cx: &mut PageCtx<'_>) {
+        let lang = cx.cfg.language;
         ui.label(
-            RichText::new(
+            RichText::new(lang.pick(
                 "Everything about driving the notch, in one place. If it ever ends up in a \
                  state you cannot use, Reset controls (here, at the top right, or in the tray \
                  menu) puts all of this back.",
-            )
+                "\u{00c7}enti\u{011f}i y\u{00f6}netmenin t\u{00fc}m yollar\u{0131} tek yerde. Kullan\u{0131}lamaz bir duruma ge\u{00e7}erse Kontrolleri s\u{0131}f\u{0131}rla t\u{00fc}m\u{00fc}n\u{00fc} geri al\u{0131}r.",
+            ))
             .size(11.0)
             .color(theme::text_secondary()),
         );
         ui.add_space(8.0);
-        if ui.button("Reset controls").clicked() {
+        if ui
+            .button(lang.pick("Reset controls", "Kontrolleri s\u{0131}f\u{0131}rla"))
+            .clicked()
+        {
             cx.cfg.notch.input.reset_behaviour();
             cx.cfg.notch.click_through = false;
             *cx.changed = true;
@@ -80,15 +86,19 @@ impl SettingsApp {
     }
 
     fn sec_opening(ui: &mut egui::Ui, cx: &mut PageCtx<'_>) {
-        Self::section_title(ui, "OPEN");
+        let lang = cx.cfg.language;
+        Self::section_title(ui, lang.pick("OPEN", "A\u{00c7}MA"));
         let input = &mut cx.cfg.notch.input;
         let mut hover = input.open_with.hovers();
         let mut click = input.open_with.clicks();
         let mut edited = false;
         Self::switches(
             ui,
-            "Open with",
-            &mut [("Hover", &mut hover), ("Click", &mut click)],
+            lang.pick("Open with", "A\u{00e7}ma y\u{00f6}ntemi"),
+            &mut [
+                (lang.pick("Hover", "\u{00dc}zerine gel"), &mut hover),
+                (lang.pick("Click", "T\u{0131}kla"), &mut click),
+            ],
             &mut edited,
         );
         if edited {
@@ -105,16 +115,25 @@ impl SettingsApp {
         Self::note(
             ui,
             match input.open_with {
-                OpenWith::Click => "Click the pill to open it. Hovering does nothing at all.",
-                OpenWith::Hover => "Rest the cursor on the pill to open it. Clicks do not open it.",
-                OpenWith::Both => "Either opens it: a click at once, a hover after the delay.",
+                OpenWith::Click => lang.pick(
+                    "Click the pill to open it. Hovering does nothing at all.",
+                    "A\u{00e7}mak i\u{00e7}in kaps\u{00fc}le t\u{0131}kla. \u{00dc}zerine gelme tepki vermez.",
+                ),
+                OpenWith::Hover => lang.pick(
+                    "Rest the cursor on the pill to open it. Clicks do not open it.",
+                    "A\u{00e7}mak i\u{00e7}in imleci kaps\u{00fc}l\u{00fc}n \u{00fc}zerinde beklet. T\u{0131}klamalar a\u{00e7}maz.",
+                ),
+                OpenWith::Both => lang.pick(
+                    "Either opens it: a click at once, a hover after the delay.",
+                    "\u{0130}kisi de a\u{00e7}ar: t\u{0131}klama an\u{0131}nda, \u{00fc}zerine gelme gecikmeden sonra.",
+                ),
             },
         );
 
         if input.open_with.hovers() {
             *cx.changed |= Self::slider_line(
                 ui,
-                "Delay",
+                lang.pick("Delay", "Gecikme"),
                 egui::Slider::new(
                     &mut input.hover_delay_ms,
                     0..=InputConfig::MAX_HOVER_DELAY_MS,
@@ -125,7 +144,10 @@ impl SettingsApp {
             *cx.changed |= ui
                 .toggle(
                     &mut input.hover_in_fullscreen,
-                    "Also open on hover over full-screen apps and games",
+                    lang.pick(
+                        "Also open on hover over full-screen apps and games",
+                        "Tam ekran uygulamalar ve oyunlar \u{00fc}zerinde de a\u{00e7}",
+                    ),
                 )
                 .changed();
             ui.add_space(12.0);
@@ -134,59 +156,92 @@ impl SettingsApp {
         if input.open_with.clicks() {
             let trigger = input.mouse_trigger;
             let shown = |kind: MouseTrigger| -> &'static str {
-                match kind {
-                    MouseTrigger::Off => "Plain click",
-                    other => other.label(),
+                match (lang, kind) {
+                    (Language::En, MouseTrigger::Off) => "Plain click",
+                    (Language::Tr, MouseTrigger::Off) => "D\u{00fc}z t\u{0131}klama",
+                    (Language::Tr, MouseTrigger::MiddleClick) => "Orta tu\u{015f}",
+                    (Language::Tr, MouseTrigger::BackButton) => "Geri yan tu\u{015f}u",
+                    (Language::Tr, MouseTrigger::ForwardButton) => "\u{0130}leri yan tu\u{015f}u",
+                    (Language::Tr, MouseTrigger::CtrlClick) => "Ctrl + t\u{0131}klama",
+                    (Language::Tr, MouseTrigger::AltClick) => "Alt + t\u{0131}klama",
+                    (Language::Tr, MouseTrigger::ShiftClick) => "Shift + t\u{0131}klama",
+                    (Language::En, other) => other.label(),
                 }
             };
-            Self::row_inline(ui, "Click with", |ui| {
-                egui::ComboBox::from_id_salt("mouse_trigger")
-                    .selected_text(shown(trigger))
-                    .show_ui(ui, |ui| {
-                        for kind in MouseTrigger::ALL {
-                            if ui.selectable_label(trigger == kind, shown(kind)).clicked() {
-                                input.mouse_trigger = kind;
-                                *cx.changed = true;
+            Self::row_inline(
+                ui,
+                lang.pick("Click with", "T\u{0131}klama tu\u{015f}u"),
+                |ui| {
+                    egui::ComboBox::from_id_salt("mouse_trigger")
+                        .selected_text(shown(trigger))
+                        .show_ui(ui, |ui| {
+                            for kind in MouseTrigger::ALL {
+                                if ui.selectable_label(trigger == kind, shown(kind)).clicked() {
+                                    input.mouse_trigger = kind;
+                                    *cx.changed = true;
+                                }
                             }
-                        }
-                    });
-            });
+                        });
+                },
+            );
             Self::note(
                 ui,
                 if trigger == MouseTrigger::Off {
-                    "Any click on the pill opens it."
+                    lang.pick(
+                        "Any click on the pill opens it.",
+                        "Kaps\u{00fc}le yap\u{0131}lan her t\u{0131}klama a\u{00e7}ar.",
+                    )
                 } else {
-                    "Only this gesture opens it; a plain click on the pill does nothing. It \
-                     works even while clicks pass through."
+                    lang.pick(
+                        "Only this gesture opens it; a plain click on the pill does nothing. It \
+                         works even while clicks pass through.",
+                        "Yaln\u{0131}zca bu hareket a\u{00e7}ar; d\u{00fc}z t\u{0131}klama etkisizdir. T\u{0131}klama ge\u{00e7}i\u{015f}i a\u{00e7}\u{0131}kken de \u{00e7}al\u{0131}\u{015f}\u{0131}r.",
+                    )
                 },
             );
         }
     }
 
     fn sec_closing(ui: &mut egui::Ui, cx: &mut PageCtx<'_>) {
-        Self::section_title(ui, "CLOSE");
+        let lang = cx.cfg.language;
+        Self::section_title(ui, lang.pick("CLOSE", "KAPATMA"));
         let input = &mut cx.cfg.notch.input;
         Self::switches(
             ui,
-            "Close with",
+            lang.pick("Close with", "Kapatma y\u{00f6}ntemi"),
             &mut [
-                ("Esc key", &mut input.close_on_esc),
-                ("Click outside", &mut input.close_on_outside_click),
-                ("Cursor leaves", &mut input.close_on_leave),
+                (
+                    lang.pick("Esc key", "Esc tu\u{015f}u"),
+                    &mut input.close_on_esc,
+                ),
+                (
+                    lang.pick("Click outside", "D\u{0131}\u{015f}ar\u{0131} t\u{0131}kla"),
+                    &mut input.close_on_outside_click,
+                ),
+                (
+                    lang.pick(
+                        "Cursor leaves",
+                        "\u{0130}mle\u{00e7} ayr\u{0131}l\u{0131}nca",
+                    ),
+                    &mut input.close_on_leave,
+                ),
             ],
             cx.changed,
         );
         input.clean();
         Self::note(
             ui,
-            "Any that are on close it. Esc is only taken while the notch is open, so it \
-             reaches your other apps the rest of the time. At least one stays on, so the \
-             notch can always be closed.",
+            lang.pick(
+                "Any that are on close it. Esc is only taken while the notch is open, so it \
+                 reaches your other apps the rest of the time. At least one stays on, so the \
+                 notch can always be closed.",
+                "A\u{00e7}\u{0131}k olanlardan biriyle kapan\u{0131}r. Esc yaln\u{0131}zca \u{00e7}entik a\u{00e7}\u{0131}kken yakalan\u{0131}r. En az biri daima a\u{00e7}\u{0131}k kal\u{0131}r.",
+            ),
         );
         if input.close_on_leave {
             *cx.changed |= Self::slider_line(
                 ui,
-                "After",
+                lang.pick("After", "S\u{00fc}re"),
                 egui::Slider::new(&mut cx.cfg.notch.collapse_delay_ms, 0..=1500).suffix(" ms"),
             );
             ui.add_space(12.0);
@@ -194,50 +249,94 @@ impl SettingsApp {
     }
 
     fn sec_click_through(ui: &mut egui::Ui, cx: &mut PageCtx<'_>) {
-        Self::section_title(ui, "CLICKS PASS THROUGH");
+        let lang = cx.cfg.language;
+        Self::section_title(
+            ui,
+            lang.pick(
+                "CLICKS PASS THROUGH",
+                "TIKLAMA GE\u{00c7}\u{0130}\u{015e}\u{0130}",
+            ),
+        );
         *cx.changed |= ui
             .toggle(
                 &mut cx.cfg.notch.click_through,
-                "Let clicks go to the window underneath",
+                lang.pick(
+                    "Let clicks go to the window underneath",
+                    "T\u{0131}klamalar\u{0131} alttaki pencereye ge\u{00e7}ir",
+                ),
             )
             .changed();
         ui.add_space(4.0);
         Self::note(
             ui,
-            "The notch still opens on hover and still answers the wheel, its right-click \
-             menu and your shortcuts. To switch this back off: the right-click menu, both \
-             mouse buttons together on the notch, the tray icon's menu, or the button at the \
-             top right of this window.",
+            lang.pick(
+                "The notch still opens on hover and still answers the wheel, its right-click \
+                 menu and your shortcuts. To switch this back off: the right-click menu, both \
+                 mouse buttons together on the notch, the tray icon's menu, or the button at the \
+                 top right of this window.",
+                "\u{00c7}entik \u{00fc}zerine gelince a\u{00e7}\u{0131}lmaya devam eder; tekerlek, sa\u{011f} t\u{0131}k men\u{00fc}s\u{00fc} ve k\u{0131}sayollar \u{00e7}al\u{0131}\u{015f}\u{0131}r.",
+            ),
         );
     }
 
     fn sec_menu_and_pages(ui: &mut egui::Ui, cx: &mut PageCtx<'_>) {
-        Self::section_title(ui, "RIGHT-CLICK MENU");
+        let lang = cx.cfg.language;
+        Self::section_title(
+            ui,
+            lang.pick("RIGHT-CLICK MENU", "SA\u{011e} TIK MEN\u{00dc}S\u{00dc}"),
+        );
         let input = &mut cx.cfg.notch.input;
         Self::switches(
             ui,
-            "Opens on",
+            lang.pick(
+                "Opens on",
+                "A\u{00e7}\u{0131}ld\u{0131}\u{011f}\u{0131} durumlar",
+            ),
             &mut [
-                ("Closed pill", &mut input.menu_on_pill),
-                ("Open panel", &mut input.menu_on_panel),
+                (
+                    lang.pick("Closed pill", "Kapal\u{0131} kaps\u{00fc}l"),
+                    &mut input.menu_on_pill,
+                ),
+                (
+                    lang.pick("Open panel", "A\u{00e7}\u{0131}k panel"),
+                    &mut input.menu_on_panel,
+                ),
             ],
             cx.changed,
         );
         Self::note(
             ui,
-            "Settings, keep open, pause hover, click-through, pages and quit. It works even \
-             while clicks pass through.",
+            lang.pick(
+                "Settings, keep open, pause hover, click-through, pages and quit. It works even \
+                 while clicks pass through.",
+                "Ayarlar, a\u{00e7}\u{0131}k tut, \u{00fc}zerine gelmeyi duraklat, t\u{0131}klama ge\u{00e7}i\u{015f}i, slaytlar ve \u{00e7}\u{0131}k\u{0131}\u{015f}.",
+            ),
         );
 
-        Self::section_title(ui, "CHANGE PAGES WITH THE WHEEL");
+        Self::section_title(
+            ui,
+            lang.pick(
+                "CHANGE PAGES WITH THE WHEEL",
+                "TEKERLEKLE SLAYT GE\u{00c7}\u{0130}\u{015e}\u{0130}",
+            ),
+        );
         let scroll = cx.cfg.notch.scroll_pages();
         let mut closed = scroll.applies(false);
         let mut open = scroll.applies(true);
         let mut edited = false;
         Self::switches(
             ui,
-            "Scroll on",
-            &mut [("Closed pill", &mut closed), ("Open panel", &mut open)],
+            lang.pick("Scroll on", "Kayd\u{0131}rma hedefi"),
+            &mut [
+                (
+                    lang.pick("Closed pill", "Kapal\u{0131} kaps\u{00fc}l"),
+                    &mut closed,
+                ),
+                (
+                    lang.pick("Open panel", "A\u{00e7}\u{0131}k panel"),
+                    &mut open,
+                ),
+            ],
             &mut edited,
         );
         if edited {
@@ -249,18 +348,23 @@ impl SettingsApp {
         }
         Self::note(
             ui,
-            "On the closed pill, scrolling changes the face it rests on; on the open panel, \
-             the page.",
+            lang.pick(
+                "On the closed pill, scrolling changes the face it rests on; on the open panel, \
+                 the page.",
+                "Kapal\u{0131} kaps\u{00fc}lde bekleme y\u{00fc}z\u{00fc}n\u{00fc}, a\u{00e7}\u{0131}k panelde aktif slayd\u{0131} de\u{011f}i\u{015f}tirir.",
+            ),
         );
     }
 
     fn sec_shortcuts(ui: &mut egui::Ui, cx: &mut PageCtx<'_>) {
-        Self::section_title(ui, "KEYBOARD SHORTCUTS");
+        let lang = cx.cfg.language;
+        Self::section_title(ui, lang.pick("KEYBOARD SHORTCUTS", "KLAVYE KISAYOLLARI"));
         ui.label(
-            RichText::new(
+            RichText::new(lang.pick(
                 "Work from any app. Click a shortcut, then press the keys you want; it needs \
                  Ctrl, Alt or Shift. Esc cancels.",
-            )
+                "Herhangi bir uygulamadan \u{00e7}al\u{0131}\u{015f}\u{0131}r. Bir k\u{0131}sayola t\u{0131}kla, istedi\u{011f}in tu\u{015f}lara bas (Ctrl, Alt veya Shift gerekli). Esc iptal eder.",
+            ))
             .size(11.0)
             .color(theme::text_secondary()),
         );
@@ -268,17 +372,37 @@ impl SettingsApp {
 
         let input = &mut cx.cfg.notch.input;
         let rows: [(&str, &mut Option<Hotkey>); 3] = [
-            ("Open or close the notch", &mut input.hotkey_toggle),
-            ("Clicks pass through", &mut input.hotkey_click_through),
-            ("Pause hover", &mut input.hotkey_pause_hover),
+            (
+                lang.pick(
+                    "Open or close the notch",
+                    "\u{00c7}enti\u{011f}i a\u{00e7} veya kapat",
+                ),
+                &mut input.hotkey_toggle,
+            ),
+            (
+                lang.pick("Clicks pass through", "T\u{0131}klamalar ge\u{00e7}sin"),
+                &mut input.hotkey_click_through,
+            ),
+            (
+                lang.pick("Pause hover", "\u{00dc}zerine gelmeyi duraklat"),
+                &mut input.hotkey_pause_hover,
+            ),
         ];
         for (index, (label, slot)) in rows.into_iter().enumerate() {
-            Self::hotkey_row(ui, label, index, slot, cx.recording_hotkey, cx.changed);
+            Self::hotkey_row(
+                ui,
+                label,
+                index,
+                slot,
+                cx.recording_hotkey,
+                cx.changed,
+                lang,
+            );
         }
     }
 
     /// One shortcut: its keys as a button that records new ones, a clear
-    /// button, and a note if Windows would not take it.
+    /// button, and a note if registration failed.
     fn hotkey_row(
         ui: &mut egui::Ui,
         label: &str,
@@ -286,6 +410,7 @@ impl SettingsApp {
         slot: &mut Option<Hotkey>,
         recording: &mut Option<usize>,
         changed: &mut bool,
+        lang: Language,
     ) {
         let listening = *recording == Some(index);
         let mut rejected = false;
@@ -323,21 +448,25 @@ impl SettingsApp {
         }
 
         Self::row_inline(ui, label, |ui| {
-            if slot.is_some() && ui.small_button("Clear").clicked() {
+            if slot.is_some() && ui.small_button(lang.pick("Clear", "Temizle")).clicked() {
                 *slot = None;
                 *recording = None;
                 *changed = true;
             }
             let text = if *recording == Some(index) {
-                "Press keys…".to_owned()
+                lang.pick("Press keys\u{2026}", "Tu\u{015f}lara bas\u{2026}")
+                    .to_owned()
             } else {
                 slot.as_ref()
                     .map(Hotkey::label)
-                    .unwrap_or_else(|| "Not set".to_owned())
+                    .unwrap_or_else(|| lang.pick("Not set", "Atanmad\u{0131}").to_owned())
             };
             let picked = *recording == Some(index);
             if Self::segment(ui, &text, picked)
-                .on_hover_text("Click, then press the shortcut")
+                .on_hover_text(lang.pick(
+                    "Click, then press the shortcut",
+                    "T\u{0131}kla, ard\u{0131}ndan k\u{0131}sayola bas",
+                ))
                 .clicked()
             {
                 *recording = if picked { None } else { Some(index) };
@@ -346,12 +475,18 @@ impl SettingsApp {
 
         let note = if rejected {
             Some((
-                "Add Ctrl, Alt or Shift to a letter, number or F-key.",
+                lang.pick(
+                    "Add Ctrl, Alt or Shift to a letter, number or F-key.",
+                    "Bir harf, rakam veya F tu\u{015f}una Ctrl, Alt veya Shift ekle.",
+                ),
                 WARNING,
             ))
         } else if slot.is_some() && keys::status(index) == HotkeyStatus::InUse {
             Some((
-                "Another app already uses this shortcut, so Windows gave it to them. Pick another.",
+                lang.pick(
+                    "Another app already uses this shortcut. Pick another.",
+                    "Ba\u{015f}ka bir uygulama bu k\u{0131}sayolu zaten kullan\u{0131}yor. Ba\u{015f}ka bir tane se\u{00e7}.",
+                ),
                 WARNING,
             ))
         } else {
@@ -372,14 +507,18 @@ impl SettingsApp {
     pub(super) fn tab_notch_features(ui: &mut egui::Ui, cx: &mut PageCtx<'_>) {
         Self::note(
             ui,
-            "Drag a row to change the order the notch and the scroll wheel go through. A \
-             feature you switch off keeps its place for when you switch it back on. Each \
-             one's own settings are under Slides.",
+            cx.cfg.language.pick(
+                "Drag a row to change the order the notch and the scroll wheel go through. A \
+                 feature you switch off keeps its place for when you switch it back on. Each \
+                 one's own settings are under Slides.",
+                "S\u{0131}ray\u{0131} de\u{011f}i\u{015f}tirmek i\u{00e7}in bir sat\u{0131}r\u{0131} s\u{00fc}r\u{00fc}kle. Kapatt\u{0131}\u{011f}\u{0131}n \u{00f6}zellik tekrar a\u{00e7}\u{0131}ld\u{0131}\u{011f}\u{0131}nda yerini korur. Her birinin ayarlar\u{0131} Slaytlar alt\u{0131}ndad\u{0131}r.",
+            ),
         );
         Self::feature_list(ui, cx.cfg, cx.changed);
     }
 
     fn feature_list(ui: &mut egui::Ui, cfg: &mut AppConfig, changed: &mut bool) {
+        let lang = cfg.language;
         let drag_id = egui::Id::new("feature_list_drag");
         let dragging: Option<SlideKind> = ui.ctx().data(|d| d.get_temp(drag_id)).flatten();
         let mut next_drag = dragging;
@@ -392,7 +531,7 @@ impl SettingsApp {
         let mut nudge: Option<(SlideKind, bool)> = None;
 
         for &kind in &order {
-            let row = Self::feature_row(ui, kind, &mut on, on_count, dragging == Some(kind));
+            let row = Self::feature_row(ui, kind, &mut on, on_count, dragging == Some(kind), lang);
             edited |= row.toggled;
             if row.handle.drag_started() {
                 next_drag = Some(kind);
@@ -465,6 +604,7 @@ impl SettingsApp {
         on: &mut Vec<SlideKind>,
         on_count: usize,
         lifted: bool,
+        lang: Language,
     ) -> FeatureRow {
         let background = ui.painter().add(egui::Shape::Noop);
         let mut shown = on.contains(&kind);
@@ -495,22 +635,29 @@ impl SettingsApp {
                 }
             }
             ui.add_space(12.0);
-            ui.label(RichText::new(kind.label()).size(13.0).color(if shown {
-                theme::text_primary()
-            } else {
-                theme::text_tertiary()
-            }));
+            ui.label(
+                RichText::new(kind.label_for(lang))
+                    .size(13.0)
+                    .color(if shown {
+                        theme::text_primary()
+                    } else {
+                        theme::text_tertiary()
+                    }),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(12.0);
                 let switch = ui
                     .add_enabled_ui(!locked, |ui| ui.toggle(&mut shown, ""))
                     .inner
                     .on_hover_text(if locked {
-                        "At least one feature stays on"
+                        lang.pick(
+                            "At least one feature stays on",
+                            "En az bir \u{00f6}zellik a\u{00e7}\u{0131}k kalmal\u{0131}d\u{0131}r",
+                        )
                     } else if shown {
-                        "Hide from the notch"
+                        lang.pick("Hide from the notch", "\u{00c7}entikten gizle")
                     } else {
-                        "Show in the notch"
+                        lang.pick("Show in the notch", "\u{00c7}entikte g\u{00f6}ster")
                     });
                 switch_left = switch.rect.left();
                 if switch.changed() {
@@ -532,11 +679,11 @@ impl SettingsApp {
             )
             .on_hover_cursor(egui::CursorIcon::Grab);
         handle.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                true,
-                format!("{}, drag or Alt+arrow keys to reorder", kind.label()),
-            )
+            let text = match lang {
+                Language::En => format!("{}, drag or Alt+arrow keys to reorder", kind.label_for(lang)),
+                Language::Tr => format!("{}, s\u{0131}ralamak i\u{00e7}in s\u{00fc}r\u{00fc}kle veya Alt+ok tu\u{015f}lar\u{0131}", kind.label_for(lang)),
+            };
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, text)
         });
 
         let hover = ui.ctx().animate_bool_with_time(
@@ -576,18 +723,29 @@ impl SettingsApp {
     }
 
     pub(super) fn tab_slides_media(ui: &mut egui::Ui, cx: &mut PageCtx<'_>) {
-        Self::section_title(ui, "NOW PLAYING");
+        let lang = cx.cfg.language;
+        Self::section_title(
+            ui,
+            lang.pick("NOW PLAYING", "\u{015e}\u{0130}MD\u{0130} \u{00c7}ALIYOR"),
+        );
         let media = &mut cx.cfg.notch.media;
         *cx.changed |= ui
-            .toggle(&mut media.live_wave, "Bars follow the music")
+            .toggle(
+                &mut media.live_wave,
+                lang.pick(
+                    "Bars follow the music",
+                    "\u{00c7}ubuklar m\u{00fc}zi\u{011f}e e\u{015f}lik etsin",
+                ),
+            )
             .changed();
         ui.add_space(4.0);
         ui.label(
-            RichText::new(
+            RichText::new(lang.pick(
                 "The little equaliser on the pill, the media pod and the player moves with \
                  what is actually playing. It redraws 25 times a second while music plays and \
                  not at all otherwise; off, the bars stand still.",
-            )
+                "Kaps\u{00fc}ldeki ve oynat\u{0131}c\u{0131}daki ekolayzer m\u{00fc}zik \u{00e7}alarken hareket eder; kapal\u{0131}yken sabit kal\u{0131}r.",
+            ))
             .size(11.0)
             .color(theme::text_secondary()),
         );
@@ -595,12 +753,13 @@ impl SettingsApp {
 
         Self::row_stacked(
             ui,
-            "Player size",
-            Some(
+            lang.pick("Player size", "Oynat\u{0131}c\u{0131} boyutu"),
+            Some(lang.pick(
                 "Auto opens a centred player: the cover or video thumbnail large in the middle, \
                  title, channel and the timeline under it. A short, wide size lays it out side \
                  by side instead.",
-            ),
+                "Otomatik mod ortalanm\u{0131}\u{015f} oynat\u{0131}c\u{0131} a\u{00e7}ar; geni\u{015f} ve k\u{0131}sa boyut yan yana d\u{00fc}zen kullan\u{0131}r.",
+            )),
             |ui| {
                 Self::size_pair(
                     ui,
@@ -609,6 +768,7 @@ impl SettingsApp {
                     1400,
                     700,
                     cx.changed,
+                    lang,
                 );
             },
         );
@@ -617,13 +777,15 @@ impl SettingsApp {
     // -- Slides › Shelf ---------------------------------------------------------
 
     pub(super) fn tab_slides_shelf(ui: &mut egui::Ui, cx: &mut PageCtx<'_>) {
-        Self::section_title(ui, "PINNED");
+        let lang = cx.cfg.language;
+        Self::section_title(ui, lang.pick("PINNED", "SAB\u{0130}TLENENLER"));
         ui.label(
-            RichText::new(
+            RichText::new(lang.pick(
                 "Files, folders, apps and scripts, one click away in the notch. Venu stores \
                  only the path: nothing is copied or moved. You can also drop files on the \
                  notch, and right-click an item there for more.",
-            )
+                "Dosyalar, klas\u{00f6}rler, uygulamalar ve betikler tek t\u{0131}kla \u{00e7}entikte. Venu yaln\u{0131}zca yolu saklar; hi\u{00e7}bir \u{015f}ey kopyalanmaz veya ta\u{015f}\u{0131}nmaz.",
+            ))
             .size(11.0)
             .color(theme::text_secondary()),
         );
@@ -642,10 +804,17 @@ impl SettingsApp {
                 }))
                 .on_hover_text(path.as_str());
                 if !exists {
-                    ui.label(RichText::new("missing").size(10.5).color(WARNING));
+                    ui.label(
+                        RichText::new(lang.pick("missing", "eksik"))
+                            .size(10.5)
+                            .color(WARNING),
+                    );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Remove").clicked() {
+                    if ui
+                        .small_button(lang.pick("Remove", "Kald\u{0131}r"))
+                        .clicked()
+                    {
                         remove = Some(index);
                     }
                 });
@@ -658,7 +827,7 @@ impl SettingsApp {
         }
         if shelf.items.is_empty() {
             ui.label(
-                RichText::new("Nothing pinned yet.")
+                RichText::new(lang.pick("Nothing pinned yet.", "Hen\u{00fc}z sabitlenen yok."))
                     .size(12.0)
                     .color(theme::text_tertiary()),
             );
@@ -667,49 +836,65 @@ impl SettingsApp {
         let full = shelf.items.len() >= ShelfConfig::MAX_ITEMS;
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(!full, egui::Button::new("Add files or apps…"))
+                .add_enabled(
+                    !full,
+                    egui::Button::new(lang.pick(
+                        "Add files or apps\u{2026}",
+                        "Dosya veya uygulama ekle\u{2026}",
+                    )),
+                )
                 .clicked()
             {
-                for path in filedlg::pick_files("Pin to the Shelf") {
+                for path in filedlg::pick_files(lang.pick("Pin to the Shelf", "Rafa Sabitle")) {
                     *cx.changed |= shelf.pin(&path);
                 }
             }
             if ui
-                .add_enabled(!full, egui::Button::new("Add a folder…"))
+                .add_enabled(
+                    !full,
+                    egui::Button::new(
+                        lang.pick("Add a folder\u{2026}", "Klas\u{00f6}r ekle\u{2026}"),
+                    ),
+                )
                 .clicked()
             {
-                if let Some(path) = filedlg::pick_folder("Pin a folder to the Shelf") {
+                if let Some(path) = filedlg::pick_folder(
+                    lang.pick("Pin a folder to the Shelf", "Rafa Klas\u{00f6}r Sabitle"),
+                ) {
                     *cx.changed |= shelf.pin(&path);
                 }
             }
         });
         if full {
-            ui.label(
-                RichText::new(format!(
-                    "The shelf holds up to {} items.",
+            let msg = match lang {
+                Language::En => format!("The shelf holds up to {} items.", ShelfConfig::MAX_ITEMS),
+                Language::Tr => format!(
+                    "Raf en fazla {} \u{00f6}\u{011f}e tutabilir.",
                     ShelfConfig::MAX_ITEMS
-                ))
-                .size(11.0)
-                .color(theme::text_tertiary()),
-            );
+                ),
+            };
+            ui.label(RichText::new(msg).size(11.0).color(theme::text_tertiary()));
         }
 
         Self::divider(ui);
-        Self::section_title(ui, "FOLDER PEEK");
+        Self::section_title(
+            ui,
+            lang.pick("FOLDER PEEK", "KLAS\u{00d6}R \u{00d6}N\u{0130}ZLEME"),
+        );
         ui.label(
-            RichText::new(
+            RichText::new(lang.pick(
                 "Show the newest files of one folder beside the pins, such as Screenshots or \
                  Downloads. Click one to open it; right-click to copy it, ready to paste into \
-                 a chat or a document. Venu only looks again when Windows says the folder \
-                 changed.",
-            )
+                 a chat or a document. Venu only looks again when the folder changes.",
+                "Ekran G\u{00f6}r\u{00fc}nt\u{00fc}leri veya \u{0130}ndirilenler gibi bir klas\u{00f6}rdeki en yeni dosyalar\u{0131} sabitlenenlerin yan\u{0131}nda g\u{00f6}sterir.",
+            ))
             .size(11.0)
             .color(theme::text_secondary()),
         );
         ui.add_space(10.0);
         ui.horizontal(|ui| {
             let shown = if shelf.folder.trim().is_empty() {
-                "No folder".to_owned()
+                lang.pick("No folder", "Klas\u{00f6}r yok").to_owned()
             } else {
                 shelf.folder.clone()
             };
@@ -717,19 +902,32 @@ impl SettingsApp {
         });
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if ui.button("Choose folder…").clicked() {
-                if let Some(path) = filedlg::pick_folder("Folder to peek into") {
+            if ui
+                .button(lang.pick("Choose folder\u{2026}", "Klas\u{00f6}r se\u{00e7}\u{2026}"))
+                .clicked()
+            {
+                if let Some(path) = filedlg::pick_folder(
+                    lang.pick("Folder to peek into", "\u{0130}zlenecek Klas\u{00f6}r"),
+                ) {
                     shelf.folder = path;
                     *cx.changed = true;
                 }
             }
             if let Some(screens) = screenshots_folder() {
-                if shelf.folder != screens && ui.button("Use Screenshots").clicked() {
+                if shelf.folder != screens
+                    && ui
+                        .button(lang.pick(
+                            "Use Screenshots",
+                            "Ekran G\u{00f6}r\u{00fc}nt\u{00fc}lerini Kullan",
+                        ))
+                        .clicked()
+                {
                     shelf.folder = screens;
                     *cx.changed = true;
                 }
             }
-            if !shelf.folder.is_empty() && ui.small_button("Clear").clicked() {
+            if !shelf.folder.is_empty() && ui.small_button(lang.pick("Clear", "Temizle")).clicked()
+            {
                 shelf.folder.clear();
                 *cx.changed = true;
             }
@@ -738,9 +936,9 @@ impl SettingsApp {
         if !shelf.folder.is_empty() {
             *cx.changed |= Self::slider_line(
                 ui,
-                "Show",
+                lang.pick("Show", "G\u{00f6}ster"),
                 egui::Slider::new(&mut shelf.folder_count, 1..=ShelfConfig::MAX_FOLDER_COUNT)
-                    .suffix(" files"),
+                    .suffix(lang.pick(" files", " dosya")),
             );
         }
         Self::deck_note(ui, cx, SlideKind::Shelf);
@@ -749,10 +947,23 @@ impl SettingsApp {
     // -- Slides › Clipboard -----------------------------------------------------
 
     pub(super) fn tab_slides_clipboard(ui: &mut egui::Ui, cx: &mut PageCtx<'_>) {
-        Self::section_title(ui, "CLIPBOARD HISTORY");
+        let lang = cx.cfg.language;
+        Self::section_title(
+            ui,
+            lang.pick(
+                "CLIPBOARD HISTORY",
+                "PANO GE\u{00c7}M\u{0130}\u{015e}\u{0130}",
+            ),
+        );
         let clip: &mut ClipboardConfig = &mut cx.cfg.notch.clipboard;
         if ui
-            .toggle(&mut clip.enabled, "Remember text I copy")
+            .toggle(
+                &mut clip.enabled,
+                lang.pick(
+                    "Remember text I copy",
+                    "Kopyalad\u{0131}\u{011f}\u{0131}m metinleri hat\u{0131}rla",
+                ),
+            )
             .changed()
         {
             *cx.changed = true;
@@ -763,11 +974,12 @@ impl SettingsApp {
         }
         ui.add_space(4.0);
         ui.label(
-            RichText::new(
+            RichText::new(lang.pick(
                 "The last few things you copied, one click to copy again. Kept in memory only: \
                  never written to disk, gone when Venu closes or this is switched off. Anything \
                  a password manager marks as private is skipped.",
-            )
+                "Son kopyalad\u{0131}klar\u{0131}n\u{0131} tek t\u{0131}kla yeniden kopyala. Yaln\u{0131}zca bellekte tutulur, diske yaz\u{0131}lmaz.",
+            ))
             .size(11.0)
             .color(theme::text_secondary()),
         );
@@ -776,15 +988,20 @@ impl SettingsApp {
         if clip.enabled {
             *cx.changed |= Self::slider_line(
                 ui,
-                "Keep",
-                egui::Slider::new(&mut clip.max_items, 1..=ClipboardConfig::MAX).suffix(" items"),
+                lang.pick("Keep", "Sakla"),
+                egui::Slider::new(&mut clip.max_items, 1..=ClipboardConfig::MAX)
+                    .suffix(lang.pick(" items", " \u{00f6}\u{011f}e")),
             );
             ui.add_space(6.0);
-            if ui.button("Clear history now").clicked() {
-                {
-                    use venu_core::platform::Clipboard as _;
-                    let _ = crate::clipboard::LinuxClipboard::new().write_text("");
-                }
+            if ui
+                .button(lang.pick(
+                    "Clear history now",
+                    "Ge\u{00e7}mi\u{015f}i \u{015f}imdi temizle",
+                ))
+                .clicked()
+            {
+                use venu_core::platform::Clipboard as _;
+                let _ = crate::clipboard::LinuxClipboard::new().write_text("");
             }
             ui.add_space(6.0);
         }
@@ -796,17 +1013,24 @@ impl SettingsApp {
         if cx.cfg.notch.slides.contains(&kind) {
             return;
         }
+        let lang = cx.cfg.language;
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!(
-                    "{} is switched off in General › Features.",
-                    kind.label()
-                ))
-                .size(11.5)
-                .color(theme::text_secondary()),
-            );
-            if ui.small_button("Switch it on").clicked() {
+            let msg = match lang {
+                Language::En => format!(
+                    "{} is switched off in General \u{203A} Features.",
+                    kind.label_for(lang)
+                ),
+                Language::Tr => format!(
+                    "{} Genel \u{203A} \u{00d6}zellikler alt\u{0131}nda kapal\u{0131}.",
+                    kind.label_for(lang)
+                ),
+            };
+            ui.label(RichText::new(msg).size(11.5).color(theme::text_secondary()));
+            if ui
+                .small_button(lang.pick("Switch it on", "Etkinle\u{015f}tir"))
+                .clicked()
+            {
                 cx.cfg.notch.show_feature(kind);
                 *cx.changed = true;
             }

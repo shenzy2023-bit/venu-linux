@@ -3,6 +3,7 @@
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use venu_core::i18n::MenuStrings;
 use venu_core::notch::layout::Rect;
 use venu_core::notch::menu::{self, MenuCommand, MenuRow, MenuView};
 
@@ -10,33 +11,34 @@ use super::LinuxAppLoop;
 
 impl LinuxAppLoop {
     pub(super) fn open_context_menu(&mut self, x: f32, y: f32) {
+        let m = MenuStrings::for_lang(self.cfg.language);
         let mut rows = vec![
             MenuRow::toggle(
                 MenuCommand::TogglePin,
-                "Pin open",
+                m.pin_open,
                 menu::glyph::PIN,
                 self.state.pinned,
             ),
             if self.state.hover_paused() {
-                MenuRow::item(MenuCommand::ResumeHover, "Resume hover", menu::glyph::PAUSE)
+                MenuRow::item(MenuCommand::ResumeHover, m.resume_hover, menu::glyph::PAUSE)
             } else {
-                MenuRow::item(MenuCommand::PauseHover, "Pause hover", menu::glyph::PAUSE)
+                MenuRow::item(MenuCommand::PauseHover, m.pause_hover, menu::glyph::PAUSE)
             },
             MenuRow::toggle(
                 MenuCommand::ToggleClickThrough,
-                "Click-through",
+                m.click_through,
                 menu::glyph::POINTER,
                 self.cfg.notch.click_through,
             ),
             MenuRow::Pair(
                 menu::Half {
                     command: MenuCommand::PreviousPage,
-                    label: "Prev",
+                    label: m.prev,
                     glyph: menu::glyph::PREVIOUS,
                 },
                 menu::Half {
                     command: MenuCommand::NextPage,
-                    label: "Next",
+                    label: m.next,
                     glyph: menu::glyph::NEXT,
                 },
             ),
@@ -44,19 +46,19 @@ impl LinuxAppLoop {
         if self.state.is_open() {
             rows.push(MenuRow::item(
                 MenuCommand::Close,
-                "Close notch",
+                m.close_notch,
                 menu::glyph::CLOSE,
             ));
         }
         rows.push(MenuRow::item(
             MenuCommand::Settings,
-            "Open Settings",
+            m.open_settings,
             menu::glyph::SETTINGS,
         ));
         rows.push(MenuRow::Separator);
         rows.push(MenuRow::danger(
             MenuCommand::Quit,
-            "Quit Venu",
+            m.quit_venu,
             menu::glyph::POWER,
         ));
 

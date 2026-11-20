@@ -10,9 +10,6 @@ use crate::config::{AppConfig, BorderEffect, BorderEffectConfig, SlideKind};
 use crate::notch::anim::{smoothstep, Spring};
 use crate::notch::layout::{self, PodKind, Press, Slot, Target};
 
-/// Placeholder shown when the focus line has been cleared entirely.
-const EMPTY_FOCUS: &str = "What are you working on?";
-
 /// How long a confirmation badge stays up.
 const FLASH_SECONDS: f32 = 1.6;
 
@@ -406,7 +403,9 @@ impl NotchState {
         };
 
         if raw.trim().is_empty() && !self.editing {
-            EMPTY_FOCUS.to_string()
+            crate::i18n::NotchStrings::for_lang(cfg.language)
+                .empty_focus
+                .to_string()
         } else {
             raw.to_string()
         }

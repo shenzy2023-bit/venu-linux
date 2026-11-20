@@ -5,6 +5,7 @@ use eframe::egui;
 use venu_core::config::{
     AppConfig, BorderEffect, BorderEffectConfig, EffectScope, NotchTheme, ShapeConfig, ShapePreset,
 };
+use venu_core::Language;
 
 use super::{effect_preview, notch_preview, PageCtx, SettingsApp, ToggleExt};
 
@@ -22,22 +23,31 @@ impl SettingsApp {
     }
 
     fn sec_notch_look(ui: &mut egui::Ui, cfg: &mut AppConfig, changed: &mut bool) {
-        Self::section_title(ui, "LOOK & FEEL");
+        let lang = cfg.language;
+        Self::section_title(ui, lang.pick("LOOK & FEEL", "G\u{00d6}R\u{00dc}N\u{00dc}M"));
 
         Self::row_stacked(
             ui,
-            "Theme & Surface Style",
-            Some("Sets the notch panel finish — solid bezels or live glass treatments (Frosted, Transparent, Blurred, Acrylic)."),
+            lang.pick("Theme & Surface Style", "Tema ve Y\u{00fc}zey Stili"),
+            Some(lang.pick(
+                "Sets the notch panel finish — solid bezels or live glass treatments (Frosted, Transparent, Blurred, Acrylic).",
+                "\u{00c7}entik y\u{00fc}zeyini belirler — mat koyu, buzlu veya cam g\u{00f6}r\u{00fc}n\u{00fc}mler.",
+            )),
             |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for theme in NotchTheme::ALL {
                         let selected = cfg.notch.theme == theme;
-                        if ui.selectable_label(selected, theme.label()).clicked() && !selected {
+                        let label = match (lang, theme) {
+                            (Language::Tr, NotchTheme::Dark) => "Koyu",
+                            (Language::Tr, NotchTheme::Light) => "A\u{00e7}\u{0131}k",
+                            (Language::Tr, NotchTheme::Frosted) => "Buzlu",
+                            (Language::Tr, NotchTheme::Transparent) => "\u{015e}effaf",
+                            (Language::Tr, NotchTheme::Blurred) => "Bulan\u{0131}k",
+                            (Language::Tr, NotchTheme::Acrylic) => "Akrilik",
+                            (Language::En, _) => theme.label(),
+                        };
+                        if ui.selectable_label(selected, label).clicked() && !selected {
                             cfg.notch.theme = theme;
-                            // The panel colour is the one theme value the user
-                            // can also set by hand, so switching theme resets
-                            // it to that theme's own surface rather than
-                            // leaving a dark slab wearing light type.
                             cfg.notch.surface = theme.default_surface();
                             *changed = true;
                         }
@@ -46,10 +56,20 @@ impl SettingsApp {
             },
         );
 
-        Self::color_row(ui, "Accent", &mut cfg.notch.accent, changed);
-        Self::color_row(ui, "Panel", &mut cfg.notch.surface, changed);
+        Self::color_row(
+            ui,
+            lang.pick("Accent", "Vurgu rengi"),
+            &mut cfg.notch.accent,
+            changed,
+        );
+        Self::color_row(
+            ui,
+            lang.pick("Panel", "Panel rengi"),
+            &mut cfg.notch.surface,
+            changed,
+        );
 
-        Self::row_inline(ui, "Font", |ui| {
+        Self::row_inline(ui, lang.pick("Font", "Yaz\u{0131} tipi"), |ui| {
             let fonts = [
                 "Geist",
                 "Geist Mono",
@@ -74,7 +94,10 @@ impl SettingsApp {
         });
 
         if ui
-            .toggle(&mut cfg.notch.clock_24h, "24-hour clock")
+            .toggle(
+                &mut cfg.notch.clock_24h,
+                lang.pick("24-hour clock", "24 saat bi\u{00e7}imi"),
+            )
             .changed()
         {
             *changed = true;
@@ -83,8 +106,11 @@ impl SettingsApp {
 
         Self::row_stacked(
             ui,
-            "Collapse Delay",
-            Some("Grace period after the cursor leaves, so brushing past does not slam it shut."),
+            lang.pick("Collapse Delay", "Kapanma Gecikmesi"),
+            Some(lang.pick(
+                "Grace period after the cursor leaves, so brushing past does not slam it shut.",
+                "\u{0130}mle\u{00e7} ayr\u{0131}ld\u{0131}ktan sonraki bekleme s\u{00fc}resi.",
+            )),
             |ui| {
                 if ui
                     .add(egui::Slider::new(&mut cfg.notch.collapse_delay_ms, 0..=1500).text("ms"))
@@ -97,11 +123,14 @@ impl SettingsApp {
     }
 
     /// Pill / Open panel switch for a live preview, remembered per tab.
-    fn preview_mode(ui: &mut egui::Ui, key: &str) -> notch_preview::Mode {
+    fn preview_mode(ui: &mut egui::Ui, key: &str, lang: Language) -> notch_preview::Mode {
         let id = egui::Id::new(key);
         let mut open = ui.data(|d| d.get_temp::<bool>(id).unwrap_or(false));
         ui.horizontal(|ui| {
-            for (value, label) in [(false, "Pill"), (true, "Open panel")] {
+            for (value, label) in [
+                (false, lang.pick("Pill", "Kaps\u{00fc}l")),
+                (true, lang.pick("Open panel", "A\u{00e7}\u{0131}k panel")),
+            ] {
                 if Self::segment(ui, label, open == value).clicked() {
                     open = value;
                 }
@@ -136,25 +165,45 @@ impl SettingsApp {
     }
 
     fn sec_notch_shape(ui: &mut egui::Ui, cfg: &mut AppConfig, changed: &mut bool) {
-        Self::section_title(ui, "LIVE PREVIEW");
-        let mode = Self::preview_mode(ui, "shape_preview_open");
+        let lang = cfg.language;
+        Self::section_title(
+            ui,
+            lang.pick("LIVE PREVIEW", "CANLI \u{00d6}N\u{0130}ZLEME"),
+        );
+        let mode = Self::preview_mode(ui, "shape_preview_open", lang);
         notch_preview::show(ui, cfg, mode, notch_preview::Content::Plain);
         ui.add_space(18.0);
 
-        Self::section_title(ui, "STYLE");
+        Self::section_title(ui, lang.pick("STYLE", "ST\u{0130}L"));
         let look = &mut cfg.notch.shape;
         Self::row_stacked(
             ui,
-            "Starting point",
+            lang.pick(
+                "Starting point",
+                "Ba\u{015f}lang\u{0131}\u{00e7} tarz\u{0131}",
+            ),
             Some(if look.preset == ShapePreset::Custom {
-                "Custom — your own numbers. Pick a style to start again from one."
+                lang.pick(
+                    "Custom — your own numbers. Pick a style to start again from one.",
+                    "\u{00d6}zel — kendi \u{00f6}l\u{00e7}\u{00fc}lerin. Haz\u{0131}r bir stil se\u{00e7}erek ba\u{015f}tan ba\u{015f}layabilirsin.",
+                )
             } else {
-                "Pick a style, then fine-tune it below."
+                lang.pick(
+                    "Pick a style, then fine-tune it below.",
+                    "Bir stil se\u{00e7} ve a\u{015f}a\u{011f}\u{0131}dan ince ayar yap.",
+                )
             }),
             |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for preset in ShapePreset::PICKS {
-                        if Self::segment(ui, preset.label(), look.preset == preset).clicked()
+                        let label = match (lang, preset) {
+                            (Language::Tr, ShapePreset::Classic) => "Klasik",
+                            (Language::Tr, ShapePreset::Pill) => "Kaps\u{00fc}l",
+                            (Language::Tr, ShapePreset::Soft) => "Yumu\u{015f}ak",
+                            (Language::Tr, ShapePreset::Sharp) => "Keskin",
+                            _ => preset.label(),
+                        };
+                        if Self::segment(ui, label, look.preset == preset).clicked()
                             && look.preset != preset
                         {
                             look.apply_preset(preset);
@@ -165,23 +214,25 @@ impl SettingsApp {
             },
         );
 
-        // Any hand-tuning turns the preset into Custom.
         let mut tuned = false;
         Self::row_stacked(
             ui,
-            "Corner roundness",
-            Some("Bottom corners. The pill never rounds past half its height, so the top of the scale is fully round."),
+            lang.pick("Corner roundness", "K\u{00f6}\u{015f}e yuvarlakl\u{0131}\u{011f}\u{0131}"),
+            Some(lang.pick(
+                "Bottom corners. The pill never rounds past half its height, so the top of the scale is fully round.",
+                "Alt k\u{00f6}\u{015f}eler. Kaps\u{00fc}l y\u{00fc}ksekli\u{011f}inin yar\u{0131}s\u{0131}n\u{0131} ge\u{00e7}emez.",
+            )),
             |ui| {
                 tuned |= Self::slider_line(
                     ui,
-                    "Pill",
+                    lang.pick("Pill", "Kaps\u{00fc}l"),
                     egui::Slider::new(&mut look.corner_radius, 0.0..=ShapeConfig::MAX_RADIUS)
                         .step_by(1.0)
                         .suffix(" px"),
                 );
                 tuned |= Self::slider_line(
                     ui,
-                    "Panel",
+                    lang.pick("Panel", "Panel"),
                     egui::Slider::new(&mut look.corner_radius_open, 0.0..=ShapeConfig::MAX_RADIUS)
                         .step_by(1.0)
                         .suffix(" px"),
@@ -190,23 +241,29 @@ impl SettingsApp {
         );
         Self::row_stacked(
             ui,
-            "Shoulders",
+            lang.pick("Shoulders", "Omuzlar"),
             Some(if cfg.notch.offset_y > 0 {
-                "The curves that melt the notch into the top edge. Yours floats (General > Position), so it has none right now."
+                lang.pick(
+                    "The curves that melt the notch into the top edge. Yours floats (General > Position), so it has none right now.",
+                    "\u{00c7}enti\u{011f}i \u{00fc}st kenarla birle\u{015f}tiren k\u{0131}vr\u{0131}mlar. \u{015e}u an serbest modda oldu\u{011f}u i\u{00e7}in devre d\u{0131}\u{015f}\u{0131}.",
+                )
             } else {
-                "The curves that melt the notch into the top edge. 0 gives square shoulders."
+                lang.pick(
+                    "The curves that melt the notch into the top edge. 0 gives square shoulders.",
+                    "\u{00c7}enti\u{011f}i \u{00fc}st kenarla birle\u{015f}tiren k\u{0131}vr\u{0131}mlar. 0 de\u{011f}eri k\u{00f6}\u{015f}eli yapar.",
+                )
             }),
             |ui| {
                 tuned |= Self::slider_line(
                     ui,
-                    "Pill",
+                    lang.pick("Pill", "Kaps\u{00fc}l"),
                     egui::Slider::new(&mut look.shoulder, 0.0..=ShapeConfig::MAX_SHOULDER)
                         .step_by(1.0)
                         .suffix(" px"),
                 );
                 tuned |= Self::slider_line(
                     ui,
-                    "Panel",
+                    lang.pick("Panel", "Panel"),
                     egui::Slider::new(&mut look.shoulder_open, 0.0..=ShapeConfig::MAX_SHOULDER)
                         .step_by(1.0)
                         .suffix(" px"),
@@ -218,30 +275,53 @@ impl SettingsApp {
             *changed = true;
         }
 
-        Self::section_title(ui, "FINISH");
+        Self::section_title(ui, lang.pick("FINISH", "Y\u{00dc}ZEY DETAYLARI"));
         Self::row_stacked(
             ui,
-            "Glass details",
-            Some("Relative to the theme: 100% is the theme exactly as designed."),
+            lang.pick("Glass details", "Cam detaylar\u{0131}"),
+            Some(lang.pick(
+                "Relative to the theme: 100% is the theme exactly as designed.",
+                "Temaya g\u{00f6}re oran: %100 varsay\u{0131}lan tema de\u{011f}eridir.",
+            )),
             |ui| {
-                *changed |= Self::strength_line(ui, "Outline", &mut look.outline);
-                *changed |= Self::strength_line(ui, "Sheen", &mut look.sheen);
-                *changed |= Self::strength_line(ui, "Shadow", &mut look.shadow);
+                *changed |= Self::strength_line(
+                    ui,
+                    lang.pick("Outline", "\u{00c7}er\u{00e7}eve"),
+                    &mut look.outline,
+                );
+                *changed |= Self::strength_line(
+                    ui,
+                    lang.pick("Sheen", "Par\u{0131}lt\u{0131}"),
+                    &mut look.sheen,
+                );
+                *changed |=
+                    Self::strength_line(ui, lang.pick("Shadow", "G\u{00f6}lge"), &mut look.shadow);
             },
         );
 
-        if *look != ShapeConfig::default() && ui.button("Reset to Classic").clicked() {
+        if *look != ShapeConfig::default()
+            && ui
+                .button(lang.pick("Reset to Classic", "Klasik varsay\u{0131}lana d\u{00f6}n"))
+                .clicked()
+        {
             *look = ShapeConfig::default();
             *changed = true;
         }
     }
 
     fn sec_notch_effects(ui: &mut egui::Ui, cfg: &mut AppConfig, changed: &mut bool) {
-        Self::section_title(ui, "LIVE PREVIEW");
+        let lang = cfg.language;
+        Self::section_title(
+            ui,
+            lang.pick("LIVE PREVIEW", "CANLI \u{00d6}N\u{0130}ZLEME"),
+        );
         let open_id = egui::Id::new("effect_preview_open");
         let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
         ui.horizontal(|ui| {
-            for (value, label) in [(false, "Pill"), (true, "Open panel")] {
+            for (value, label) in [
+                (false, lang.pick("Pill", "Kaps\u{00fc}l")),
+                (true, lang.pick("Open panel", "A\u{00e7}\u{0131}k panel")),
+            ] {
                 if Self::segment(ui, label, open == value).clicked() {
                     open = value;
                 }
@@ -258,23 +338,29 @@ impl SettingsApp {
         );
         ui.add_space(18.0);
 
-        Self::section_title(ui, "BORDER EFFECTS");
+        Self::section_title(ui, lang.pick("BORDER EFFECTS", "KENAR EFEKTLER\u{0130}"));
 
         let fx = &mut cfg.notch.border_effect;
-        Self::row_inline(ui, "Effect", |ui| {
+        Self::row_inline(ui, lang.pick("Effect", "Efekt"), |ui| {
             egui::ComboBox::from_id_salt("notch_border_effect")
-                .selected_text(fx.effect.label())
+                .selected_text(border_effect_label(fx.effect, lang))
                 .show_ui(ui, |ui| {
                     for effect in BorderEffect::ALL {
                         if ui
-                            .selectable_value(&mut fx.effect, effect, effect.label())
+                            .selectable_value(
+                                &mut fx.effect,
+                                effect,
+                                border_effect_label(effect, lang),
+                            )
                             .clicked()
                         {
                             *changed = true;
                         }
                     }
                 });
-            if fx.effect != BorderEffect::Off && ui.button("Preview").clicked() {
+            if fx.effect != BorderEffect::Off
+                && ui.button(lang.pick("Preview", "\u{00d6}nizle")).clicked()
+            {
                 fx.preview = fx.preview.wrapping_add(1);
                 *changed = true;
             }
@@ -283,12 +369,21 @@ impl SettingsApp {
         if fx.effect != BorderEffect::Off {
             Self::row_stacked(
                 ui,
-                "Plays on",
-                Some("Keep the open panel calm, or let the resting pill do the showing off."),
+                lang.pick("Plays on", "Oynatma alan\u{0131}"),
+                Some(lang.pick(
+                    "Keep the open panel calm, or let the resting pill do the showing off.",
+                    "A\u{00e7}\u{0131}k paneli sade tut veya kapal\u{0131} kaps\u{00fc}lde g\u{00f6}ster.",
+                )),
                 |ui| {
                     ui.horizontal(|ui| {
                         for scope in EffectScope::ALL {
-                            if Self::segment(ui, scope.label(), fx.scope == scope).clicked()
+                            let label = match (lang, scope) {
+                                (Language::Tr, EffectScope::Always) => "Her zaman",
+                                (Language::Tr, EffectScope::CollapsedOnly) => "Yaln\u{0131}z kaps\u{00fc}l",
+                                (Language::Tr, EffectScope::ExpandedOnly) => "Yaln\u{0131}z a\u{00e7}\u{0131}k panel",
+                                _ => scope.label(),
+                            };
+                            if Self::segment(ui, label, fx.scope == scope).clicked()
                                 && fx.scope != scope
                             {
                                 fx.scope = scope;
@@ -303,17 +398,24 @@ impl SettingsApp {
         if fx.effect != BorderEffect::Off {
             Self::row_stacked(
                 ui,
-                "Plays",
+                lang.pick("Plays", "S\u{0131}kl\u{0131}k"),
                 Some(if fx.continuous {
-                    "Loops without a break, drawn at 30 frames a second to keep it light."
+                    lang.pick(
+                        "Loops without a break, drawn at 30 frames a second to keep it light.",
+                        "Kesintisiz d\u{00f6}ng\u{00fc}yle oynar.",
+                    )
                 } else {
-                    "Once per interval. The notch does no drawing at all in between."
+                    lang.pick(
+                        "Once per interval. The notch does no drawing at all in between.",
+                        "Belirli aral\u{0131}klarla oynar; arada ekstra \u{00e7}izim yapmaz.",
+                    )
                 }),
                 |ui| {
                     ui.horizontal(|ui| {
-                        for (continuous, label) in
-                            [(false, "On an interval"), (true, "Continuously")]
-                        {
+                        for (continuous, label) in [
+                            (false, lang.pick("On an interval", "Aral\u{0131}kl\u{0131}")),
+                            (true, lang.pick("Continuously", "S\u{00fc}rekli")),
+                        ] {
                             if Self::segment(ui, label, fx.continuous == continuous).clicked()
                                 && fx.continuous != continuous
                             {
@@ -329,8 +431,11 @@ impl SettingsApp {
         if fx.effect != BorderEffect::Off && !fx.continuous {
             Self::row_stacked(
                 ui,
-                "Play every",
-                Some("Seconds from the end of one run to the start of the next."),
+                lang.pick("Play every", "Oynatma aral\u{0131}\u{011f}\u{0131}"),
+                Some(lang.pick(
+                    "Seconds from the end of one run to the start of the next.",
+                    "Bir oynatman\u{0131}n biti\u{015f}inden sonrakine kadar ge\u{00e7}en saniye.",
+                )),
                 |ui| {
                     if ui
                         .add(
@@ -352,9 +457,21 @@ impl SettingsApp {
 
         if fx.effect != BorderEffect::Off {
             let (label, help) = if fx.continuous {
-                ("Loop length", "Seconds per lap. Longer is calmer.")
+                (
+                    lang.pick("Loop length", "D\u{00f6}ng\u{00fc} s\u{00fc}resi"),
+                    lang.pick(
+                        "Seconds per lap. Longer is calmer.",
+                        "Tur ba\u{015f}\u{0131}na saniye.",
+                    ),
+                )
             } else {
-                ("Duration", "How long one run lasts.")
+                (
+                    lang.pick("Duration", "S\u{00fc}re"),
+                    lang.pick(
+                        "How long one run lasts.",
+                        "Bir oynatman\u{0131}n s\u{00fc}resi.",
+                    ),
+                )
             };
             Self::row_stacked(ui, label, Some(help), |ui| {
                 if ui
@@ -369,8 +486,23 @@ impl SettingsApp {
                 }
             });
             if fx.effect.uses_color() {
-                Self::color_row(ui, "Effect colour", &mut fx.color, changed);
+                Self::color_row(
+                    ui,
+                    lang.pick("Effect colour", "Efekt rengi"),
+                    &mut fx.color,
+                    changed,
+                );
             }
         }
+    }
+}
+
+fn border_effect_label(effect: BorderEffect, lang: Language) -> &'static str {
+    if lang == Language::En {
+        return effect.label();
+    }
+    match effect {
+        BorderEffect::Off => "Kapal\u{0131}",
+        _ => effect.label(),
     }
 }

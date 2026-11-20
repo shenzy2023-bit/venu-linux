@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use venu_core::config::AppConfig;
+use venu_core::i18n::{Language, SettingsChromeStrings};
 
 pub mod color_picker;
 pub mod control_pages;
@@ -243,11 +244,12 @@ enum Group {
 }
 
 impl Group {
-    fn label(self) -> &'static str {
+    fn label_for(self, lang: Language) -> &'static str {
+        let c = SettingsChromeStrings::for_lang(lang);
         match self {
-            Group::Notch => "NOTCH",
-            Group::Screen => "ON SCREEN",
-            Group::App => "APP",
+            Group::Notch => c.group_notch,
+            Group::Screen => c.group_screen,
+            Group::App => c.group_app,
         }
     }
 }
@@ -267,10 +269,18 @@ enum Icon {
 /// One tab of a page: a short set of controls with a single purpose.
 struct Tab {
     title: &'static str,
+    title_tr: &'static str,
     /// What someone might type to find this tab, beyond its title: the names
     /// of the controls on it, and what people tend to call them.
     keywords: &'static str,
+    keywords_tr: &'static str,
     draw: fn(&mut egui::Ui, &mut PageCtx<'_>),
+}
+
+impl Tab {
+    const fn label(&self, lang: Language) -> &'static str {
+        lang.pick(self.title, self.title_tr)
+    }
 }
 
 /// One entry in the rail.
@@ -281,12 +291,24 @@ struct Tab {
 struct Page {
     group: Group,
     title: &'static str,
+    title_tr: &'static str,
     /// One line under the heading saying what this page is for. Worth writing
     /// properly: it is the only chance to explain a page before the user has
     /// to guess from its name.
     blurb: &'static str,
+    blurb_tr: &'static str,
     icon: Icon,
     tabs: &'static [Tab],
+}
+
+impl Page {
+    const fn label(&self, lang: Language) -> &'static str {
+        lang.pick(self.title, self.title_tr)
+    }
+
+    const fn description(&self, lang: Language) -> &'static str {
+        lang.pick(self.blurb, self.blurb_tr)
+    }
 }
 
 /// Everything a page is allowed to touch. Passed as one struct so adding a
@@ -313,48 +335,62 @@ const PAGES: &[Page] = &[
     Page {
         group: Group::Notch,
         title: "General",
+        title_tr: "Genel",
         blurb: "A pill fused to the top of your screen. Click or rest the cursor on it to open \
                 it, scroll to move between slides, right-click for its menu.",
+        blurb_tr: "Ekran\u{0131}n \u{00fc}st\u{00fc}ne yerle\u{015f}en kaps\u{00fc}l. A\u{00e7}mak i\u{00e7}in t\u{0131}kla veya imleci beklet, slaytlar aras\u{0131} kayd\u{0131}r, men\u{00fc} i\u{00e7}in sa\u{011f} t\u{0131}kla.",
         icon: Icon::Notch,
         tabs: &[
             Tab {
                 title: "Behaviour",
+                title_tr: "Davran\u{0131}\u{015f}",
                 keywords: "show notch enable on off keep above always on top click through \
                            pass scroll wheel switch slides default collapsed face rest",
+                keywords_tr: "\u{00e7}enti\u{011f}i g\u{00f6}ster etkinle\u{015f}tir her zaman \u{00fc}stte t\u{0131}klama ge\u{00e7}i\u{015f}i varsay\u{0131}lan kapal\u{0131} y\u{00fc}z",
                 draw: SettingsApp::tab_notch_behaviour,
             },
             Tab {
                 title: "Controls",
+                title_tr: "Kontroller",
                 keywords: "open close click hover delay accidental fullscreen full screen game \
                            esc escape outside leave automatic click through pass through reset \
                            scroll wheel pages mouse middle click back forward side button ctrl \
                            alt shift trigger keyboard shortcut hotkey global toggle pause right \
                            click context menu",
+                keywords_tr: "a\u{00e7} kapat t\u{0131}klama \u{00fc}zerine gelme gecikme tam ekran esc d\u{0131}\u{015f}ar\u{0131} fare tekerlek k\u{0131}sayol tu\u{015f} ba\u{011f}lam men\u{00fc}s\u{00fc}",
                 draw: SettingsApp::tab_notch_controls,
             },
             Tab {
                 title: "Features",
+                title_tr: "\u{00d6}zellikler",
                 keywords: "features slides order reorder drag arrange show hide on off add \
                            remove deck carousel faces media clock usage stats timer calendar \
                            shelf clipboard quick toggles",
+                keywords_tr: "\u{00f6}zellikler slaytlar s\u{0131}ra s\u{00fc}r\u{00fc}kle g\u{00f6}ster gizle medya saat kullan\u{0131}m istatistik zamanlay\u{0131}c\u{0131} takvim raf pano h\u{0131}zl\u{0131} anahtarlar",
                 draw: SettingsApp::tab_notch_features,
             },
             Tab {
                 title: "Size",
+                title_tr: "Boyut",
                 keywords: "width height collapsed expanded pill panel dimensions",
+                keywords_tr: "geni\u{015f}lik y\u{00fc}kseklik daralt\u{0131}lm\u{0131}\u{015f} geni\u{015f}letilmi\u{015f} kaps\u{00fc}l panel boyutlar",
                 draw: SettingsApp::tab_notch_size,
             },
             Tab {
                 title: "Position",
+                title_tr: "Konum",
                 keywords: "monitor display screen align left centre center right offset \
                            placement",
+                keywords_tr: "monit\u{00f6}r ekran hizalama sol orta sa\u{011f} kayd\u{0131}rma yerle\u{015f}im",
                 draw: SettingsApp::tab_notch_position,
             },
             Tab {
                 title: "Layout",
+                title_tr: "D\u{00fc}zen",
                 keywords: "split pill segments multiple items several faces left right side \
                            satellite pods live activities agent claude codex timer calendar \
                            media now playing beside notch",
+                keywords_tr: "b\u{00f6}l\u{00fc}nm\u{00fc}\u{015f} kaps\u{00fc}l segmentler uydu kaps\u{00fc}ller canl\u{0131} etkinlik ajan zamanlay\u{0131}c\u{0131} takvim medya",
                 draw: SettingsApp::tab_notch_layout,
             },
         ],
@@ -362,28 +398,36 @@ const PAGES: &[Page] = &[
     Page {
         group: Group::Notch,
         title: "Appearance",
+        title_tr: "G\u{00f6}r\u{00fc}n\u{00fc}m",
         blurb: "How the notch looks: its finish, colours and type, and the border effects it \
                 plays on its own.",
+        blurb_tr: "\u{00c7}enti\u{011f}in g\u{00f6}r\u{00fc}n\u{00fc}m\u{00fc}: y\u{00fc}zeyi, renkleri, yaz\u{0131} tipi ve kenar efektleri.",
         icon: Icon::Palette,
         tabs: &[
             Tab {
                 title: "Style",
+                title_tr: "Stil",
                 keywords: "theme surface dark light frosted transparent blurred acrylic glass \
                            accent panel colour color font typeface 24-hour clock collapse delay",
+                keywords_tr: "tema y\u{00fc}zey koyu a\u{00e7}\u{0131}k buzlu \u{015f}effaf bulan\u{0131}k cam vurgu rengi yaz\u{0131} tipi font 24 saat",
                 draw: SettingsApp::tab_notch_style,
             },
             Tab {
                 title: "Shape",
+                title_tr: "\u{015e}ekil",
                 keywords: "shape roundness rounded corners radius shoulders curve fused bezel \
                            outline border hairline sheen highlight shadow depth pill soft sharp \
                            classic preset look",
+                keywords_tr: "\u{015f}ekil yuvarlak k\u{00f6}\u{015f}e yar\u{0131}\u{00e7}ap omuz \u{00e7}er\u{00e7}eve parlakl\u{0131}k g\u{00f6}lge derinlik kaps\u{00fc}l",
                 draw: SettingsApp::tab_notch_shape,
             },
             Tab {
                 title: "Border effects",
+                title_tr: "Kenar efektleri",
                 keywords: "rainbow rgb glass reflection shine sweep breathe glow animation \
                            interval continuous loop duration preview aurora comet neon \
                            heartbeat fire pill only open panel",
+                keywords_tr: "g\u{00f6}kku\u{015f}a\u{011f}\u{0131} rgb yans\u{0131}ma par\u{0131}lt\u{0131} s\u{00fc}p\u{00fc}rme nefes animasyon s\u{00fc}re \u{00f6}nizleme",
                 draw: SettingsApp::tab_notch_effects,
             },
         ],
@@ -391,55 +435,75 @@ const PAGES: &[Page] = &[
     Page {
         group: Group::Notch,
         title: "Slides",
+        title_tr: "Slaytlar",
         blurb: "The faces the notch carries, the order the scroll wheel walks through them, \
                 and what each one shows.",
+        blurb_tr: "\u{00c7}enti\u{011f}in ta\u{015f}\u{0131}d\u{0131}\u{011f}\u{0131} y\u{00fc}zler, tekerlek ge\u{00e7}i\u{015f} s\u{0131}ras\u{0131} ve her birinin g\u{00f6}sterdikleri.",
         icon: Icon::Layers,
         tabs: &[
             Tab {
                 title: "Status",
+                title_tr: "Durum",
                 keywords: "focus heading one line task list on deck todo checklist",
+                keywords_tr: "odak ba\u{015f}l\u{0131}k g\u{00f6}rev listesi s\u{0131}rada yap\u{0131}lacaklar",
                 draw: SettingsApp::tab_slides_status,
             },
             Tab {
                 title: "Now Playing",
+                title_tr: "\u{015e}imdi \u{00c7}al\u{0131}yor",
                 keywords: "media music player song video youtube spotify wave equaliser \
                            equalizer bars album cover thumbnail timeline size",
+                keywords_tr: "medya m\u{00fc}zik oynat\u{0131}c\u{0131} \u{015f}ark\u{0131} video dalga ekolayzer alb\u{00fc}m kapa\u{011f}\u{0131}",
                 draw: SettingsApp::tab_slides_media,
             },
             Tab {
                 title: "Shelf",
+                title_tr: "Raf",
                 keywords: "shelf pin files folders apps shortcuts scripts bat screenshots \
                            downloads recent launcher drop copy",
+                keywords_tr: "raf sabitle dosya klas\u{00f6}r uygulama k\u{0131}sayol betik ekran g\u{00f6}r\u{00fc}nt\u{00fc}s\u{00fc}",
                 draw: SettingsApp::tab_slides_shelf,
             },
             Tab {
                 title: "Clipboard",
+                title_tr: "Pano",
                 keywords: "clipboard history copy paste text snippets private",
+                keywords_tr: "pano ge\u{00e7}mi\u{015f} kopyala yap\u{0131}\u{015f}t\u{0131}r metin gizli",
                 draw: SettingsApp::tab_slides_clipboard,
             },
             Tab {
                 title: "Wallpaper",
+                title_tr: "Duvar Ka\u{011f}\u{0131}d\u{0131}",
                 keywords: "image picture photo caption crop",
+                keywords_tr: "g\u{00f6}rsel resim foto\u{011f}raf a\u{00e7}\u{0131}klama k\u{0131}rpma",
                 draw: SettingsApp::tab_slides_wallpaper,
             },
             Tab {
                 title: "Moving text",
+                title_tr: "Kayan Yaz\u{0131}",
                 keywords: "marquee scrolling text size override",
+                keywords_tr: "kayan yaz\u{0131} metin boyut ge\u{00e7}ersiz k\u{0131}lma",
                 draw: SettingsApp::tab_slides_marquee,
             },
             Tab {
                 title: "Stats",
+                title_tr: "\u{0130}statistikler",
                 keywords: "cpu ram memory gpu power battery system usage monitor",
+                keywords_tr: "i\u{015f}lemci bellek ram ekran kart\u{0131} g\u{00fc}\u{00e7} pil sistem",
                 draw: SettingsApp::page_app_stats,
             },
             Tab {
                 title: "Timer",
+                title_tr: "Zamanlay\u{0131}c\u{0131}",
                 keywords: "pomodoro focus timer break rounds countdown",
+                keywords_tr: "pomodoro odak zamanlay\u{0131}c\u{0131} mola tur geri say\u{0131}m",
                 draw: SettingsApp::tab_slides_timer,
             },
             Tab {
                 title: "Calendar",
+                title_tr: "Takvim",
                 keywords: "calendar events meetings ical ics google outlook agenda",
+                keywords_tr: "takvim etkinlik toplant\u{0131} ajanda",
                 draw: SettingsApp::tab_slides_calendar,
             },
         ],
@@ -447,28 +511,39 @@ const PAGES: &[Page] = &[
     Page {
         group: Group::Notch,
         title: "Notifications",
+        title_tr: "Bildirimler",
         blurb: "Alerts from the apps you allow open the notch into a short-lived toast.",
+        blurb_tr: "\u{0130}zin verdi\u{011f}in uygulamalardan gelen uyar\u{0131}lar \u{00e7}enti\u{011f}i k\u{0131}sa bir bildirim olarak a\u{00e7}ar.",
         icon: Icon::Bell,
         tabs: &[
             Tab {
                 title: "General",
+                title_tr: "Genel",
                 keywords: "enable dynamic notifications alerts toast",
+                keywords_tr: "bildirimler uyar\u{0131}lar bildirim baloncu\u{011f}u",
                 draw: SettingsApp::tab_notif_general,
             },
             Tab {
                 title: "Apps",
+                title_tr: "Uygulamalar",
                 keywords: "allowed apps whitelist antigravity codex claude cursor terminal \
                            vs code slack discord program colours colors badge",
+                keywords_tr: "izinli uygulamalar beyaz liste renkler rozet",
                 draw: SettingsApp::tab_notif_apps,
             },
             Tab {
                 title: "Alerts",
-                keywords: "toast duration alert border animation glow drain battery charging \n                           low battery charger",
+                title_tr: "Uyar\u{0131}lar",
+                keywords: "toast duration alert border animation glow drain battery charging \
+                           low battery charger",
+                keywords_tr: "s\u{00fc}re uyar\u{0131} kenar animasyonu parlama pil \u{015f}arj d\u{00fc}\u{015f}\u{00fc}k pil",
                 draw: SettingsApp::tab_notif_alerts,
             },
             Tab {
                 title: "Integration",
+                title_tr: "Entegrasyon",
                 keywords: "webhook server port http post test alert clear",
+                keywords_tr: "webhook sunucu port test uyar\u{0131} temizle",
                 draw: SettingsApp::tab_notif_integration,
             },
         ],
@@ -476,29 +551,39 @@ const PAGES: &[Page] = &[
     Page {
         group: Group::Screen,
         title: "Edge Marquee",
+        title_tr: "Ekran Kenar \u{015e}eridi",
         blurb: "Strips of scrolling text pinned to the edges of the screen. Separate from the \
                 notch, and switched on and off separately.",
+        blurb_tr: "Ekran kenarlar\u{0131}na sabitlenen kayan yaz\u{0131} \u{015f}eritleri. \u{00c7}entikten ba\u{011f}\u{0131}ms\u{0131}z a\u{00e7}\u{0131}l\u{0131}p kapat\u{0131}l\u{0131}r.",
         icon: Icon::Monitor,
         tabs: &[
             Tab {
                 title: "General",
+                title_tr: "Genel",
                 keywords: "show edge marquee enable edges top right bottom left strip \
                            thickness clearance margins padding",
+                keywords_tr: "kenar \u{015f}eridi \u{00fc}st sa\u{011f} alt sol kal\u{0131}nl\u{0131}k bo\u{015f}luk kenarl\u{0131}k",
                 draw: SettingsApp::tab_edge_general,
             },
             Tab {
                 title: "Message",
+                title_tr: "Mesaj",
                 keywords: "text message presets spacing repeat gap",
+                keywords_tr: "metin mesaj haz\u{0131}r ayarlar bo\u{015f}luk tekrar",
                 draw: SettingsApp::tab_edge_message,
             },
             Tab {
                 title: "Style",
+                title_tr: "Stil",
                 keywords: "font family size bold italic text colour color background",
+                keywords_tr: "yaz\u{0131} tipi boyut kal\u{0131}n italik metin rengi arka plan",
                 draw: SettingsApp::tab_edge_style,
             },
             Tab {
                 title: "Motion",
+                title_tr: "Hareket",
                 keywords: "scroll speed reverse direction always on top click through",
+                keywords_tr: "kayd\u{0131}rma h\u{0131}z\u{0131} ters y\u{00f6}n her zaman \u{00fc}stte t\u{0131}klama ge\u{00e7}i\u{015f}i",
                 draw: SettingsApp::tab_edge_motion,
             },
         ],
@@ -506,30 +591,40 @@ const PAGES: &[Page] = &[
     Page {
         group: Group::Screen,
         title: "Flash Screen",
+        title_tr: "H\u{0131}zl\u{0131} Hat\u{0131}rlat\u{0131}c\u{0131}",
         blurb: "Every so often, a line of text or an image appears in the middle of the \
                 screen for a few seconds, then leaves on its own.",
+        blurb_tr: "Belirli aral\u{0131}klarla ekran\u{0131}n ortas\u{0131}nda birka\u{00e7} saniye boyunca metin veya g\u{00f6}rsel g\u{00f6}sterir.",
         icon: Icon::Bolt,
         tabs: &[
             Tab {
                 title: "General",
+                title_tr: "Genel",
                 keywords: "enable flashscreen reminders schedule interval every duration \
                            monitor always on top click through",
+                keywords_tr: "hat\u{0131}rlat\u{0131}c\u{0131} zamanlama aral\u{0131}k s\u{00fc}re monit\u{00f6}r her zaman \u{00fc}stte",
                 draw: SettingsApp::tab_flash_general,
             },
             Tab {
                 title: "Content",
+                title_tr: "\u{0130}\u{00e7}erik",
                 keywords: "text image quote what appears message",
+                keywords_tr: "metin g\u{00f6}rsel al\u{0131}nt\u{0131} mesaj",
                 draw: SettingsApp::tab_flash_content,
             },
             Tab {
                 title: "Style",
+                title_tr: "Stil",
                 keywords: "font type size bold italic colour color shine sweep background \
                            backdrop dim",
+                keywords_tr: "yaz\u{0131} tipi boyut kal\u{0131}n italik renk parlama arka plan karartma",
                 draw: SettingsApp::tab_flash_style,
             },
             Tab {
                 title: "Animation",
+                title_tr: "Animasyon",
                 keywords: "animation enter exit fade zoom slide speed",
+                keywords_tr: "animasyon giri\u{015f} \u{00e7}\u{0131}k\u{0131}\u{015f} solma yak\u{0131}nla\u{015f}t\u{0131}rma kayma h\u{0131}z",
                 draw: SettingsApp::tab_flash_animation,
             },
         ],
@@ -537,24 +632,32 @@ const PAGES: &[Page] = &[
     Page {
         group: Group::App,
         title: "Preferences",
-        blurb: "The settings window itself, starting with Windows, and where your settings \
-                are kept.",
+        title_tr: "Tercihler",
+        blurb: "The settings window itself, starting with your desktop session, language, and \
+                where your settings are kept.",
+        blurb_tr: "Ayarlar penceresi, dil se\u{00e7}imi, oturum ba\u{015f}lang\u{0131}c\u{0131} ve yap\u{0131}land\u{0131}rma dosyas\u{0131}.",
         icon: Icon::Gear,
         tabs: &[
             Tab {
                 title: "Window",
-                keywords: "glass blur transparency strength frosted opacity pin always on top \
-                           floating",
+                title_tr: "Pencere",
+                keywords: "language english turkish dil t\u{00fc}rk\u{00e7}e ingilizce glass blur \
+                           transparency strength frosted opacity pin always on top floating",
+                keywords_tr: "dil t\u{00fc}rk\u{00e7}e ingilizce cam bulan\u{0131}kl\u{0131}k saydaml\u{0131}k \u{00fc}stte sabitle pencere",
                 draw: SettingsApp::tab_prefs_window,
             },
             Tab {
                 title: "Startup",
+                title_tr: "Ba\u{015f}lang\u{0131}\u{00e7}",
                 keywords: "launch on startup sign in autostart boot",
+                keywords_tr: "oturum a\u{00e7}\u{0131}l\u{0131}\u{015f}ta ba\u{015f}lat otomatik ba\u{015f}latma",
                 draw: SettingsApp::tab_prefs_startup,
             },
             Tab {
                 title: "Storage",
+                title_tr: "Depolama",
                 keywords: "settings file path config json copy",
+                keywords_tr: "ayar dosyas\u{0131} yol yap\u{0131}land\u{0131}rma json kopyala",
                 draw: SettingsApp::tab_prefs_storage,
             },
         ],
@@ -571,7 +674,11 @@ fn search(query: &str) -> Vec<(usize, usize)> {
     let mut hits = Vec::new();
     for (p, page) in PAGES.iter().enumerate() {
         for (t, tab) in page.tabs.iter().enumerate() {
-            let hay = format!("{} {} {}", page.title, tab.title, tab.keywords).to_lowercase();
+            let hay = format!(
+                "{} {} {} {} {} {}",
+                page.title, page.title_tr, tab.title, tab.title_tr, tab.keywords, tab.keywords_tr
+            )
+            .to_lowercase();
             if terms.iter().all(|term| hay.contains(term.as_str())) {
                 hits.push((p, t));
             }
@@ -836,7 +943,7 @@ impl SettingsApp {
 
     /// Logo and name at the top of the rail. Also a handle: the window has no
     /// system title bar, so this and the page header are what move it.
-    fn draw_brand(ui: &mut egui::Ui, logo: Option<&egui::TextureHandle>) {
+    fn draw_brand(ui: &mut egui::Ui, logo: Option<&egui::TextureHandle>, lang: Language) {
         let (rect, response) = ui.allocate_exact_size(
             Vec2::new(ui.available_width(), 36.0),
             Sense::click_and_drag(),
@@ -868,14 +975,14 @@ impl SettingsApp {
         ui.painter().text(
             egui::pos2(text_x, rect.center().y + 9.0),
             Align2::LEFT_CENTER,
-            "Settings",
+            SettingsChromeStrings::for_lang(lang).settings_subtitle,
             egui::FontId::proportional(11.0),
             theme::text_tertiary(),
         );
     }
 
     /// The search box. Typing filters the rail down to the tabs that match.
-    fn draw_search(ui: &mut egui::Ui, query: &mut String, id: egui::Id) {
+    fn draw_search(ui: &mut egui::Ui, query: &mut String, id: egui::Id, lang: Language) {
         let height = 32.0;
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
@@ -916,7 +1023,10 @@ impl SettingsApp {
         child.add(
             egui::TextEdit::singleline(query)
                 .id(id)
-                .hint_text(RichText::new("Search settings").color(theme::text_tertiary()))
+                .hint_text(
+                    RichText::new(SettingsChromeStrings::for_lang(lang).search_placeholder)
+                        .color(theme::text_tertiary()),
+                )
                 .frame(false)
                 .desired_width(field.width())
                 .font(egui::FontId::proportional(12.5))
@@ -1042,7 +1152,7 @@ impl SettingsApp {
     }
 
     /// The navigation rail: pages under their group headings.
-    fn draw_nav(ui: &mut egui::Ui, active: usize) -> Option<usize> {
+    fn draw_nav(ui: &mut egui::Ui, active: usize, lang: Language) -> Option<usize> {
         let pill = ui.painter().add(egui::Shape::Noop);
         let mut target = None;
         let mut picked = None;
@@ -1054,7 +1164,7 @@ impl SettingsApp {
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
                     ui.label(
-                        RichText::new(page.group.label())
+                        RichText::new(page.group.label_for(lang))
                             .font(egui::FontId::monospace(9.5))
                             .color(theme::text_tertiary())
                             .strong(),
@@ -1065,7 +1175,8 @@ impl SettingsApp {
             }
 
             let selected = active == index;
-            let (rect, clicked) = Self::rail_row(ui, Some(page.icon), page.title, None, selected);
+            let (rect, clicked) =
+                Self::rail_row(ui, Some(page.icon), page.label(lang), None, selected);
             if selected {
                 target = Some(rect);
             }
@@ -1081,15 +1192,18 @@ impl SettingsApp {
     }
 
     /// The rail while searching: one row per matching tab.
-    fn draw_results(ui: &mut egui::Ui, query: &str) -> Option<(usize, usize)> {
+    fn draw_results(ui: &mut egui::Ui, query: &str, lang: Language) -> Option<(usize, usize)> {
+        let c = SettingsChromeStrings::for_lang(lang);
         let hits = search(query);
         ui.horizontal(|ui| {
             ui.add_space(12.0);
             ui.label(
-                RichText::new(match hits.len() {
-                    0 => "NO RESULTS".to_owned(),
-                    1 => "1 RESULT".to_owned(),
-                    n => format!("{n} RESULTS"),
+                RichText::new(match (lang, hits.len()) {
+                    (_, 0) => c.no_results.to_owned(),
+                    (Language::En, 1) => "1 RESULT".to_owned(),
+                    (Language::Tr, 1) => "1 SONU\u{00c7}".to_owned(),
+                    (Language::En, n) => format!("{n} RESULTS"),
+                    (Language::Tr, n) => format!("{n} SONU\u{00c7}"),
                 })
                 .size(9.5)
                 .color(theme::text_tertiary())
@@ -1102,7 +1216,7 @@ impl SettingsApp {
             ui.horizontal_wrapped(|ui| {
                 ui.add_space(12.0);
                 ui.label(
-                    RichText::new("Try a setting's name, like \"blur\", \"font\" or \"monitor\".")
+                    RichText::new(c.no_results_hint)
                         .size(11.0)
                         .color(theme::text_secondary()),
                 );
@@ -1116,8 +1230,8 @@ impl SettingsApp {
             let (_, clicked) = Self::rail_row(
                 ui,
                 Some(page.icon),
-                page.tabs[t].title,
-                Some(page.title),
+                page.tabs[t].label(lang),
+                Some(page.label(lang)),
                 false,
             );
             if clicked {
@@ -1129,7 +1243,13 @@ impl SettingsApp {
 
     /// The tab bar: a segmented control whose highlight glides to the picked
     /// tab, changing width on the way. Returns the tab clicked, if any.
-    fn draw_tabs(ui: &mut egui::Ui, page: usize, tabs: &[Tab], active: usize) -> Option<usize> {
+    fn draw_tabs(
+        ui: &mut egui::Ui,
+        page: usize,
+        tabs: &[Tab],
+        active: usize,
+        lang: Language,
+    ) -> Option<usize> {
         let mut picked = None;
         Frame::none()
             .fill(Color32::from_black_alpha(45))
@@ -1146,7 +1266,7 @@ impl SettingsApp {
                     for (index, tab) in tabs.iter().enumerate() {
                         let selected = index == active;
                         let galley = ui.painter().layout_no_wrap(
-                            tab.title.to_owned(),
+                            tab.label(lang).to_owned(),
                             egui::FontId::proportional(12.5),
                             theme::text_primary(),
                         );
@@ -1177,7 +1297,7 @@ impl SettingsApp {
                         ui.painter().text(
                             rect.center(),
                             Align2::CENTER_CENTER,
-                            tab.title,
+                            tab.label(lang),
                             egui::FontId::proportional(12.5),
                             color,
                         );
@@ -1219,7 +1339,9 @@ impl SettingsApp {
         page: &Page,
         pinned: &mut bool,
         click_through: bool,
+        lang: Language,
     ) -> TitleAction {
+        let c = SettingsChromeStrings::for_lang(lang);
         let (bar, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 46.0), Sense::hover());
         let drag = ui.interact(bar, egui::Id::new("title_drag"), Sense::click_and_drag());
@@ -1230,21 +1352,21 @@ impl SettingsApp {
         ui.painter().text(
             bar.left_center() + Vec2::new(0.0, 4.0),
             Align2::LEFT_CENTER,
-            page.title,
+            page.label(lang),
             egui::FontId::proportional(21.0),
             theme::text_primary(),
         );
 
         let mut action = TitleAction::None;
         let controls = [
-            (Glyph::Close, "Hide to tray"),
-            (Glyph::Minimize, "Minimise"),
+            (Glyph::Close, c.hide_to_tray),
+            (Glyph::Minimize, c.minimise),
             (
                 Glyph::Pin,
                 if *pinned {
-                    "Floating above other windows — click to unpin"
+                    c.pinned_on_top
                 } else {
-                    "Keep this window above others"
+                    c.pin_on_top
                 },
             ),
         ];
@@ -1331,18 +1453,13 @@ impl SettingsApp {
             );
             response.clicked()
         };
-        if pill(
-            "Reset controls",
-            "Put opening, closing, click-through, the menu and the wheel back to their defaults",
-            false,
-            "reset",
-        ) {
+        if pill(c.reset_controls, c.reset_controls_hint, false, "reset") {
             action = TitleAction::ResetControls;
         }
         if click_through
             && pill(
-                "Clicks pass through · Turn off",
-                "The notch lets clicks through to the window underneath. Turn that off.",
+                c.clicks_pass_through,
+                c.clicks_pass_through_hint,
                 true,
                 "through",
             )
@@ -1423,7 +1540,7 @@ impl SettingsApp {
                 .circle_filled(dot_rect.center(), 3.0, theme::accent());
 
             ui.label(
-                RichText::new("PREVIEW")
+                RichText::new(SettingsChromeStrings::for_lang(cfg.language).preview)
                     .size(10.0)
                     .color(theme::text_tertiary())
                     .strong(),
@@ -1481,20 +1598,22 @@ impl SettingsApp {
         max_w: u32,
         max_h: u32,
         changed: &mut bool,
+        lang: Language,
     ) {
+        let c = SettingsChromeStrings::for_lang(lang);
         *changed |= Self::slider_line(
             ui,
-            "Width",
-            egui::Slider::new(width, 0..=max_w).custom_formatter(|v, _| Self::size_text(v)),
+            c.width,
+            egui::Slider::new(width, 0..=max_w).custom_formatter(|v, _| Self::size_text(v, lang)),
         );
         *changed |= Self::slider_line(
             ui,
-            "Height",
-            egui::Slider::new(height, 0..=max_h).custom_formatter(|v, _| Self::size_text(v)),
+            c.height,
+            egui::Slider::new(height, 0..=max_h).custom_formatter(|v, _| Self::size_text(v, lang)),
         );
         ui.horizontal(|ui| {
             ui.add_space(SLIDER_LABEL_WIDTH);
-            if ui.small_button("Match notch").clicked() {
+            if ui.small_button(c.match_notch).clicked() {
                 *width = 0;
                 *height = 0;
                 *changed = true;
@@ -1515,9 +1634,9 @@ impl SettingsApp {
         });
     }
 
-    pub(super) fn size_text(value: f64) -> String {
+    pub(super) fn size_text(value: f64, lang: Language) -> String {
         if value <= 0.0 {
-            "auto".to_string()
+            SettingsChromeStrings::for_lang(lang).auto_value.to_string()
         } else {
             format!("{}", value.round() as i64)
         }
@@ -1598,6 +1717,7 @@ impl eframe::App for SettingsApp {
         }
         let travel = ease_out(self.slide);
         let before = (self.active, self.tabs[self.active]);
+        let lang = cfg_guard.language;
 
         egui::SidePanel::left("nav")
             .exact_width(SIDEBAR_WIDTH)
@@ -1610,9 +1730,9 @@ impl eframe::App for SettingsApp {
                 bottom: 10.0,
             }))
             .show(ctx, |ui| {
-                Self::draw_brand(ui, self.logo.as_ref());
+                Self::draw_brand(ui, self.logo.as_ref(), lang);
                 ui.add_space(10.0);
-                Self::draw_search(ui, &mut self.query, search_id);
+                Self::draw_search(ui, &mut self.query, search_id, lang);
                 ui.add_space(14.0);
 
                 ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
@@ -1643,11 +1763,11 @@ impl eframe::App for SettingsApp {
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 if self.query.trim().is_empty() {
-                                    if let Some(page) = Self::draw_nav(ui, self.active) {
+                                    if let Some(page) = Self::draw_nav(ui, self.active, lang) {
                                         self.active = page;
                                     }
                                 } else if let Some((page, tab)) =
-                                    Self::draw_results(ui, &self.query)
+                                    Self::draw_results(ui, &self.query, lang)
                                 {
                                     self.active = page;
                                     self.tabs[page] = tab;
@@ -1698,7 +1818,7 @@ impl eframe::App for SettingsApp {
 
                 let mut pinned = cfg_guard.settings_window.pinned;
                 let click_through = cfg_guard.notch.click_through;
-                match Self::draw_title_bar(ui, page, &mut pinned, click_through) {
+                match Self::draw_title_bar(ui, page, &mut pinned, click_through, lang) {
                     TitleAction::None => {}
                     TitleAction::ResetControls => {
                         cfg_guard.notch.input.reset_behaviour();
@@ -1729,7 +1849,7 @@ impl eframe::App for SettingsApp {
                 }
 
                 ui.label(
-                    RichText::new(page.blurb)
+                    RichText::new(page.description(lang))
                         .size(11.5)
                         .color(theme::text_secondary()),
                 );
@@ -1737,7 +1857,7 @@ impl eframe::App for SettingsApp {
 
                 if page.tabs.len() > 1 {
                     if let Some(tab) =
-                        Self::draw_tabs(ui, self.active, page.tabs, self.tabs[self.active])
+                        Self::draw_tabs(ui, self.active, page.tabs, self.tabs[self.active], lang)
                     {
                         self.tabs[self.active] = tab;
                     }

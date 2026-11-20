@@ -220,6 +220,7 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
     let mut tray = LinuxTrayIcon::new();
     tray.set_pinned(state.pinned);
     tray.set_click_through(cfg.notch.click_through);
+    tray.set_language(cfg.language);
 
     let config_path = AppConfig::config_path();
     let config_mtime = std::fs::metadata(&config_path)
@@ -815,6 +816,7 @@ impl LinuxAppLoop {
                     poller.update_config(&self.cfg.notch.usage);
                 }
                 self.tray.set_click_through(self.cfg.notch.click_through);
+                self.tray.set_language(self.cfg.language);
                 self.flash_enabled_wake
                     .store(self.cfg.flash.enabled, Ordering::Relaxed);
                 self.state.clamp_active(&self.cfg);

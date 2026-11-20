@@ -82,6 +82,10 @@ mod tests {
         ctx.fonts(|fonts| {
             assert!(fonts.has_glyphs(&FontId::proportional(18.0), "Venu नमस्ते"));
             assert!(fonts.has_glyphs(&FontId::monospace(18.0), "CPU 0.0% नमस्ते"));
+            assert!(
+                fonts.has_glyphs(&FontId::proportional(16.0), "çğıİöşüÇĞÖŞÜ"),
+                "bundled font stack must support all Turkish characters"
+            );
         });
     }
 }

@@ -170,20 +170,39 @@ impl SlideKind {
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            SlideKind::Status => "Status",
-            SlideKind::Clock => "Clock",
-            SlideKind::Marquee => "Moving text",
-            SlideKind::Wallpaper => "Wallpaper",
-            SlideKind::Media => "Now Playing",
-            SlideKind::Notifications => "Notifications",
-            SlideKind::Usage => "Claude Usage",
-            SlideKind::Stats => "Stats",
-            SlideKind::Timer => "Focus Timer",
-            SlideKind::Calendar => "Calendar",
-            SlideKind::Controls => "Quick Toggles",
-            SlideKind::Shelf => "Shelf",
-            SlideKind::Clipboard => "Clipboard",
+        self.label_for(crate::i18n::Language::En)
+    }
+
+    /// Returns the localized slide name for `lang`.
+    pub const fn label_for(self, lang: crate::i18n::Language) -> &'static str {
+        use crate::i18n::Language;
+        match (lang, self) {
+            (Language::En, SlideKind::Status) => "Status",
+            (Language::En, SlideKind::Clock) => "Clock",
+            (Language::En, SlideKind::Marquee) => "Moving text",
+            (Language::En, SlideKind::Wallpaper) => "Wallpaper",
+            (Language::En, SlideKind::Media) => "Now Playing",
+            (Language::En, SlideKind::Notifications) => "Notifications",
+            (Language::En, SlideKind::Usage) => "AI Usage",
+            (Language::En, SlideKind::Stats) => "Stats",
+            (Language::En, SlideKind::Timer) => "Focus Timer",
+            (Language::En, SlideKind::Calendar) => "Calendar",
+            (Language::En, SlideKind::Controls) => "Quick Toggles",
+            (Language::En, SlideKind::Shelf) => "Shelf",
+            (Language::En, SlideKind::Clipboard) => "Clipboard",
+            (Language::Tr, SlideKind::Status) => "Durum",
+            (Language::Tr, SlideKind::Clock) => "Saat",
+            (Language::Tr, SlideKind::Marquee) => "Kayan Yaz\u{0131}",
+            (Language::Tr, SlideKind::Wallpaper) => "Duvar Ka\u{011f}\u{0131}d\u{0131}",
+            (Language::Tr, SlideKind::Media) => "\u{015e}imdi \u{00c7}al\u{0131}yor",
+            (Language::Tr, SlideKind::Notifications) => "Bildirimler",
+            (Language::Tr, SlideKind::Usage) => "AI Kullan\u{0131}m\u{0131}",
+            (Language::Tr, SlideKind::Stats) => "\u{0130}statistikler",
+            (Language::Tr, SlideKind::Timer) => "Odak Zamanlay\u{0131}c\u{0131}",
+            (Language::Tr, SlideKind::Calendar) => "Takvim",
+            (Language::Tr, SlideKind::Controls) => "H\u{0131}zl\u{0131} Anahtarlar",
+            (Language::Tr, SlideKind::Shelf) => "Raf",
+            (Language::Tr, SlideKind::Clipboard) => "Pano",
         }
     }
 }

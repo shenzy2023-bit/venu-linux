@@ -9,6 +9,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 
 use ksni::blocking::TrayMethods;
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
+use venu_core::i18n::{Language, TrayStrings};
 use venu_core::platform::TrayIcon;
 
 const MAX_TRAY_ACTIONS: usize = 64;
@@ -30,6 +31,7 @@ struct VenuTray {
     tooltip: String,
     pinned: bool,
     click_through: bool,
+    language: Language,
     icon: ksni::Icon,
 }
 
@@ -77,21 +79,22 @@ impl ksni::Tray for VenuTray {
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
+        let t = TrayStrings::for_lang(self.language);
         vec![
             StandardItem {
-                label: "Open / Toggle Notch".to_owned(),
+                label: t.open_toggle_notch.to_owned(),
                 activate: Box::new(|this: &mut Self| this.send(TrayAction::OpenNotch)),
                 ..Default::default()
             }
             .into(),
             StandardItem {
-                label: "Open Settings".to_owned(),
+                label: t.open_settings.to_owned(),
                 activate: Box::new(|this: &mut Self| this.send(TrayAction::OpenSettings)),
                 ..Default::default()
             }
             .into(),
             CheckmarkItem {
-                label: "Pin Open".to_owned(),
+                label: t.pin_open.to_owned(),
                 checked: self.pinned,
                 activate: Box::new(|this: &mut Self| {
                     this.pinned = !this.pinned;
@@ -101,7 +104,7 @@ impl ksni::Tray for VenuTray {
             }
             .into(),
             CheckmarkItem {
-                label: "Clicks pass through the notch".to_owned(),
+                label: t.click_through.to_owned(),
                 checked: self.click_through,
                 activate: Box::new(|this: &mut Self| {
                     this.click_through = !this.click_through;
@@ -111,14 +114,14 @@ impl ksni::Tray for VenuTray {
             }
             .into(),
             StandardItem {
-                label: "Reset notch controls".to_owned(),
+                label: t.reset_controls.to_owned(),
                 activate: Box::new(|this: &mut Self| this.send(TrayAction::ResetControls)),
                 ..Default::default()
             }
             .into(),
             MenuItem::Separator,
             StandardItem {
-                label: "Quit".to_owned(),
+                label: t.quit.to_owned(),
                 activate: Box::new(|this: &mut Self| this.send(TrayAction::Quit)),
                 ..Default::default()
             }
@@ -151,13 +154,14 @@ impl LinuxTrayIcon {
     /// test environments), the tray degrades gracefully to a no-op stub.
     pub fn new() -> Self {
         let (tx, rx) = mpsc::sync_channel(MAX_TRAY_ACTIONS);
-        let tooltip = "Venu - Dynamic Notch".to_owned();
+        let tooltip = TrayStrings::for_lang(Language::En).tooltip.to_owned();
         let tray = VenuTray {
             tx,
             visible: true,
             tooltip: tooltip.clone(),
             pinned: false,
             click_through: false,
+            language: Language::En,
             icon: build_ksni_icon(),
         };
         let handle = tray.assume_sni_available(true).spawn().ok();
@@ -169,6 +173,18 @@ impl LinuxTrayIcon {
             tooltip,
             pinned: false,
             click_through: false,
+        }
+    }
+
+    /// Synchronize the tray menu labels and tooltip with the active language.
+    pub fn set_language(&mut self, language: Language) {
+        let tooltip = TrayStrings::for_lang(language).tooltip.to_owned();
+        self.tooltip = tooltip.clone();
+        if let Some(handle) = &self.handle {
+            handle.update(|tray| {
+                tray.language = language;
+                tray.tooltip = tooltip;
+            });
         }
     }
 

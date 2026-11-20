@@ -56,6 +56,9 @@ pub struct AppConfig {
     /// refreshed against this flag on every launch.
     #[serde(default)]
     pub launch_on_startup: bool,
+    /// Interface language (`"en"` or `"tr"`).
+    #[serde(default)]
+    pub language: crate::i18n::Language,
 }
 
 fn default_phrase_spacing() -> u32 {
@@ -84,6 +87,7 @@ impl Default for AppConfig {
             flash: FlashConfig::default(),
             settings_window: SettingsWindowConfig::default(),
             launch_on_startup: false,
+            language: crate::i18n::Language::En,
         }
     }
 }
@@ -508,5 +512,22 @@ mod tests {
         decoded.notch.usage.poll_interval_secs = 99999;
         decoded.notch.clamp();
         assert_eq!(decoded.notch.usage.poll_interval_secs, 3600);
+    }
+
+    #[test]
+    fn language_defaults_to_en_and_round_trips() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        let root = value.as_object_mut().unwrap();
+        assert_eq!(root.remove("language"), Some(serde_json::json!("en")));
+        let decoded: AppConfig = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(decoded.language, crate::i18n::Language::En);
+
+        let mut tr_value = value;
+        tr_value.as_object_mut().unwrap().insert(
+            "language".to_string(),
+            serde_json::Value::String("tr".to_string()),
+        );
+        let tr_cfg: AppConfig = serde_json::from_value(tr_value).unwrap();
+        assert_eq!(tr_cfg.language, crate::i18n::Language::Tr);
     }
 }
