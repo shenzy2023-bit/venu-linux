@@ -55,3 +55,9 @@ This is the first run where the agent drove the running overlay itself rather th
 | N8 | Tray | Exactly one StatusNotifierItem | One `org.kde.StatusNotifierItem-<pid>-1`; the duplicate from the platform bundle is gone | **PASS** |
 
 Blocked in this round: hotkey "Bind…" (opens a portal consent dialog that needs a human), session lock/unlock (needs the user's password), HiDPI (single scale-1 output).
+
+## Idle cost after the fix waves
+
+60 s sample of the running service on the test machine (1920×1080, scale 1, one monitor):
+`pid 540615 · CPU 0.333 % · RSS 91.5 MB · 44 threads` with the notch resting.
+The usage poller runs `codexbar` on its interval, which dominates the average.

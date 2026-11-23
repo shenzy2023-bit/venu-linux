@@ -1,16 +1,21 @@
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use venu_core::config::{AppConfig, BorderEffect, EffectScope, SlideKind};
+use venu_core::config::{
+    AppConfig, BorderEffect, EffectScope, NotchTheme, NotificationGlowStyle, ShelfConfig,
+    SlideKind, StatusItem,
+};
 use venu_core::i18n::Language;
 use venu_core::notch::geom::NotchShape;
-use venu_core::notch::layout::Rect;
+use venu_core::notch::layout::{self, PodKind, Rect};
 use venu_core::notch::menu::{glyph as menu_glyph, Half, MenuCommand, MenuRow, MenuView};
 use venu_core::notch::notify::{self, NotificationLevel, ProviderUsage, RateWindow, UsageStore};
 use venu_core::notch::paint::{
-    Clock, PaintArgs, PaintInputs, Painter, Scene, SegmentDraw, StatsView, ToggleStates,
+    Clock, PaintArgs, PaintInputs, Painter, PodDraw, Scene, SegmentDraw, StatsView, ToggleStates,
 };
 use venu_core::notch::state::NotchState;
+use venu_core::notch::{calendar, shelf, timer};
 use venu_core::platform::{ImageData, MediaSnapshot};
 use venu_platform_linux::renderer::LinuxRenderer;
 
@@ -182,8 +187,15 @@ fn synthetic_album_art() -> ImageData {
     }
 }
 
+/// The notification centre is process-wide: every collapsed face reads
+/// `active_toast` and the Notifications slide reads the item list. The goldens
+/// that touch it take turns, so one test's alert can never leak into another
+/// test's frame.
+static NOTIFY_LOCK: Mutex<()> = Mutex::new(());
+
 #[test]
 fn golden_compact_clock() {
+    let _guard = NOTIFY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (win_w, win_h) = (460u32, 90u32);
     let mut cfg = golden_config();
     cfg.notch.set_deck(vec![SlideKind::Clock], |_| true);
@@ -228,6 +240,7 @@ fn golden_compact_clock() {
 
 #[test]
 fn golden_split_pill() {
+    let _guard = NOTIFY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (win_w, win_h) = (640u32, 96u32);
     let mut cfg = golden_config();
     cfg.notch.set_deck(
@@ -425,6 +438,7 @@ fn golden_toggles_expanded() {
 
 #[test]
 fn golden_notifications_expanded() {
+    let _guard = NOTIFY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (win_w, win_h) = (640u32, 300u32);
     let mut cfg = golden_config();
     cfg.notch.set_deck(vec![SlideKind::Notifications], |_| true);
@@ -498,6 +512,7 @@ fn golden_notifications_expanded() {
 
 #[test]
 fn golden_border_rainbow() {
+    let _guard = NOTIFY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (win_w, win_h) = (460u32, 96u32);
     let mut cfg = golden_config();
     cfg.notch.set_deck(vec![SlideKind::Clock], |_| true);
@@ -546,6 +561,7 @@ fn golden_border_rainbow() {
 
 #[test]
 fn golden_context_menu() {
+    let _guard = NOTIFY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (win_w, win_h) = (520u32, 320u32);
     let mut cfg = golden_config();
     cfg.notch.set_deck(vec![SlideKind::Clock], |_| true);
@@ -901,5 +917,649 @@ fn golden_usage_turkish() {
         "golden_usage_turkish.png",
         Language::Tr,
         fixture_three_providers(false, true),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Slide goldens for the faces the original set did not cover. Same rules as
+// above: hermetic renderer, bundled face, fixed clock, scale 1.
+// ---------------------------------------------------------------------------
+
+const EXPANDED_W: u32 = 640;
+const EXPANDED_H: u32 = 300;
+const COLLAPSED_W: u32 = 460;
+const COLLAPSED_H: u32 = 90;
+
+fn paint_notch(
+    win: (u32, u32),
+    cfg: &AppConfig,
+    state: &NotchState,
+    shape: NotchShape,
+    scene: &Scene,
+    inputs: &PaintInputs<'_>,
+) -> LinuxRenderer {
+    let (win_w, win_h) = win;
+    let mut painter = Painter::new();
+    let mut renderer = LinuxRenderer::new_hermetic();
+    painter.paint(
+        &mut renderer,
+        PaintArgs {
+            width: win_w,
+            height: win_h,
+            scale: 1.0,
+            cfg,
+            state,
+            shape,
+            scene,
+            inputs,
+        },
+    );
+    renderer
+}
+
+fn expanded_cfg(slide: SlideKind) -> AppConfig {
+    let mut cfg = golden_config();
+    cfg.notch.set_deck(vec![slide], |_| true);
+    cfg
+}
+
+fn expanded_state(cfg: &AppConfig) -> NotchState {
+    let mut state = NotchState::new(cfg);
+    state.expand.value = 1.0;
+    state.active = 0;
+    state.carousel.value = 0.0;
+    state
+}
+
+fn collapsed_state(cfg: &AppConfig) -> NotchState {
+    let mut state = NotchState::new(cfg);
+    state.expand.value = 0.0;
+    state.active = 0;
+    state.carousel.value = 0.0;
+    state
+}
+
+fn assert_expanded_golden(renderer: &LinuxRenderer, filename: &str) {
+    save_and_assert_golden(
+        renderer,
+        filename,
+        EXPANDED_W,
+        EXPANDED_H,
+        (EXPANDED_W / 2, 110),
+        (4, 4),
+    );
+}
+
+/// A synthetic landscape, so the Wallpaper golden exercises the upload and
+/// cover-fit path without shipping a photo in the repo.
+fn synthetic_wallpaper() -> ImageData {
+    let (w, h) = (160u32, 90u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x as f32 / w as f32;
+            let fy = y as f32 / h as f32;
+            let sky = 1.0 - fy;
+            let mut r = 26.0 + 118.0 * sky + 38.0 * fx;
+            let mut g = 44.0 + 148.0 * sky;
+            let mut b = 86.0 + 156.0 * sky;
+            let (sx, sy) = (0.72_f32, 0.30_f32);
+            let d = ((fx - sx).powi(2) + ((fy - sy) * 0.6).powi(2)).sqrt();
+            if d < 0.10 {
+                r = 250.0;
+                g = 214.0;
+                b = 150.0;
+            }
+            let hill = 0.68 + 0.06 * (fx * 6.5).sin();
+            if fy > hill {
+                r = 18.0 + 30.0 * (1.0 - fy);
+                g = 34.0 + 40.0 * (1.0 - fy);
+                b = 46.0;
+            }
+            rgba.extend_from_slice(&[
+                r.clamp(0.0, 255.0) as u8,
+                g.clamp(0.0, 255.0) as u8,
+                b.clamp(0.0, 255.0) as u8,
+                255,
+            ]);
+        }
+    }
+    ImageData {
+        width: w,
+        height: h,
+        rgba,
+    }
+}
+
+#[test]
+fn golden_status_expanded() {
+    let mut cfg = expanded_cfg(SlideKind::Status);
+    cfg.status.heading = "TODAY".to_string();
+    cfg.status.focus = "Finish the golden coverage pass".to_string();
+    cfg.status.items = vec![
+        StatusItem::new("Check the shelf icon fallbacks"),
+        StatusItem::new("Review clipboard rows"),
+        StatusItem::new("Compare the theme palettes"),
+    ];
+    let state = expanded_state(&cfg);
+    let shape = expanded_shape(EXPANDED_W as f32);
+    let scene = Scene::default();
+    let inputs = PaintInputs {
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
+
+    let renderer = paint_notch(
+        (EXPANDED_W, EXPANDED_H),
+        &cfg,
+        &state,
+        shape,
+        &scene,
+        &inputs,
+    );
+    assert_expanded_golden(&renderer, "golden_status_expanded.png");
+}
+
+#[test]
+fn golden_stats_expanded() {
+    let cfg = expanded_cfg(SlideKind::Stats);
+    let state = expanded_state(&cfg);
+    let shape = expanded_shape(EXPANDED_W as f32);
+    let scene = Scene::default();
+    let stats = StatsView {
+        cpu_pct: Some(37.0),
+        ram_pct: Some(61.0),
+        gpu_pct: Some(14.0),
+        ram_used: 10u64 * 1024 * 1024 * 1024,
+        ram_total: 16u64 * 1024 * 1024 * 1024,
+        power_value: "92%".to_string(),
+    };
+    let inputs = PaintInputs {
+        stats: Some(&stats),
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
+
+    let renderer = paint_notch(
+        (EXPANDED_W, EXPANDED_H),
+        &cfg,
+        &state,
+        shape,
+        &scene,
+        &inputs,
+    );
+    assert_expanded_golden(&renderer, "golden_stats_expanded.png");
+}
+
+/// The focus timer lives in process-wide state, so the timer and pod goldens
+/// take turns rather than toggling it under each other.
+static TIMER_LOCK: Mutex<()> = Mutex::new(());
+
+#[test]
+fn golden_timer_expanded() {
+    let _guard = TIMER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut cfg = expanded_cfg(SlideKind::Timer);
+    // A 13-minute focus round started at paint time: the clock reads "13:00",
+    // which the public timer API keeps stable, unlike the "12:34" mid-round.
+    cfg.notch.timer.focus_mins = 13;
+    let state = expanded_state(&cfg);
+    let shape = expanded_shape(EXPANDED_W as f32);
+    let scene = Scene::default();
+    let inputs = PaintInputs {
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
+
+    timer::reset();
+    timer::toggle(&cfg.notch.timer);
+    let renderer = paint_notch(
+        (EXPANDED_W, EXPANDED_H),
+        &cfg,
+        &state,
+        shape,
+        &scene,
+        &inputs,
+    );
+    timer::reset();
+
+    assert_expanded_golden(&renderer, "golden_timer_expanded.png");
+}
+
+/// The calendar store is filled by a background fetch thread; the fixture is a
+/// generated .ics whose events are anchored to the local day, so the rendered
+/// relative text stays "NOW · 6 D LEFT" / "TMRW" for the whole day.
+static CALENDAR_LOCK: Mutex<()> = Mutex::new(());
+
+fn with_calendar_fixture(f: impl FnOnce()) {
+    let _guard = CALENDAR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let ymd = |days: i64| {
+        let (y, m, d) = calendar::civil_from_days(days);
+        format!("{y:04}{m:02}{d:02}")
+    };
+    let today = calendar::now_local().div_euclid(1440);
+    let ics = format!(
+        "BEGIN:VCALENDAR\n\
+         VERSION:2.0\n\
+         PRODID:-//Venu//golden//EN\n\
+         BEGIN:VEVENT\n\
+         UID:golden-sprint\n\
+         DTSTART;VALUE=DATE:{}\n\
+         DTEND;VALUE=DATE:{}\n\
+         SUMMARY:Design sprint\n\
+         END:VEVENT\n\
+         BEGIN:VEVENT\n\
+         UID:golden-review\n\
+         DTSTART;VALUE=DATE:{}\n\
+         DTEND;VALUE=DATE:{}\n\
+         SUMMARY:Design review\n\
+         LOCATION:Studio 4\n\
+         END:VEVENT\n\
+         END:VCALENDAR\n",
+        ymd(today),
+        ymd(today + 7),
+        ymd(today + 1),
+        ymd(today + 2),
+    );
+    let path =
+        std::env::temp_dir().join(format!("venu-golden-calendar-{}.ics", std::process::id()));
+    std::fs::write(&path, ics).expect("write calendar fixture");
+    let source = path.to_string_lossy().into_owned();
+    calendar::configure(&source, 5);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while calendar::upcoming(calendar::now_local(), 5).len() < 2 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        calendar::upcoming(calendar::now_local(), 5).len() >= 2,
+        "calendar fetcher never published the golden fixture"
+    );
+
+    f();
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn golden_calendar_expanded() {
+    let cfg = expanded_cfg(SlideKind::Calendar);
+    let state = expanded_state(&cfg);
+    let shape = expanded_shape(EXPANDED_W as f32);
+    let scene = Scene::default();
+    let inputs = PaintInputs {
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
+
+    with_calendar_fixture(|| {
+        let renderer = paint_notch(
+            (EXPANDED_W, EXPANDED_H),
+            &cfg,
+            &state,
+            shape,
+            &scene,
+            &inputs,
+        );
+        assert_expanded_golden(&renderer, "golden_calendar_expanded.png");
+    });
+}
+
+#[test]
+fn golden_wallpaper_expanded() {
+    let mut cfg = expanded_cfg(SlideKind::Wallpaper);
+    cfg.wallpaper.path = "golden://synthetic-wallpaper".to_string();
+    cfg.wallpaper.caption = "Above the treeline".to_string();
+    let state = expanded_state(&cfg);
+    let shape = expanded_shape(EXPANDED_W as f32);
+    let scene = Scene::default();
+    let wallpaper = synthetic_wallpaper();
+    let inputs = PaintInputs {
+        wallpaper: Some((cfg.wallpaper.path.as_str(), &wallpaper)),
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
+
+    let renderer = paint_notch(
+        (EXPANDED_W, EXPANDED_H),
+        &cfg,
+        &state,
+        shape,
+        &scene,
+        &inputs,
+    );
+    assert_expanded_golden(&renderer, "golden_wallpaper_expanded.png");
+}
+
+/// Three real files in a temp folder, listed by the shelf's own worker thread.
+/// The tiles fall back to Venu's vector glyphs because no icon backend is
+/// registered in tests, which is exactly what this golden is for.
+const SHELF_FILES: [&str; 3] = ["Release notes.md", "Budget.csv", "Launch checklist.txt"];
+
+fn with_shelf_fixture(f: impl FnOnce()) {
+    let dir = std::env::temp_dir().join(format!("venu-golden-shelf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create shelf fixture folder");
+    let items: Vec<String> = SHELF_FILES
+        .iter()
+        .map(|name| {
+            let path = dir.join(name);
+            std::fs::write(&path, b"golden").expect("write shelf fixture file");
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    let cfg = ShelfConfig {
+        items,
+        folder: String::new(),
+        folder_count: 0,
+    };
+
+    shelf::sync(&cfg, true, true);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while shelf::snapshot().pinned.len() != SHELF_FILES.len() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        shelf::snapshot().pinned.len(),
+        SHELF_FILES.len(),
+        "shelf worker never published the golden fixture"
+    );
+    assert!(
+        shelf::snapshot().pinned.iter().all(|entry| entry.exists),
+        "shelf fixture files must exist so the tiles render at full opacity"
+    );
+
+    f();
+
+    shelf::sync(&cfg, false, false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn golden_shelf_expanded() {
+    let cfg = expanded_cfg(SlideKind::Shelf);
+    let state = expanded_state(&cfg);
+    let shape = expanded_shape(EXPANDED_W as f32);
+    let scene = Scene::default();
+    let inputs = PaintInputs {
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
+
+    with_shelf_fixture(|| {
+        let renderer = paint_notch(
+            (EXPANDED_W, EXPANDED_H),
+            &cfg,
+            &state,
+            shape,
+            &scene,
+            &inputs,
+        );
+        assert_expanded_golden(&renderer, "golden_shelf_expanded.png");
+    });
+}
+
+#[test]
+fn golden_clipboard_expanded() {
+    let mut cfg = expanded_cfg(SlideKind::Clipboard);
+    cfg.notch.clipboard.enabled = true;
+    cfg.notch.clipboard.max_items = 15;
+    let state = expanded_state(&cfg);
+    let shape = expanded_shape(EXPANDED_W as f32);
+    let scene = Scene::default();
+    let history: Vec<String> = vec![
+        "git push origin main --force-with-lease".to_string(),
+        "cargo clippy --all-targets -- -D warnings".to_string(),
+        "docs/port/parity-ledger.md".to_string(),
+    ];
+    let inputs = PaintInputs {
+        clipboard_latest: history.first().map(String::as_str),
+        clipboard_history: &history,
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
+
+    let renderer = paint_notch(
+        (EXPANDED_W, EXPANDED_H),
+        &cfg,
+        &state,
+        shape,
+        &scene,
+        &inputs,
+    );
+    assert_expanded_golden(&renderer, "golden_clipboard_expanded.png");
+}
+
+#[test]
+fn golden_marquee_expanded() {
+    let mut cfg = expanded_cfg(SlideKind::Marquee);
+    cfg.text = "STAY FOCUSED \u{2022} SHIP THE PATCH \u{2022} DRINK WATER".to_string();
+    cfg.phrase_spacing = 6;
+    let mut state = expanded_state(&cfg);
+    state.marquee_offset = 36.0;
+    let shape = expanded_shape(EXPANDED_W as f32);
+    let scene = Scene::default();
+    let inputs = PaintInputs {
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
+
+    let renderer = paint_notch(
+        (EXPANDED_W, EXPANDED_H),
+        &cfg,
+        &state,
+        shape,
+        &scene,
+        &inputs,
+    );
+    assert_expanded_golden(&renderer, "golden_marquee_expanded.png");
+}
+
+#[test]
+fn golden_pods() {
+    let _guard = NOTIFY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _timer = TIMER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut cfg = golden_config();
+    cfg.notch.set_deck(vec![SlideKind::Clock], |_| true);
+    cfg.notch.timer.focus_mins = 13;
+    cfg.notch.pods.enabled = true;
+    cfg.notch.pods.max = 2;
+
+    let mut state = collapsed_state(&cfg);
+    // A fixed meter reading keeps the media pod's wave out of the audio thread.
+    state.wave = [0.34, 0.61, 0.88];
+
+    let shape = collapsed_shape(COLLAPSED_W as f32);
+    let shoulder = layout::pod_shoulder(shape.flare);
+    let pod_side = |index: usize, kind: PodKind| {
+        let (left, right) = layout::pod_span(
+            index,
+            1.0,
+            shape.left,
+            shape.right,
+            shape.flare,
+            kind.width(),
+            shoulder,
+        );
+        NotchShape {
+            left,
+            top: shape.top,
+            right,
+            bottom: shape.bottom,
+            radius_top: 0.0,
+            radius_bottom: 12.0,
+            flare: shoulder,
+        }
+    };
+    let scene = Scene {
+        segments: [None, None],
+        pods: [
+            Some(PodDraw {
+                kind: PodKind::Media,
+                shape: pod_side(0, PodKind::Media),
+                alpha: 1.0,
+            }),
+            Some(PodDraw {
+                kind: PodKind::Timer,
+                shape: pod_side(1, PodKind::Timer),
+                alpha: 1.0,
+            }),
+        ],
+    };
+    let media = MediaSnapshot {
+        title: "Resonance".to_string(),
+        artist: "HOME".to_string(),
+        album: "Odyssey".to_string(),
+        is_playing: true,
+        has_session: true,
+        position_secs: 112,
+        duration_secs: 212,
+    };
+    let art = synthetic_album_art();
+    let inputs = PaintInputs {
+        media: Some(&media),
+        media_art: Some((42, &art)),
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
+
+    timer::reset();
+    timer::toggle(&cfg.notch.timer);
+    let renderer = paint_notch(
+        (COLLAPSED_W, COLLAPSED_H),
+        &cfg,
+        &state,
+        shape,
+        &scene,
+        &inputs,
+    );
+    timer::reset();
+
+    save_and_assert_golden(
+        &renderer,
+        "golden_pods.png",
+        COLLAPSED_W,
+        COLLAPSED_H,
+        (COLLAPSED_W / 2, 16),
+        (4, 4),
+    );
+}
+
+fn render_clock_theme_golden(filename: &str, theme: NotchTheme) {
+    let mut cfg = expanded_cfg(SlideKind::Clock);
+    cfg.notch.theme = theme;
+    // Switching theme also swaps the panel colour, the way Settings does.
+    cfg.notch.surface = theme.default_surface();
+    let state = expanded_state(&cfg);
+    let shape = expanded_shape(EXPANDED_W as f32);
+    let scene = Scene::default();
+    let inputs = PaintInputs {
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
+
+    let renderer = paint_notch(
+        (EXPANDED_W, EXPANDED_H),
+        &cfg,
+        &state,
+        shape,
+        &scene,
+        &inputs,
+    );
+    assert_expanded_golden(&renderer, filename);
+}
+
+#[test]
+fn golden_theme_light() {
+    render_clock_theme_golden("golden_theme_light.png", NotchTheme::Light);
+}
+
+#[test]
+fn golden_theme_frosted() {
+    render_clock_theme_golden("golden_theme_frosted.png", NotchTheme::Frosted);
+}
+
+#[test]
+fn golden_clock_expanded() {
+    let cfg = expanded_cfg(SlideKind::Clock);
+    let state = expanded_state(&cfg);
+    let shape = expanded_shape(EXPANDED_W as f32);
+    let scene = Scene::default();
+    let inputs = PaintInputs {
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
+
+    let renderer = paint_notch(
+        (EXPANDED_W, EXPANDED_H),
+        &cfg,
+        &state,
+        shape,
+        &scene,
+        &inputs,
+    );
+    assert_expanded_golden(&renderer, "golden_clock_expanded.png");
+}
+
+#[test]
+fn golden_toast_glow() {
+    // The notification store is process-wide, so this test takes the same
+    // lock as the other notification-sensitive goldens and dismisses its
+    // alert before comparing.
+    let _guard = NOTIFY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let mut cfg = golden_config();
+    cfg.notch.set_deck(vec![SlideKind::Clock], |_| true);
+    cfg.notch.notifications.glow_style = NotificationGlowStyle::NeonGlow;
+    let mut state = collapsed_state(&cfg);
+    state.toast_progress.value = 1.0;
+    state.elapsed = 0.0;
+    let shape = collapsed_shape(COLLAPSED_W as f32);
+    let scene = Scene::default();
+    let inputs = PaintInputs {
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
+
+    {
+        let store = notify::global_store();
+        let mut center = store.write();
+        center.active_toast = None;
+        center.push_with_time(
+            (
+                "Terminal",
+                "Build finished",
+                "cargo build --release in 18.4s",
+            ),
+            NotificationLevel::Success,
+            6.0,
+            &[],
+            (1_763_638_200, "02:30 PM".to_string()),
+        );
+        assert!(
+            center.active_toast.is_some(),
+            "golden_toast_glow: the fixture notification did not raise a toast"
+        );
+    }
+
+    let renderer = paint_notch(
+        (COLLAPSED_W, COLLAPSED_H),
+        &cfg,
+        &state,
+        shape,
+        &scene,
+        &inputs,
+    );
+    notify::global_store().write().dismiss_toast();
+
+    save_and_assert_golden(
+        &renderer,
+        "golden_toast_glow.png",
+        COLLAPSED_W,
+        COLLAPSED_H,
+        (COLLAPSED_W / 2, 16),
+        (4, 4),
     );
 }

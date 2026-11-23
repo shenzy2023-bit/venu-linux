@@ -30,6 +30,7 @@ All notable changes to the Linux port of Venu are documented in this file.
 - Font tracking (letter spacing) and the ExtraBold weight are back: `TextStyle.tracking` is honoured by the renderer, `TRACK_LABEL` is used again on the uppercase captions, and 23 upstream ExtraBold headings render at 800.
 - Calendar pod visibility is cached and refreshed by the slow poll instead of sorting events on the paint thread; the session-lock watcher pauses stats/toggles/usage probes while the screen is locked.
 - Webhook settings show the token state (masked), a copy button and a working authenticated `curl` example; the server now starts even when notch notifications are off, so `/activity` and `/usage` keep working.
+- Golden coverage grew from 13 to 26 states: every slide, the split pill, satellite pods, a toast with glow, the Light/Frosted themes, the expanded clock, flash and edge marquee.
 - `docs/port/live-qa.md`: the first live Plasma 6 Wayland session driven end-to-end by the agent (hover, wheel, right-click menu, notifications, toast click, pill transport, slide persistence).
 
 ## [v0.6.1-linux.1] - 2026-11-20
