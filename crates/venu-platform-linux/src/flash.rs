@@ -6,9 +6,10 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cosmic_text::{Buffer, SwashContent};
+use cosmic_text::SwashContent;
 use smithay_client_toolkit::{
-    compositor::{CompositorState, FrameCallbackData},
+    compositor::{CompositorState, FrameCallbackData, SurfaceData},
+    output::OutputData,
     shell::{
         wlr_layer::{
             Anchor, KeyboardInteractivity, Layer, LayerShell, LayerSurface, LayerSurfaceConfigure,
@@ -22,7 +23,7 @@ use tiny_skia::{
 };
 use wayland_client::{
     protocol::{wl_output, wl_shm, wl_surface},
-    QueueHandle,
+    Proxy, QueueHandle,
 };
 
 use venu_core::config::{FlashBackground, FlashConfig, FlashContent, FlashLayout};
@@ -40,6 +41,74 @@ pub const BG_RADIUS: f32 = 28.0;
 
 /// Gap between the text and the image when a flash carries both.
 pub const BLOCK_GAP: f32 = 32.0;
+
+/// Highest buffer scale either overlay will allocate a buffer for.
+pub(crate) const MAX_RENDER_SCALE: f32 = 4.0;
+
+/// Resolve a compositor-supplied scale factor into the scale the overlays
+/// render at.
+///
+/// The factor is untrusted input: unusable values fall back to 1x, and a huge
+/// one is capped instead of allocating an enormous shm buffer.
+pub(crate) fn render_scale(raw: f32) -> f32 {
+    if !raw.is_finite() || raw < 1.0 {
+        return 1.0;
+    }
+    raw.min(MAX_RENDER_SCALE)
+}
+
+/// Buffer size in physical pixels for a logical size rendered at `scale`.
+///
+/// Layout stays in logical pixels; only the buffer (and the glyph rasteriser,
+/// through `begin_frame`'s scale) is scaled. A 2x output therefore gets a 2x
+/// buffer drawn natively instead of a 1x buffer the compositor has to upscale.
+pub(crate) fn buffer_size(logical: u32, scale: f32) -> u32 {
+    let physical = (logical as f64 * render_scale(scale) as f64).round();
+    if physical < 1.0 {
+        1
+    } else {
+        physical.min(u32::MAX as f64) as u32
+    }
+}
+
+/// The integral `wl_surface.set_buffer_scale` value for `scale`.
+///
+/// The protocol request only takes integers, and it has to agree with the
+/// ratio between the buffer and the logical size the compositor is told, so a
+/// fractional factor is rounded to the ratio [`buffer_size`] allocated.
+pub(crate) fn buffer_scale(scale: f32) -> i32 {
+    render_scale(scale).round().max(1.0) as i32
+}
+
+/// Scale factor of the output a surface is bound to.
+fn output_scale(output: &wl_output::WlOutput) -> f32 {
+    output
+        .data::<OutputData>()
+        .map_or(1.0, |data| render_scale(data.scale_factor() as f32))
+}
+
+/// Scale factor the surface itself reports: `wl_surface.preferred_buffer_scale`
+/// on protocol version 6, the output it entered on older versions.
+fn surface_scale(surface: &wl_surface::WlSurface) -> f32 {
+    surface
+        .data::<SurfaceData<()>>()
+        .map_or(1.0, |data| render_scale(data.scale_factor() as f32))
+}
+
+/// Scale to render a surface at.
+///
+/// The bound output wins, because that is the scale the compositor will map the
+/// buffer onto; the surface's own factor is the fallback for the window between
+/// the first commit and the output enter event.
+pub(crate) fn resolve_scale(
+    output: Option<&wl_output::WlOutput>,
+    surface: &wl_surface::WlSurface,
+) -> f32 {
+    match output {
+        Some(output) => output_scale(output),
+        None => surface_scale(surface),
+    }
+}
 
 /// In-process immediate preview trigger shared across GUI and overlay loop.
 pub static FLASH_PREVIEW_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -172,7 +241,16 @@ impl FlashRenderer {
         &self.renderer
     }
 
-    pub fn render(&mut self, cfg: &FlashConfig, state: &FlashFrameState, width: u32, height: u32) {
+    /// Render a frame whose layout is `width x height` logical pixels at
+    /// `scale` (so the buffer is `width * scale` physical pixels).
+    pub fn render(
+        &mut self,
+        cfg: &FlashConfig,
+        state: &FlashFrameState,
+        width: u32,
+        height: u32,
+        scale: f32,
+    ) {
         render_flash_frame_inner(
             &mut self.renderer,
             Some(&mut self.images),
@@ -180,12 +258,14 @@ impl FlashRenderer {
             state,
             width,
             height,
+            scale,
         );
     }
 }
 
 /// Render a single FlashScreen frame into `renderer`'s framebuffer at
-/// `(width, height)`. Suitable for both live rendering and offscreen tests.
+/// `(width, height)` logical pixels and 1x scale. Suitable for both offscreen
+/// tests and scale-1 outputs.
 pub fn render_flash_frame(
     renderer: &mut LinuxRenderer,
     cfg: &FlashConfig,
@@ -193,14 +273,31 @@ pub fn render_flash_frame(
     width: u32,
     height: u32,
 ) {
-    render_flash_frame_inner(renderer, None, cfg, state, width, height);
+    render_flash_frame_inner(renderer, None, cfg, state, width, height, 1.0);
+}
+
+/// Render a single HiDPI FlashScreen frame: layout stays in `width x height`
+/// logical pixels while the buffer and the glyphs are rasterised at `scale`.
+pub fn render_flash_frame_scaled(
+    renderer: &mut LinuxRenderer,
+    cfg: &FlashConfig,
+    state: &FlashFrameState,
+    width: u32,
+    height: u32,
+    scale: f32,
+) {
+    render_flash_frame_inner(renderer, None, cfg, state, width, height, scale);
 }
 
 struct TextPart {
-    buffer: Buffer,
+    text: String,
+    style: TextStyle,
     box_w: f32,
     w: f32,
     h: f32,
+    /// The shaped text contains colour glyphs (emoji), whose own palette the
+    /// mask pass has to keep instead of tinting the coverage.
+    colour_glyphs: bool,
 }
 
 enum ImageSource {
@@ -221,8 +318,10 @@ fn render_flash_frame_inner(
     state: &FlashFrameState,
     width: u32,
     height: u32,
+    scale: f32,
 ) {
-    renderer.begin_frame(width, height, 1.0);
+    let scale = render_scale(scale);
+    renderer.begin_frame(buffer_size(width, scale), buffer_size(height, scale), scale);
     renderer.clear([0.0, 0.0, 0.0, 0.0]);
 
     if width == 0 || height == 0 {
@@ -292,8 +391,8 @@ fn render_flash_frame_inner(
         return;
     }
 
-    let card_w = (block_w + pad * 2.0).ceil().max(1.0) as u32;
-    let card_h = (block_h + pad * 2.0).ceil().max(1.0) as u32;
+    let card_w = buffer_size((block_w + pad * 2.0).ceil().max(1.0) as u32, scale);
+    let card_h = buffer_size((block_h + pad * 2.0).ceil().max(1.0) as u32, scale);
     let Some(mut card) = Pixmap::new(card_w, card_h) else {
         renderer.end_frame();
         return;
@@ -302,18 +401,18 @@ fn render_flash_frame_inner(
     let card_cx = card_w as f32 * 0.5;
     let card_cy = card_h as f32 * 0.5;
 
-    paint_background(&mut card, cfg, card_w as f32, card_h as f32);
+    paint_background(&mut card, cfg, card_w as f32, card_h as f32, scale);
 
     if let Some(ip) = &image_part {
-        let dst_x = card_cx + image_c.0 - ip.w * 0.5;
-        let dst_y = card_cy + image_c.1 - ip.h * 0.5;
+        let dst_x = card_cx + (image_c.0 - ip.w * 0.5) * scale;
+        let dst_y = card_cy + (image_c.1 - ip.h * 0.5) * scale;
         let img_pixmap = match &ip.source {
             ImageSource::Cached(id) => renderer.get_image(*id),
             ImageSource::Transient(p) => Some(p),
         };
         if let Some(src) = img_pixmap {
-            let sx = ip.w / src.width() as f32;
-            let sy = ip.h / src.height() as f32;
+            let sx = ip.w * scale / src.width() as f32;
+            let sy = ip.h * scale / src.height() as f32;
             let xform = Transform::from_scale(sx, sy).post_translate(dst_x, dst_y);
             let paint = PixmapPaint {
                 opacity: 1.0,
@@ -331,13 +430,17 @@ fn render_flash_frame_inner(
             cfg,
             state,
             tp,
-            (card_cx + text_c.0, card_cy + text_c.1),
+            (card_cx + text_c.0 * scale, card_cy + text_c.1 * scale),
+            scale,
         );
     }
 
     let xform = Transform::from_translate(-card_cx, -card_cy)
         .post_scale(params.scale, params.scale)
-        .post_translate(width as f32 * 0.5 + params.offset_x, height as f32 * 0.5);
+        .post_translate(
+            width as f32 * 0.5 * scale + params.offset_x * scale,
+            height as f32 * 0.5 * scale,
+        );
     let paint = PixmapPaint {
         opacity: params.alpha.clamp(0.0, 1.0),
         blend_mode: BlendMode::SourceOver,
@@ -377,25 +480,32 @@ fn build_text_part(
         wrap: true,
     };
 
-    let buffer = renderer.shape_text_buffer(text, &style, box_w);
-    let mut max_line_w = 0.0f32;
-    let mut line_count = 0usize;
-    for run in buffer.layout_runs() {
-        max_line_w = max_line_w.max(run.line_w);
-        line_count += 1;
-    }
-    if line_count == 0 {
+    let size = renderer.measure_text(text, &style, box_w);
+    if size.height <= 0.0 {
         return None;
     }
-    let line_height = buffer.metrics().line_height;
-    let h = (line_count as f32 * line_height).max(1.0);
-    let w = max_line_w.max(1.0);
+
+    // Styled text can still contain colour glyphs, which carry their own
+    // palette; ask the renderer's font cache so the mask pass knows whether to
+    // tint coverage or keep it.
+    let buffer = renderer.shape_text_buffer(text, &style, box_w);
+    let (font_system, swash_cache) = renderer.font_system_and_cache();
+    let colour_glyphs = buffer.layout_runs().any(|run| {
+        run.glyphs.iter().any(|glyph| {
+            swash_cache
+                .get_image(font_system, glyph.physical((0.0, 0.0), 1.0).cache_key)
+                .as_ref()
+                .is_some_and(|image| image.content == SwashContent::Color)
+        })
+    });
 
     Some(TextPart {
-        buffer,
+        text: text.to_string(),
+        style,
         box_w,
-        w,
-        h,
+        w: size.width.max(1.0),
+        h: size.height.max(1.0),
+        colour_glyphs,
     })
 }
 
@@ -453,14 +563,14 @@ fn build_image_part(
     })
 }
 
-fn paint_background(card: &mut Pixmap, cfg: &FlashConfig, card_w: f32, card_h: f32) {
+fn paint_background(card: &mut Pixmap, cfg: &FlashConfig, card_w: f32, card_h: f32, scale: f32) {
     let strength = cfg.bg_strength.clamp(0.0, 1.0);
     if strength <= 0.02 || cfg.bg_kind == FlashBackground::Transparent {
         return;
     }
 
     let rect = Rect::new(0.0, 0.0, card_w, card_h);
-    let Some(path) = rounded_rect_path(rect, BG_RADIUS) else {
+    let Some(path) = rounded_rect_path(rect, BG_RADIUS * scale) else {
         return;
     };
 
@@ -494,8 +604,14 @@ fn paint_background(card: &mut Pixmap, cfg: &FlashConfig, card_w: f32, card_h: f
     );
 
     if cfg.bg_kind == FlashBackground::Frosted {
-        let inset = Rect::new(0.5, 0.5, (card_w - 0.5).max(0.5), (card_h - 0.5).max(0.5));
-        if let Some(stroke_path) = rounded_rect_path(inset, (BG_RADIUS - 0.5).max(0.0)) {
+        let inset_px = 0.5 * scale;
+        let inset = Rect::new(
+            inset_px,
+            inset_px,
+            (card_w - inset_px).max(inset_px),
+            (card_h - inset_px).max(inset_px),
+        );
+        if let Some(stroke_path) = rounded_rect_path(inset, ((BG_RADIUS - 0.5) * scale).max(0.0)) {
             let mut stroke_paint = Paint {
                 anti_alias: true,
                 ..Paint::default()
@@ -505,7 +621,7 @@ fn paint_background(card: &mut Pixmap, cfg: &FlashConfig, card_w: f32, card_h: f
                     .unwrap_or(Color::TRANSPARENT),
             );
             let stroke = Stroke {
-                width: 1.0,
+                width: scale,
                 ..Stroke::default()
             };
             card.stroke_path(
@@ -541,6 +657,14 @@ fn sample_text_gradient(colors: &[[f32; 4]], turn: u32, t: f32) -> [f32; 4] {
     ]
 }
 
+/// Paint the flash text into `card`, which is already in buffer pixels.
+///
+/// The glyphs are rasterised by [`LinuxRenderer::draw_text`] through the same
+/// renderer that owns the font stack, so the flash shares the notch's shaping,
+/// hinting and HiDPI handling instead of keeping a second glyph loop. The
+/// coverage mask it leaves behind is then tinted here, because the flash adds a
+/// per-pixel gradient and a shine band that a single `draw_text` colour cannot
+/// express.
 fn paint_text(
     renderer: &mut LinuxRenderer,
     card: &mut Pixmap,
@@ -548,112 +672,98 @@ fn paint_text(
     state: &FlashFrameState,
     tp: &TextPart,
     center: (f32, f32),
+    scale: f32,
 ) {
-    let origin_x = center.0 - tp.box_w * 0.5;
-    let origin_y = center.1 - tp.h * 0.5;
-    let text_left = center.0 - tp.w * 0.5;
-    let fb_w = card.width() as i32;
-    let fb_h = card.height() as i32;
+    let card_w = card.width();
+    let card_h = card.height();
+    let Some(mask) = Pixmap::new(card_w, card_h) else {
+        return;
+    };
+
+    // Lend the renderer the card-sized mask while the glyph mask is drawn, then
+    // hand the framebuffer back untouched. `begin_frame` is what sets the
+    // renderer's scale, and it was already called for this frame with `scale`,
+    // so glyphs here rasterise at the output's resolution.
+    let framebuffer = std::mem::replace(renderer.pixmap_mut(), mask);
+    renderer.clear([0.0, 0.0, 0.0, 0.0]);
+    // `draw_text` takes the layout rect in logical pixels and scales it itself.
+    let rect_left = center.0 / scale - tp.box_w * 0.5;
+    let rect_top = center.1 / scale - tp.h * 0.5;
+    let rect = Rect::new(rect_left, rect_top, rect_left + tp.box_w, rect_top + tp.h);
+    renderer.draw_text(&tp.text, &tp.style, rect, [1.0, 1.0, 1.0, 1.0]);
+    let mask = std::mem::replace(renderer.pixmap_mut(), framebuffer);
+
+    let text_left = center.0 - tp.w * scale * 0.5;
+    let text_w = (tp.w * scale).max(1.0);
 
     let use_gradient = cfg.gradient_text && cfg.text_colors.len() >= 2;
     let solid = cfg.color_for_turn(state.turn);
 
     // Shine parameters matching Windows `paint_shine`.
     let shine_u = ((state.elapsed - cfg.safe_anim_secs()) / cfg.safe_shine_secs()).clamp(0.0, 1.0);
-    let band_w = (tp.w * 0.25).clamp(40.0, 300.0);
-    let shine_cx = text_left - band_w + shine_u * (tp.w + band_w * 2.0);
-    let tilt = tp.h * 0.4;
+    let band_w = (tp.w * 0.25).clamp(40.0, 300.0) * scale;
+    let shine_cx = text_left - band_w + shine_u * (text_w + band_w * 2.0);
+    let tilt = tp.h * scale * 0.4;
     let shine_sx = shine_cx - band_w * 0.5;
     let shine_sy = center.1 - tilt;
     let shine_dx = band_w;
     let shine_dy = 2.0 * tilt;
     let shine_len2 = (shine_dx * shine_dx + shine_dy * shine_dy).max(1.0);
 
-    let (font_system, swash_cache) = renderer.font_system_and_cache();
+    let stride = card_w as usize;
+    let mask_data = mask.data();
+    let card_data = card.data_mut();
 
-    for run in tp.buffer.layout_runs() {
-        for glyph in run.glyphs.iter() {
-            let physical = glyph.physical((origin_x, origin_y), 1.0);
-            let Some(image) = swash_cache.get_image(font_system, physical.cache_key) else {
+    for py in 0..card_h as usize {
+        for px in 0..card_w as usize {
+            let pidx = (py * stride + px) * 4;
+            let alpha = mask_data[pidx + 3];
+            if alpha == 0 {
                 continue;
+            }
+            let cov = alpha as f32 / 255.0;
+
+            let (cr, cg, cb, ca) = if tp.colour_glyphs {
+                // The mask holds the glyph's own colour premultiplied by its
+                // coverage, so un-premultiply it instead of tinting.
+                let scale_inv = 1.0 / cov;
+                (
+                    (mask_data[pidx] as f32 * scale_inv).round().min(255.0) as u8,
+                    (mask_data[pidx + 1] as f32 * scale_inv).round().min(255.0) as u8,
+                    (mask_data[pidx + 2] as f32 * scale_inv).round().min(255.0) as u8,
+                    1.0,
+                )
+            } else {
+                let color = if use_gradient {
+                    sample_text_gradient(
+                        &cfg.text_colors,
+                        state.turn,
+                        (px as f32 - text_left) / text_w,
+                    )
+                } else {
+                    solid
+                };
+                (
+                    (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    color[3].clamp(0.0, 1.0),
+                )
             };
 
-            let gx = physical.x + image.placement.left;
-            let gy = physical.y + run.line_y.round() as i32 - image.placement.top;
-            let gw = image.placement.width as i32;
-            let gh = image.placement.height as i32;
+            let a = cov * ca;
+            if a > 0.0 {
+                blend_premul(&mut card_data[pidx..pidx + 4], cr, cg, cb, a);
+            }
 
-            for iy in 0..gh {
-                let py = gy + iy;
-                if py < 0 || py >= fb_h {
-                    continue;
-                }
-                for ix in 0..gw {
-                    let px = gx + ix;
-                    if px < 0 || px >= fb_w {
-                        continue;
-                    }
-
-                    let pidx = ((py as usize) * (fb_w as usize) + (px as usize)) * 4;
-                    let gidx = (iy as usize) * (gw as usize) + (ix as usize);
-
-                    let color = if use_gradient {
-                        let t = (px as f32 - text_left) / tp.w.max(1.0);
-                        sample_text_gradient(&cfg.text_colors, state.turn, t)
-                    } else {
-                        solid
-                    };
-                    let cr = (color[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let cg = (color[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let cb = (color[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-                    let ca = color[3].clamp(0.0, 1.0);
-
-                    let cov = match image.content {
-                        SwashContent::Mask => image.data[gidx] as f32 / 255.0,
-                        SwashContent::SubpixelMask => {
-                            let sidx = gidx * 3;
-                            (image.data[sidx] as u16
-                                + image.data[sidx + 1] as u16
-                                + image.data[sidx + 2] as u16) as f32
-                                / (3.0 * 255.0)
-                        }
-                        SwashContent::Color => {
-                            let sidx = gidx * 4;
-                            let sr = image.data[sidx];
-                            let sg = image.data[sidx + 1];
-                            let sb = image.data[sidx + 2];
-                            let sa = (image.data[sidx + 3] as f32 / 255.0) * ca;
-                            if sa > 0.0 {
-                                blend_premul(&mut card.data_mut()[pidx..pidx + 4], sr, sg, sb, sa);
-                            }
-                            image.data[sidx + 3] as f32 / 255.0
-                        }
-                    };
-
-                    if image.content != SwashContent::Color {
-                        let a = cov * ca;
-                        if a > 0.0 {
-                            blend_premul(&mut card.data_mut()[pidx..pidx + 4], cr, cg, cb, a);
-                        }
-                    }
-
-                    if cfg.shine && cov > 0.0 {
-                        let s = ((px as f32 - shine_sx) * shine_dx
-                            + (py as f32 - shine_sy) * shine_dy)
-                            / shine_len2;
-                        if s > 0.0 && s < 1.0 {
-                            let band_alpha = (1.0 - (s - 0.5).abs() * 2.0).max(0.0);
-                            let sa = 0.9 * band_alpha * cov;
-                            if sa > 0.0 {
-                                blend_premul(
-                                    &mut card.data_mut()[pidx..pidx + 4],
-                                    255,
-                                    255,
-                                    255,
-                                    sa,
-                                );
-                            }
-                        }
+            if cfg.shine && cov > 0.0 {
+                let s = ((px as f32 - shine_sx) * shine_dx + (py as f32 - shine_sy) * shine_dy)
+                    / shine_len2;
+                if s > 0.0 && s < 1.0 {
+                    let band_alpha = (1.0 - (s - 0.5).abs() * 2.0).max(0.0);
+                    let sa = 0.9 * band_alpha * cov;
+                    if sa > 0.0 {
+                        blend_premul(&mut card_data[pidx..pidx + 4], 255, 255, 255, sa);
                     }
                 }
             }
@@ -668,8 +778,14 @@ fn paint_text(
 pub struct FlashSurface {
     layer: Option<LayerSurface>,
     pool: Option<SlotPool>,
+    /// Output the layer surface is bound to, as `ensure_mapped` was given it.
+    output: Option<wl_output::WlOutput>,
+    /// Configured size in logical pixels; the buffer is this times `scale`.
     width: u32,
     height: u32,
+    /// Buffer scale currently applied to the surface; `0.0` means "not yet
+    /// applied", so the first frame always sets it and sizes the buffer.
+    scale: f32,
     configured: bool,
     frame_pending: bool,
     renderer: FlashRenderer,
@@ -687,8 +803,10 @@ impl FlashSurface {
         Self {
             layer: None,
             pool: None,
+            output: None,
             width: 0,
             height: 0,
+            scale: 0.0,
             configured: false,
             frame_pending: false,
             renderer: FlashRenderer::new(),
@@ -749,8 +867,12 @@ impl FlashSurface {
             }
         }
 
+        self.output = output.cloned();
         self.configured = false;
         self.frame_pending = false;
+        // A fresh wl_surface starts at buffer scale 1; force the next frame to
+        // re-apply the output's scale before it attaches a buffer.
+        self.scale = 0.0;
         self.layer = Some(layer);
     }
 
@@ -759,6 +881,8 @@ impl FlashSurface {
             layer.wl_surface().attach(None, 0, 0);
             layer.wl_surface().commit();
         }
+        self.output = None;
+        self.scale = 0.0;
         self.configured = false;
         self.frame_pending = false;
         self.pending_state = None;
@@ -803,15 +927,25 @@ impl FlashSurface {
             return;
         };
 
-        self.renderer.render(cfg, state, self.width, self.height);
+        // The output can change its scale factor while the flash is up, so the
+        // scale is re-read per frame and pushed to the surface on change.
+        let wl_surface = layer.wl_surface();
+        let scale = render_scale(resolve_scale(self.output.as_ref(), wl_surface));
+        if scale != self.scale {
+            self.scale = scale;
+            wl_surface.set_buffer_scale(buffer_scale(scale));
+        }
 
-        let stride = self.width as i32 * 4;
-        let Ok((buffer, canvas)) = pool.create_buffer(
-            self.width as i32,
-            self.height as i32,
-            stride,
-            wl_shm::Format::Argb8888,
-        ) else {
+        let buf_w = buffer_size(self.width, self.scale);
+        let buf_h = buffer_size(self.height, self.scale);
+
+        self.renderer
+            .render(cfg, state, self.width, self.height, self.scale);
+
+        let stride = buf_w as i32 * 4;
+        let Ok((buffer, canvas)) =
+            pool.create_buffer(buf_w as i32, buf_h as i32, stride, wl_shm::Format::Argb8888)
+        else {
             return;
         };
 
@@ -819,7 +953,7 @@ impl FlashSurface {
 
         layer
             .wl_surface()
-            .damage_buffer(0, 0, self.width as i32, self.height as i32);
+            .damage_buffer(0, 0, buf_w as i32, buf_h as i32);
 
         self.frame_pending = true;
         layer
@@ -836,6 +970,152 @@ impl FlashSurface {
 mod tests {
     use super::*;
     use venu_core::flash::FlashPhase;
+
+    #[test]
+    fn buffer_size_maps_logical_pixels_to_the_output_scale() {
+        for (logical, scale, expected) in [
+            (800u32, 1.0f32, 800u32),
+            (800, 1.25, 1000),
+            (800, 1.5, 1200),
+            (800, 2.0, 1600),
+            (36, 1.0, 36),
+            (36, 2.0, 72),
+            // Rounds to the nearest physical pixel instead of truncating.
+            (3, 1.25, 4),
+            // A logical size never produces a zero-sized buffer.
+            (0, 2.0, 1),
+        ] {
+            assert_eq!(
+                buffer_size(logical, scale),
+                expected,
+                "buffer_size({logical}, {scale})"
+            );
+        }
+    }
+
+    #[test]
+    fn render_scale_accepts_valid_factors_and_sanitises_the_rest() {
+        assert_eq!(render_scale(1.0), 1.0);
+        assert_eq!(render_scale(1.25), 1.25);
+        assert_eq!(render_scale(1.5), 1.5);
+        assert_eq!(render_scale(2.0), 2.0);
+
+        // Sub-1x, negative, zero, NaN and infinity all have to land on a scale
+        // the overlays can actually allocate a sane buffer for.
+        assert_eq!(render_scale(0.5), 1.0);
+        assert_eq!(render_scale(0.0), 1.0);
+        assert_eq!(render_scale(-2.0), 1.0);
+        assert_eq!(render_scale(f32::NAN), 1.0);
+        assert_eq!(render_scale(f32::INFINITY), 1.0);
+        assert_eq!(render_scale(64.0), MAX_RENDER_SCALE);
+    }
+
+    #[test]
+    fn buffer_scale_matches_the_allocated_buffer_ratio() {
+        // `wl_surface.set_buffer_scale` is integral, so the value handed to the
+        // compositor has to be the ratio `buffer_size` used.
+        assert_eq!(buffer_scale(1.0), 1);
+        assert_eq!(buffer_scale(1.25), 1);
+        assert_eq!(buffer_scale(1.5), 2);
+        assert_eq!(buffer_scale(2.0), 2);
+        assert_eq!(buffer_scale(0.0), 1);
+    }
+
+    #[test]
+    fn render_flash_frame_scaled_uses_a_bigger_buffer() {
+        let cfg = FlashConfig {
+            content: FlashContent::Text,
+            texts: vec!["Stay focused!".to_string()],
+            bg_kind: FlashBackground::Dark,
+            bg_strength: 0.8,
+            bg_padding: 40.0,
+            shine: false,
+            ..FlashConfig::default()
+        };
+        let state = FlashFrameState {
+            elapsed: 1.5,
+            turn: 0,
+            phase: FlashPhase::Hold,
+            anim_progress: 1.0,
+        };
+
+        let mut renderer = LinuxRenderer::new_hermetic();
+        render_flash_frame_scaled(&mut renderer, &cfg, &state, 800, 450, 2.0);
+
+        assert_eq!(renderer.pixmap().width(), 1600);
+        assert_eq!(renderer.pixmap().height(), 900);
+
+        let lit = renderer
+            .pixmap()
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .count();
+        assert!(lit > 100, "expected scaled frame pixels, got {lit}");
+    }
+
+    fn lit_bounds(pixmap: &Pixmap) -> Option<(u32, u32, u32, u32)> {
+        let w = pixmap.width();
+        let h = pixmap.height();
+        let mut bounds: Option<(u32, u32, u32, u32)> = None;
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                if pixmap.data()[idx + 3] == 0 {
+                    continue;
+                }
+                bounds = Some(match bounds {
+                    None => (x, y, x, y),
+                    Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+                });
+            }
+        }
+        bounds
+    }
+
+    #[test]
+    fn scaled_frame_keeps_the_logical_layout_and_only_grows_the_buffer() {
+        let cfg = FlashConfig {
+            content: FlashContent::Text,
+            texts: vec!["Stay focused!".to_string()],
+            bg_kind: FlashBackground::Dark,
+            bg_strength: 0.8,
+            bg_padding: 40.0,
+            shine: false,
+            ..FlashConfig::default()
+        };
+        let state = FlashFrameState {
+            elapsed: 1.5,
+            turn: 0,
+            phase: FlashPhase::Hold,
+            anim_progress: 1.0,
+        };
+
+        let mut one = LinuxRenderer::new_hermetic();
+        render_flash_frame(&mut one, &cfg, &state, 800, 450);
+        let mut two = LinuxRenderer::new_hermetic();
+        render_flash_frame_scaled(&mut two, &cfg, &state, 800, 450, 2.0);
+
+        let at_one = lit_bounds(one.pixmap()).expect("scale-1 frame is empty");
+        let at_two = lit_bounds(two.pixmap()).expect("scale-2 frame is empty");
+
+        // Same layout in logical pixels: every edge of the painted card must be
+        // exactly twice as far from the origin at 2x, never twice the size it
+        // should be or shifted off the card by a double scale.
+        for (edge_1, edge_2) in [
+            (at_one.0, at_two.0),
+            (at_one.1, at_two.1),
+            (at_one.2, at_two.2),
+            (at_one.3, at_two.3),
+        ] {
+            assert!(
+                (edge_2 as i64 - 2 * edge_1 as i64).abs() <= 4,
+                "scale-2 edge {edge_2} should be about twice the scale-1 edge {edge_1}"
+            );
+        }
+    }
 
     #[test]
     fn render_flash_frame_produces_non_empty_pixels_for_text_and_card() {

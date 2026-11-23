@@ -21,6 +21,12 @@ All notable changes to the Linux port of Venu are documented in this file.
 - Calendar timezone offset comes from `localtime_r` instead of shelling out to `date`, so a missing `date`/PATH can no longer silently shift every event by hours.
 
 ### Added
+- Shelf tile context menu: open, copy, show in folder, pin/unpin and clipboard clear, with the path resolved from the live snapshot.
+- Settings notification controls now go through the control socket (`notify-test`, `notify-clear`, `notify-status` with a 0600 status file), so "send a test" reaches the overlay and the D-Bus monitor shows a real status instead of a pretend toggle.
+- Global shortcuts: a "Bind…" button drives `org.freedesktop.portal.GlobalShortcuts.BindShortcuts` (interactive by design), Super/Meta keys are accepted through a Linux keysym model, and status rows report Active/InUse truthfully.
+- Dark mode toggle reads the `org.freedesktop.appearance color-scheme` portal and picks a counterpart by brightness, restoring the user's original scheme instead of overwriting it with BreezeDark.
+- Flash overlay and edge marquee honour the output scale (`set_buffer_scale`, physical buffers) and the flash now draws text through the shared renderer.
+- systemd unit: `~/.config` is writable because `plasma-apply-colorscheme`/`kwriteconfig6` must rewrite KDE config; the previous read-only home made the dark-mode toggle open a "not writable" dialog.
 - `docs/port/live-qa.md`: the first live Plasma 6 Wayland session driven end-to-end by the agent (hover, wheel, right-click menu, notifications, toast click, pill transport, slide persistence).
 
 ## [v0.6.1-linux.1] - 2026-11-20

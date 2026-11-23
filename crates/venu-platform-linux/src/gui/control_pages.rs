@@ -8,6 +8,8 @@
 use eframe::egui::{self, Color32, RichText};
 
 use super::{filedlg, theme, PageCtx, SettingsApp, ToggleExt};
+use crate::hotkeys::{self, BindOutcome};
+use std::sync::Mutex;
 use venu_core::config::{
     AppConfig, ClipboardConfig, Hotkey, InputConfig, MouseTrigger, OpenWith, ScrollPages,
     ShelfConfig, SlideKind,
@@ -17,6 +19,40 @@ use venu_core::Language;
 
 /// Colour for a problem the user can fix right here.
 const WARNING: Color32 = Color32::from_rgb(244, 160, 92);
+
+/// A request a page raises for the app loop. `PageCtx` lives in `gui/mod.rs`, so
+/// a page that needs something outside the config queues it here instead of
+/// widening that struct for every page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageAction {
+    /// Bind the configured shortcuts through the desktop portal, which shows a
+    /// system dialog. [`request`] already forwards it to
+    /// [`crate::hotkeys::request_bind`], and the overlay serves it from
+    /// `LinuxGlobalHotkeys::poll_triggered` in the process that owns the portal
+    /// session; the app only has to drain [`take_pending_actions`] if it wants
+    /// to see the action itself.
+    BindGlobalShortcuts,
+}
+
+static PENDING_ACTIONS: Mutex<Vec<PageAction>> = Mutex::new(Vec::new());
+
+/// Queue a page action for the app loop, and start it where that is safe.
+pub fn request(action: PageAction) {
+    match action {
+        PageAction::BindGlobalShortcuts => hotkeys::request_bind(),
+    }
+    if let Ok(mut queue) = PENDING_ACTIONS.lock() {
+        queue.push(action);
+    }
+}
+
+/// Take the queued page actions; the app loop calls this once per iteration.
+pub fn take_pending_actions() -> Vec<PageAction> {
+    PENDING_ACTIONS
+        .lock()
+        .map(|mut queue| std::mem::take(&mut *queue))
+        .unwrap_or_default()
+}
 
 impl SettingsApp {
     // -- General › Controls ----------------------------------------------------
@@ -427,8 +463,9 @@ impl SettingsApp {
         ui.label(
             RichText::new(lang.pick(
                 "Work from any app. Click a shortcut, then press the keys you want; it needs \
-                 Ctrl, Alt or Shift. Esc cancels.",
-                "Herhangi bir uygulamadan \u{00e7}al\u{0131}\u{015f}\u{0131}r. Bir k\u{0131}sayola t\u{0131}kla, istedi\u{011f}in tu\u{015f}lara bas (Ctrl, Alt veya Shift gerekli). Esc iptal eder.",
+                 Ctrl, Alt, Shift or Super. Esc cancels. The desktop has to approve the \
+                 combinations once, so press Bind when the list looks right.",
+                "Herhangi bir uygulamadan \u{00e7}al\u{0131}\u{015f}\u{0131}r. Bir k\u{0131}sayola t\u{0131}kla, istedi\u{011f}in tu\u{015f}lara bas (Ctrl, Alt, Shift veya Super gerekli). Esc iptal eder. Masa\u{00fc}st\u{00fc} bu tu\u{015f}lar\u{0131} bir kez onaylamal\u{0131}d\u{0131}r; liste haz\u{0131}r olunca Ba\u{011f}la'ya bas.",
             ))
             .size(11.0)
             .color(theme::text_secondary()),
@@ -464,6 +501,8 @@ impl SettingsApp {
                 lang,
             );
         }
+        Self::divider(ui);
+        Self::hotkey_bind_row(ui, cx);
     }
 
     /// One shortcut: its keys as a button that records new ones, a clear
@@ -502,7 +541,10 @@ impl SettingsApp {
                     win: false,
                     key: key.name().to_owned(),
                 };
-                if keys::registration(&candidate).is_some() {
+                // Linux validation: letters, digits, F1-F24, arrows, space,
+                // tab, escape, and Super as a modifier once a config carries
+                // one over from the Windows build.
+                if keys::portal_trigger(&candidate).is_some() {
                     *slot = Some(candidate);
                     *recording = None;
                     *changed = true;
@@ -512,6 +554,7 @@ impl SettingsApp {
             }
         }
 
+        let status = keys::status(index);
         Self::row_inline(ui, label, |ui| {
             if slot.is_some() && ui.small_button(lang.pick("Clear", "Temizle")).clicked() {
                 *slot = None;
@@ -536,17 +579,25 @@ impl SettingsApp {
             {
                 *recording = if picked { None } else { Some(index) };
             }
+            // Only ever from the platform's own report, never assumed.
+            if slot.is_some() && status == HotkeyStatus::Active {
+                ui.label(
+                    RichText::new(lang.pick("Active", "Etkin"))
+                        .size(10.5)
+                        .color(theme::accent()),
+                );
+            }
         });
 
         let note = if rejected {
             Some((
                 lang.pick(
-                    "Add Ctrl, Alt or Shift to a letter, number or F-key.",
-                    "Bir harf, rakam veya F tu\u{015f}una Ctrl, Alt veya Shift ekle.",
+                    "Add Ctrl, Alt, Shift or Super to a letter, number, arrow or F-key.",
+                    "Bir harf, rakam, ok veya F tu\u{015f}una Ctrl, Alt, Shift veya Super ekle.",
                 ),
                 WARNING,
             ))
-        } else if slot.is_some() && keys::status(index) == HotkeyStatus::InUse {
+        } else if slot.is_some() && status == HotkeyStatus::InUse {
             Some((
                 lang.pick(
                     "Another app already uses this shortcut. Pick another.",
@@ -561,6 +612,93 @@ impl SettingsApp {
             ui.label(RichText::new(text).size(11.0).color(colour));
             ui.add_space(8.0);
         }
+    }
+
+    /// Binding is the one thing here that opens a desktop dialog, so it is a
+    /// button and never a side effect of saving a shortcut.
+    fn hotkey_bind_row(ui: &mut egui::Ui, cx: &mut PageCtx<'_>) {
+        let lang = cx.cfg.language;
+        let configured = cx.cfg.notch.input.hotkeys().iter().flatten().count();
+        let outcome = hotkeys::last_bind_outcome();
+        let binding = outcome == Some(BindOutcome::Pending);
+        Self::row_inline(
+            ui,
+            lang.pick(
+                "Bind with the desktop",
+                "Masa\u{00fc}st\u{00fc}ne ba\u{011f}la",
+            ),
+            |ui| {
+                if ui
+                    .add_enabled(
+                        configured > 0 && !binding,
+                        egui::Button::new(lang.pick("Bind\u{2026}", "Ba\u{011f}la\u{2026}")),
+                    )
+                    .on_hover_text(lang.pick(
+                        "Opens the desktop's shortcut dialog and claims the keys above. \
+                         Approve it there.",
+                        "Masa\u{00fc}st\u{00fc}n\u{00fc}n k\u{0131}sayol penceresini a\u{00e7}ar ve \
+                         yukar\u{0131}daki tu\u{015f}lar\u{0131} ister. Orada onayla.",
+                    ))
+                    .clicked()
+                {
+                    request(PageAction::BindGlobalShortcuts);
+                }
+            },
+        );
+
+        match outcome {
+            Some(BindOutcome::Bound) => {
+                ui.label(
+                    RichText::new(lang.pick(
+                        "Bound. The shortcuts work from any app now.",
+                        "Ba\u{011f}land\u{0131}. K\u{0131}sayollar art\u{0131}k her uygulamadan \u{00e7}al\u{0131}\u{015f}\u{0131}r.",
+                    ))
+                    .size(11.0)
+                    .color(theme::accent()),
+                );
+                ui.add_space(8.0);
+            }
+            Some(BindOutcome::Pending) => {
+                ui.label(
+                    RichText::new(lang.pick(
+                        "Waiting for the desktop dialog\u{2026}",
+                        "Masa\u{00fc}st\u{00fc} penceresi bekleniyor\u{2026}",
+                    ))
+                    .size(11.0)
+                    .color(theme::text_secondary()),
+                );
+                ui.add_space(8.0);
+            }
+            Some(BindOutcome::Failed(err)) => {
+                let text = match lang {
+                    Language::En => format!("Could not bind: {err}"),
+                    Language::Tr => format!("Ba\u{011f}lanamad\u{0131}: {err}"),
+                };
+                ui.label(RichText::new(text).size(11.0).color(WARNING));
+                ui.add_space(8.0);
+            }
+            None if configured == 0 => Self::note(
+                ui,
+                lang.pick(
+                    "Set a shortcut above first, then bind it.",
+                    "\u{00d6}nce yukar\u{0131}da bir k\u{0131}sayol ayarla, sonra ba\u{011f}la.",
+                ),
+            ),
+            None => {}
+        }
+
+        Self::note(
+            ui,
+            lang.pick(
+                "The desktop owns the dialog and can refuse a combination another app already \
+                 uses. If its portal cannot bind them at all, KDE Custom Shortcuts in System \
+                 Settings works with `venu --toggle` and `venu --click-through`.",
+                "Pencere masa\u{00fc}st\u{00fc}n\u{00fc}nd\u{00fc}r ve ba\u{015f}ka bir uygulaman\u{0131}n \
+                 kulland\u{0131}\u{011f}\u{0131} bir bile\u{015f}imi reddedebilir. Portal hi\u{00e7} \
+                 ba\u{011f}layam\u{0131}yorsa Sistem Ayarlar\u{0131} \u{203a} KDE \u{00d6}zel \
+                 K\u{0131}sayollar `venu --toggle` ve `venu --click-through` ile \u{00e7}al\u{0131}\u{015f}\u{0131}r.",
+            ),
+        );
     }
 
     // -- Slides › Now Playing -------------------------------------------------

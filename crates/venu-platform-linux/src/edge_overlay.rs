@@ -29,11 +29,13 @@ use venu_core::edge_overlay::{
 use venu_core::notch::layout::Rect;
 use venu_core::platform::{FontWeight, Renderer2D, TextAlign, TextStyle, TextVAlign};
 
+use crate::flash::{buffer_scale, buffer_size, render_scale, resolve_scale};
 use crate::renderer::LinuxRenderer;
 use crate::window::LinuxAppLoop;
 
-/// Render one frame of an edge marquee strip into `renderer`, returning the
-/// single-phrase advance width (used as the wrap period for continuous scroll).
+/// Render one frame of an edge marquee strip at 1x into `renderer`, returning
+/// the single-phrase advance width (used as the wrap period for continuous
+/// scroll).
 pub fn render_edge_strip(
     renderer: &mut LinuxRenderer,
     width: u32,
@@ -42,7 +44,25 @@ pub fn render_edge_strip(
     offset: f32,
     edge: Edge,
 ) -> f32 {
-    renderer.begin_frame(width, height, 1.0);
+    render_edge_strip_scaled(renderer, width, height, 1.0, config, offset, edge)
+}
+
+/// Render one frame of an edge marquee strip whose layout is `width x height`
+/// logical pixels at `scale`, returning the single-phrase advance width in
+/// logical pixels.
+pub fn render_edge_strip_scaled(
+    renderer: &mut LinuxRenderer,
+    width: u32,
+    height: u32,
+    scale: f32,
+    config: &AppConfig,
+    offset: f32,
+    edge: Edge,
+) -> f32 {
+    let scale = render_scale(scale);
+    let buf_w = buffer_size(width, scale);
+    let buf_h = buffer_size(height, scale);
+    renderer.begin_frame(buf_w, buf_h, scale);
     renderer.clear([0.0, 0.0, 0.0, 0.0]);
 
     if width == 0 || height == 0 {
@@ -95,10 +115,15 @@ pub fn render_edge_strip(
     let draw_w = extent + single_width * 3.0;
 
     if edge.is_vertical() {
-        // Render horizontal text into a scratch renderer of size (height x width),
-        // then rotate onto the vertical strip pixmap.
+        // Render horizontal text into a scratch surface of size (buffer height
+        // x buffer width), then rotate it onto the vertical strip pixmap. Both
+        // buffers are physical, so the strip thickness stays `height` at any
+        // scale: the buffer is `height * scale` tall and `set_buffer_scale`
+        // tells the compositor to map it back down.
+        let scratch_w = buffer_size(height, scale);
+        let scratch_h = buffer_size(width, scale);
         let mut scratch = LinuxRenderer::new();
-        scratch.begin_frame(height, width, 1.0);
+        scratch.begin_frame(scratch_w, scratch_h, scale);
         scratch.clear([0.0, 0.0, 0.0, 0.0]);
         scratch.draw_text(
             &full_text,
@@ -108,11 +133,7 @@ pub fn render_edge_strip(
         );
         scratch.end_frame();
 
-        let xform = match edge {
-            Edge::Left => Transform::from_rotate(-90.0).post_translate(0.0, height as f32),
-            Edge::Right => Transform::from_rotate(90.0).post_translate(width as f32, 0.0),
-            Edge::Top | Edge::Bottom => Transform::identity(),
-        };
+        let xform = vertical_rotation(edge, buf_w, buf_h);
         let paint = PixmapPaint {
             opacity: 1.0,
             blend_mode: BlendMode::SourceOver,
@@ -132,6 +153,19 @@ pub fn render_edge_strip(
 
     renderer.end_frame();
     single_width
+}
+
+/// Rotation that maps the horizontal scratch buffer onto a vertical strip.
+///
+/// The translations are the *physical* buffer dimensions of the strip, so the
+/// rotated scratch covers it exactly at any scale and the strip thickness is
+/// never applied twice.
+fn vertical_rotation(edge: Edge, buf_w: u32, buf_h: u32) -> Transform {
+    match edge {
+        Edge::Left => Transform::from_rotate(-90.0).post_translate(0.0, buf_h as f32),
+        Edge::Right => Transform::from_rotate(90.0).post_translate(buf_w as f32, 0.0),
+        Edge::Top | Edge::Bottom => Transform::identity(),
+    }
 }
 
 fn edge_namespace(edge: Edge) -> &'static str {
@@ -210,8 +244,14 @@ struct EdgeStripSurface {
     edge: Edge,
     layer: LayerSurface,
     pool: SlotPool,
+    /// Output the strip is bound to, used to re-read its scale factor.
+    output: Option<wl_output::WlOutput>,
+    /// Configured size in logical pixels; the buffer is this times `scale`.
     width: u32,
     height: u32,
+    /// Buffer scale currently applied to the surface; `0.0` means "not yet
+    /// applied", so the first frame always sets it and sizes the buffer.
+    scale: f32,
     configured: bool,
     frame_pending: bool,
     needs_redraw: bool,
@@ -252,8 +292,10 @@ impl EdgeStripSurface {
             edge,
             layer,
             pool,
+            output: output.cloned(),
             width: 0,
             height: 0,
+            scale: 0.0,
             configured: false,
             frame_pending: false,
             needs_redraw: true,
@@ -268,6 +310,7 @@ impl EdgeStripSurface {
         self.layer.wl_surface().commit();
         self.configured = false;
         self.frame_pending = false;
+        self.scale = 0.0;
     }
 
     fn draw(
@@ -281,10 +324,24 @@ impl EdgeStripSurface {
             return;
         }
 
-        let single_w = render_edge_strip(
+        // Re-read the output scale every frame so a monitor change is picked up
+        // without recreating the surface.
+        let scale = render_scale(resolve_scale(self.output.as_ref(), self.layer.wl_surface()));
+        if scale != self.scale {
+            self.scale = scale;
+            self.layer
+                .wl_surface()
+                .set_buffer_scale(buffer_scale(scale));
+        }
+
+        let buf_w = buffer_size(self.width, self.scale);
+        let buf_h = buffer_size(self.height, self.scale);
+
+        let single_w = render_edge_strip_scaled(
             renderer,
             self.width,
             self.height,
+            self.scale,
             config,
             self.offset,
             self.edge,
@@ -293,20 +350,18 @@ impl EdgeStripSurface {
             self.single_width = single_w;
         }
 
-        let stride = self.width as i32 * 4;
-        let Ok((buffer, canvas)) = self.pool.create_buffer(
-            self.width as i32,
-            self.height as i32,
-            stride,
-            wl_shm::Format::Argb8888,
-        ) else {
+        let stride = buf_w as i32 * 4;
+        let Ok((buffer, canvas)) =
+            self.pool
+                .create_buffer(buf_w as i32, buf_h as i32, stride, wl_shm::Format::Argb8888)
+        else {
             return;
         };
 
         renderer.write_argb8888(canvas);
 
         let wl_surface = self.layer.wl_surface();
-        wl_surface.damage_buffer(0, 0, self.width as i32, self.height as i32);
+        wl_surface.damage_buffer(0, 0, buf_w as i32, buf_h as i32);
 
         self.needs_redraw = false;
         if config.animation.speed != 0.0 {
@@ -324,6 +379,11 @@ impl EdgeStripSurface {
 ///
 /// When `overlay_enabled` is false or no edges are selected, all strip
 /// surfaces are unmapped and destroyed so idle CPU usage stays at ~0%.
+///
+/// Each strip is rendered at the scale of the output it is bound to. The scale
+/// is re-read on every strip frame, so a scale change lands on the next
+/// animation frame or configuration sync; a strip whose animation is stopped
+/// and whose config never changes keeps the old scale until restart.
 pub struct EdgeOverlayManager {
     strips: HashMap<Edge, EdgeStripSurface>,
     layout_key: Option<EdgeLayoutKey>,
@@ -512,6 +572,64 @@ impl EdgeOverlayManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tiny_skia::Point;
+
+    #[test]
+    fn vertical_strips_use_physical_buffers_without_doubling_thickness() {
+        // A 36px logical strip: the buffer grows with the scale, and the
+        // rotated scratch buffer still lands exactly on it, so the compositor
+        // maps the strip back to 36 logical pixels instead of 72.
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let (width, height) = (36u32, 480u32);
+            let buf_w = buffer_size(width, scale);
+            let buf_h = buffer_size(height, scale);
+            assert_eq!(buf_w, buffer_size(36, scale));
+            assert!((buf_w as f32 / scale - 36.0).abs() <= 1.0 / scale);
+
+            let scratch_w = buffer_size(height, scale);
+            let scratch_h = buffer_size(width, scale);
+
+            for edge in [Edge::Left, Edge::Right] {
+                let xform = vertical_rotation(edge, buf_w, buf_h);
+                let corners: Vec<Point> = [
+                    (0.0, 0.0),
+                    (scratch_w as f32, 0.0),
+                    (0.0, scratch_h as f32),
+                    (scratch_w as f32, scratch_h as f32),
+                ]
+                .into_iter()
+                .map(|(x, y)| {
+                    let mut point = Point::from_xy(x, y);
+                    xform.map_point(&mut point);
+                    point
+                })
+                .collect();
+
+                let min_x = corners.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+                let max_x = corners
+                    .iter()
+                    .map(|p| p.x)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let min_y = corners.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+                let max_y = corners
+                    .iter()
+                    .map(|p| p.y)
+                    .fold(f32::NEG_INFINITY, f32::max);
+
+                assert!(
+                    (max_x - min_x - buf_w as f32).abs() < 0.01,
+                    "{edge:?} at {scale}x covers {} px, buffer is {buf_w}",
+                    max_x - min_x
+                );
+                assert!(
+                    (max_y - min_y - buf_h as f32).abs() < 0.01,
+                    "{edge:?} at {scale}x covers {} px, buffer is {buf_h}",
+                    max_y - min_y
+                );
+                assert!(min_x >= -0.01 && min_y >= -0.01, "{edge:?} at {scale}x");
+            }
+        }
+    }
 
     #[test]
     fn render_edge_strip_horizontal_and_vertical_produce_non_empty_pixels() {

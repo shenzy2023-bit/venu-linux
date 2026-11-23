@@ -32,7 +32,7 @@ target/release/venu --smoke-secs 5     # headless-ish smoke run, exits by itself
 ./packaging/linux/install.sh --dry-run # then without flag; --enable-service for systemd
 ```
 
-Expected baseline: all **325 tests** pass (`core 163`, `linux 130`, `golden 13`, `renderer 7`, `e2e 6`, `CLI 6`; with `--no-default-features`: `linux 105`).
+Expected baseline: all **359 tests** pass (`core 165`, `linux 162`, `golden 13`, `renderer 7`, `e2e 6`, `CLI 6`; with `--no-default-features`: `linux 105`).
 Root `Cargo.toml` enables `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`).
 
 CLI: `venu`, `--settings`, `--toggle`, `--click-through`, `--output <name>`,

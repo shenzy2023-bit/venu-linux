@@ -41,7 +41,13 @@ ProtectHome=read-only
 # ~/.local/share/venu, IPC/webhook/flash sockets in $XDG_RUNTIME_DIR
 # (%t). ~/.cache/venu is the documented fallback location for those
 # sockets when XDG_RUNTIME_DIR is unset.
-ReadWritePaths=%h/.config/venu %h/.local/share/venu -%h/.cache/venu %t
+#
+# All of ~/.config is writable because two documented features shell out to
+# KDE's own tools: the Dark mode toggle runs `plasma-apply-colorscheme` and
+# the shortcut binder runs `kwriteconfig6`, both of which must rewrite
+# kdeglobals / kreadconfig6rc. Denying that made the toggle open a blocking
+# "configuration file not writable" dialog instead of switching the scheme.
+ReadWritePaths=%h/.config %h/.local/share/venu -%h/.cache/venu %t
 
 # No namespace creation: nothing in the app forks containers or user
 # namespaces; xdg-open and shell helpers run as plain processes.

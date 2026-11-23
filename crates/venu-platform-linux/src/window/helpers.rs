@@ -131,7 +131,7 @@ pub(super) fn validate_xdg_open_target(target: &str) -> Result<String, &'static 
     Ok(s)
 }
 
-fn spawn_xdg_open(target: &str) {
+pub(super) fn spawn_xdg_open(target: &str) {
     let Ok(safe_target) = validate_xdg_open_target(target) else {
         return;
     };

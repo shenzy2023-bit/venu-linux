@@ -620,6 +620,14 @@ pub struct MenuStrings {
     pub next: &'static str,
     pub close_notch: &'static str,
     pub quit_venu: &'static str,
+    /// Shelf tile actions.
+    pub shelf_open: &'static str,
+    pub shelf_copy: &'static str,
+    pub shelf_reveal: &'static str,
+    pub shelf_pin: &'static str,
+    pub shelf_unpin: &'static str,
+    /// The Clipboard slide's own "clear history" action.
+    pub clear_clipboard: &'static str,
 }
 
 impl MenuStrings {
@@ -643,6 +651,12 @@ const MENU_EN: MenuStrings = MenuStrings {
     next: "Next",
     close_notch: "Close notch",
     quit_venu: "Quit Venu",
+    shelf_open: "Open with default app",
+    shelf_copy: "Copy",
+    shelf_reveal: "Show in folder",
+    shelf_pin: "Pin",
+    shelf_unpin: "Unpin",
+    clear_clipboard: "Clear clipboard history",
 };
 
 const MENU_TR: MenuStrings = MenuStrings {
@@ -656,6 +670,12 @@ const MENU_TR: MenuStrings = MenuStrings {
     next: "Sonraki",
     close_notch: "\u{00C7}enti\u{011F}i Kapat",
     quit_venu: "Venu\u{2019}dan \u{00C7}\u{0131}k",
+    shelf_open: "Varsay\u{0131}lan uygulamayla a\u{00E7}",
+    shelf_copy: "Kopyala",
+    shelf_reveal: "Klas\u{00F6}rde g\u{00F6}ster",
+    shelf_pin: "Sabitle",
+    shelf_unpin: "Kald\u{0131}r",
+    clear_clipboard: "Pano ge\u{00E7}mi\u{015F}ini temizle",
 };
 
 /// Strings used by the Linux system tray menu and tooltip.

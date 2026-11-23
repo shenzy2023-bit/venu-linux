@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use venu_core::notch::notify::{NotificationCenter, NotificationLevel};
+use venu_core::Language;
 
 use crate::runtime_dir::{current_uid, ensure_private_parent_dir, resolve_runtime_path};
 
@@ -22,6 +25,19 @@ pub const MAX_IPC_QUEUE: usize = 64;
 const MAX_CMD_BYTES: usize = 256;
 const IO_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Wire strings the control socket accepts. Shared with the Settings window so
+/// a button and the overlay can never drift apart.
+pub const CMD_TOGGLE: &str = "toggle";
+pub const CMD_CLICK_THROUGH: &str = "click-through";
+pub const CMD_SETTINGS: &str = "settings";
+pub const CMD_REFRESH_USAGE: &str = "refresh-usage";
+/// Raises Venu's own test notification in the running overlay.
+pub const CMD_NOTIFY_TEST: &str = "notify-test";
+/// Clears every notification in the running overlay.
+pub const CMD_NOTIFY_CLEAR: &str = "notify-clear";
+/// Asks the running overlay to republish [`NOTIFY_STATUS_NAME`] for Settings.
+pub const CMD_NOTIFY_STATUS: &str = "notify-status";
+
 /// Commands accepted by the Venu control IPC server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlCommand {
@@ -29,19 +45,197 @@ pub enum ControlCommand {
     ClickThrough,
     Settings,
     RefreshUsage,
+    /// Push a test notification through the overlay's own store.
+    NotifyTest,
+    /// Drop every notification and reset the unread state.
+    NotifyClear,
+    /// Republish the desktop-notification monitor status for Settings.
+    NotifyStatus,
 }
 
 impl ControlCommand {
     /// Parses a wire command string (trimmed, case-sensitive).
     pub fn from_wire(raw: &str) -> Option<Self> {
         match raw.trim() {
-            "toggle" => Some(Self::Toggle),
-            "click-through" => Some(Self::ClickThrough),
-            "settings" => Some(Self::Settings),
-            "refresh-usage" => Some(Self::RefreshUsage),
+            CMD_TOGGLE => Some(Self::Toggle),
+            CMD_CLICK_THROUGH => Some(Self::ClickThrough),
+            CMD_SETTINGS => Some(Self::Settings),
+            CMD_REFRESH_USAGE => Some(Self::RefreshUsage),
+            CMD_NOTIFY_TEST => Some(Self::NotifyTest),
+            CMD_NOTIFY_CLEAR => Some(Self::NotifyClear),
+            CMD_NOTIFY_STATUS => Some(Self::NotifyStatus),
             _ => None,
         }
     }
+
+    /// The wire string for this command, the inverse of [`Self::from_wire`].
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Toggle => CMD_TOGGLE,
+            Self::ClickThrough => CMD_CLICK_THROUGH,
+            Self::Settings => CMD_SETTINGS,
+            Self::RefreshUsage => CMD_REFRESH_USAGE,
+            Self::NotifyTest => CMD_NOTIFY_TEST,
+            Self::NotifyClear => CMD_NOTIFY_CLEAR,
+            Self::NotifyStatus => CMD_NOTIFY_STATUS,
+        }
+    }
+}
+
+// -- notifications -------------------------------------------------------
+//
+// The Settings window is a separate process (`VENU_SETTINGS_CHILD=1`), so its
+// buttons cannot touch the overlay's notification store: the store is a
+// per-process static. Everything below runs in the overlay's process and is
+// reached over the control socket.
+
+/// Runtime file where the overlay publishes its monitor state for Settings.
+pub const NOTIFY_STATUS_NAME: &str = "venu-notify-status.json";
+/// A published snapshot older than this means the overlay is not running.
+pub const NOTIFY_STATUS_MAX_AGE_SECS: u64 = 6;
+
+/// What the Settings window needs to know about the overlay's desktop
+/// notification monitor. Written by the overlay (on `notify-status`), read by
+/// the Settings process.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NotifyStatus {
+    /// Whether the session-bus monitor attached. On Linux this is
+    /// `NotificationProvider::is_supported()` — a session bus exists and
+    /// `BecomeMonitor` was accepted.
+    pub monitor_connected: bool,
+    /// Whether "Show notifications in the notch" is switched on.
+    pub notifications_enabled: bool,
+    /// Notifications the overlay currently holds.
+    pub item_count: usize,
+    /// Unix seconds the overlay wrote this snapshot.
+    pub written_at_secs: u64,
+}
+
+impl NotifyStatus {
+    /// A snapshot stamped with the current time.
+    pub fn now(monitor_connected: bool, notifications_enabled: bool, item_count: usize) -> Self {
+        Self {
+            monitor_connected,
+            notifications_enabled,
+            item_count,
+            written_at_secs: now_unix_secs(),
+        }
+    }
+}
+
+/// Unix seconds, or 0 before the epoch.
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// The default status file path, resolved like the control socket.
+pub fn default_notify_status_path() -> PathBuf {
+    resolve_runtime_path(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        NOTIFY_STATUS_NAME,
+        current_uid(),
+    )
+}
+
+/// Publishes `status` at the default status path.
+pub fn write_notify_status(status: &NotifyStatus) -> Result<(), String> {
+    write_notify_status_at(&default_notify_status_path(), status)
+}
+
+/// Publishes `status` at `path`, `0600`, via a temp file + rename so a
+/// concurrent reader never sees half a document.
+pub fn write_notify_status_at(path: &Path, status: &NotifyStatus) -> Result<(), String> {
+    ensure_private_parent_dir(path)
+        .map_err(|e| format!("failed to prepare {}: {e}", path.display()))?;
+
+    let body = serde_json::json!({
+        "monitor_connected": status.monitor_connected,
+        "notifications_enabled": status.notifications_enabled,
+        "item_count": status.item_count,
+        "written_at_secs": status.written_at_secs,
+    })
+    .to_string();
+
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    file.write_all(body.as_bytes())
+        .and_then(|()| file.flush())
+        .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    drop(file);
+
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("failed to publish {}: {e}", path.display())
+    })
+}
+
+/// Reads the status snapshot from the default path, treating anything older
+/// than [`NOTIFY_STATUS_MAX_AGE_SECS`] (or unreadable) as "no running instance".
+pub fn read_notify_status() -> Option<NotifyStatus> {
+    read_notify_status_at(&default_notify_status_path(), NOTIFY_STATUS_MAX_AGE_SECS)
+}
+
+/// Reads a status snapshot written no more than `max_age_secs` ago.
+pub fn read_notify_status_at(path: &Path, max_age_secs: u64) -> Option<NotifyStatus> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let written_at_secs = value.get("written_at_secs")?.as_u64()?;
+    if written_at_secs.saturating_add(max_age_secs) < now_unix_secs() {
+        return None;
+    }
+    Some(NotifyStatus {
+        monitor_connected: value.get("monitor_connected")?.as_bool()?,
+        notifications_enabled: value.get("notifications_enabled")?.as_bool()?,
+        item_count: value
+            .get("item_count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize,
+        written_at_secs,
+    })
+}
+
+/// Raises Venu's own test notification in `store`, in the user's language.
+/// Returns whether it produced a toast.
+pub fn push_test_notification(
+    store: &mut NotificationCenter,
+    lang: Language,
+    duration_secs: f32,
+) -> bool {
+    store.push(
+        "Venu",
+        lang.pick("This is a test", "Bu bir test bildirimi"),
+        lang.pick(
+            "Alerts from your allowed apps will look like this.",
+            "\u{0130}zinli uygulamalardan gelen uyar\u{0131}lar b\u{00f6}yle g\u{00f6}r\u{00fc}n\u{00fc}r.",
+        ),
+        NotificationLevel::Info,
+        duration_secs,
+        &[],
+    )
+}
+
+/// Clears every notification and resets the unread state: rows are marked read
+/// before they are dropped, so no unread badge can survive the clear. Returns
+/// how many notifications were removed.
+pub fn clear_notifications(store: &mut NotificationCenter) -> usize {
+    store.mark_all_read();
+    let cleared = store.items.len();
+    store.clear_all();
+    cleared
 }
 
 /// Errors returned when binding [`ControlServer`].
@@ -448,6 +642,108 @@ mod tests {
             Some(ControlCommand::RefreshUsage)
         );
         assert_eq!(ControlCommand::from_wire("refresh"), None);
+    }
+
+    #[test]
+    fn parses_notification_wire_commands_and_round_trips() {
+        assert_eq!(
+            ControlCommand::from_wire("notify-test"),
+            Some(ControlCommand::NotifyTest)
+        );
+        assert_eq!(
+            ControlCommand::from_wire("  notify-clear\n"),
+            Some(ControlCommand::NotifyClear)
+        );
+        assert_eq!(
+            ControlCommand::from_wire("notify-status"),
+            Some(ControlCommand::NotifyStatus)
+        );
+        assert_eq!(ControlCommand::from_wire("notify"), None);
+
+        for cmd in [
+            ControlCommand::Toggle,
+            ControlCommand::ClickThrough,
+            ControlCommand::Settings,
+            ControlCommand::RefreshUsage,
+            ControlCommand::NotifyTest,
+            ControlCommand::NotifyClear,
+            ControlCommand::NotifyStatus,
+        ] {
+            assert_eq!(ControlCommand::from_wire(cmd.wire()), Some(cmd));
+        }
+    }
+
+    #[test]
+    fn dispatches_notification_commands_over_the_socket() {
+        let path = temp_socket_path("notify-commands");
+        let mut server = ControlServer::bind_at(path.clone(), None).expect("bind_at");
+
+        assert!(send_control_command_at(&path, CMD_NOTIFY_TEST).unwrap());
+        assert!(send_control_command_at(&path, CMD_NOTIFY_CLEAR).unwrap());
+        assert!(send_control_command_at(&path, CMD_NOTIFY_STATUS).unwrap());
+
+        assert_eq!(server.poll_command(), Some(ControlCommand::NotifyTest));
+        assert_eq!(server.poll_command(), Some(ControlCommand::NotifyClear));
+        assert_eq!(server.poll_command(), Some(ControlCommand::NotifyStatus));
+        assert_eq!(server.poll_command(), None);
+
+        drop(server);
+        let _ = std::fs::remove_file(lock_path_for(&path));
+    }
+
+    #[test]
+    fn clear_notifications_empties_the_store_and_resets_unread() {
+        let mut store = NotificationCenter::default();
+        push_test_notification(&mut store, Language::En, 4.5);
+        store.push(
+            "Build",
+            "Done",
+            "All tests passed",
+            NotificationLevel::Success,
+            4.0,
+            &[],
+        );
+        assert_eq!(store.items.len(), 2);
+        assert_eq!(store.unread_count(), 2);
+        assert!(store.active_toast.is_some());
+
+        assert_eq!(clear_notifications(&mut store), 2);
+        assert!(store.items.is_empty());
+        assert_eq!(store.unread_count(), 0);
+        assert!(store.active_toast.is_none());
+    }
+
+    #[test]
+    fn test_notification_is_attributed_to_venu_in_both_languages() {
+        for lang in Language::ALL {
+            let mut store = NotificationCenter::default();
+            assert!(push_test_notification(&mut store, lang, 3.0));
+            let item = &store.items[0];
+            assert_eq!(item.app, "Venu");
+            assert!(!item.title.is_empty());
+            assert!(!item.body.is_empty());
+            assert!(!item.read);
+        }
+    }
+
+    #[test]
+    fn status_snapshot_round_trips_and_expires() {
+        let path = temp_socket_path("status")
+            .with_file_name(format!("venu-notify-status-{}.json", std::process::id()));
+
+        let status = NotifyStatus::now(true, false, 3);
+        write_notify_status_at(&path, &status).expect("write status");
+        assert_eq!(read_notify_status_at(&path, 6), Some(status));
+
+        let stale = NotifyStatus {
+            written_at_secs: now_unix_secs().saturating_sub(120),
+            ..status
+        };
+        write_notify_status_at(&path, &stale).expect("write stale status");
+        assert_eq!(read_notify_status_at(&path, 6), None);
+
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(read_notify_status_at(&path, 6), None);
     }
 
     #[test]

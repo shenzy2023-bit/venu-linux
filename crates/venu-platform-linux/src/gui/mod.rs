@@ -329,15 +329,8 @@ pub(super) struct PageCtx<'a> {
     pub(super) changed: &'a mut bool,
     pub(super) temp_text: &'a mut String,
     pub(super) preview: &'a mut wallpaper::PreviewCache,
-    pub(super) native_notification_action: &'a mut Option<NativeNotificationAction>,
     /// Which shortcut is listening for keys, by its index.
     pub(super) recording_hotkey: &'a mut Option<usize>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum NativeNotificationAction {
-    Connect,
-    Disconnect,
 }
 
 /// The rail, top to bottom. Order here is order on screen.
@@ -737,10 +730,6 @@ pub struct SettingsApp {
     /// whether Windows agreed to it.
     blurred: Option<bool>,
     logo: Option<egui::TextureHandle>,
-    /// A Windows-notification permission action picked on this frame. Run
-    /// after the config lock is released: the consent prompt is a WinRT call
-    /// that must not happen while the notch thread is waiting on that lock.
-    native_notification_action: Option<NativeNotificationAction>,
     /// The shortcut being recorded, if any.
     recording_hotkey: Option<usize>,
 }
@@ -809,7 +798,6 @@ impl SettingsApp {
             query: String::new(),
             blurred: None,
             logo: load_logo(&cc.egui_ctx),
-            native_notification_action: None,
             recording_hotkey: None,
         }
     }
@@ -1943,8 +1931,6 @@ impl eframe::App for SettingsApp {
                                     changed: &mut config_changed,
                                     temp_text: &mut self.temp_text,
                                     preview: &mut self.preview,
-                                    native_notification_action: &mut self
-                                        .native_notification_action,
                                     recording_hotkey: &mut self.recording_hotkey,
                                 };
                                 (page.tabs[tab].draw)(ui, &mut cx);
@@ -1994,10 +1980,6 @@ impl eframe::App for SettingsApp {
             }
         }
         drop(cfg_guard);
-
-        if let Some(_action) = self.native_notification_action.take() {
-            self.dirty.store(true, Ordering::Release);
-        }
 
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if self.on_screen && !minimized {

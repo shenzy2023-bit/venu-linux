@@ -844,6 +844,36 @@ impl LinuxAppLoop {
                         poller.trigger_refresh();
                     }
                 }
+                ControlCommand::NotifyTest => {
+                    // Settings runs in its own process, so its button cannot
+                    // reach this store: it asks the overlay to raise the toast.
+                    let duration = self.cfg.notch.notifications.toast_duration_secs;
+                    let store = notify::global_store();
+                    crate::ipc::push_test_notification(
+                        &mut store.write(),
+                        self.cfg.language,
+                        duration,
+                    );
+                    changed = true;
+                }
+                ControlCommand::NotifyClear => {
+                    let store = notify::global_store();
+                    crate::ipc::clear_notifications(&mut store.write());
+                    self.state.selected_notification_id = None;
+                    self.state.dirty = true;
+                    changed = true;
+                }
+                ControlCommand::NotifyStatus => {
+                    let item_count = notify::global_store().read().items.len();
+                    let status = crate::ipc::NotifyStatus::now(
+                        self.notifications.is_supported(),
+                        self.cfg.notch.notifications.enabled,
+                        item_count,
+                    );
+                    if let Err(err) = crate::ipc::write_notify_status(&status) {
+                        eprintln!("[venu-notify] failed to publish notification status: {err}");
+                    }
+                }
             }
         }
 

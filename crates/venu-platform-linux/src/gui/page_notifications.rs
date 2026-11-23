@@ -5,7 +5,29 @@ use eframe::egui::{self, Color32, Frame, Margin, Rect, RichText, Rounding, Sense
 use venu_core::config::AppConfig;
 use venu_core::Language;
 
-use super::{paint_glyph, theme, Glyph, NativeNotificationAction, PageCtx, SettingsApp, ToggleExt};
+use super::{paint_glyph, theme, Glyph, PageCtx, SettingsApp, ToggleExt};
+
+/// Warm tone for caveats, matching the other Settings pages.
+const CAUTION: Color32 = Color32::from_rgb(244, 160, 92);
+
+/// The two buttons on the Notifications → Integration tab. Kept as an enum so
+/// the control-socket string each one sends has one source and can be
+/// asserted in a test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotifyAction {
+    Test,
+    Clear,
+}
+
+impl NotifyAction {
+    /// The control-socket command this button sends to the overlay.
+    const fn command(self) -> &'static str {
+        match self {
+            Self::Test => crate::ipc::CMD_NOTIFY_TEST,
+            Self::Clear => crate::ipc::CMD_NOTIFY_CLEAR,
+        }
+    }
+}
 
 impl SettingsApp {
     pub(super) fn tab_notif_general(ui: &mut egui::Ui, cx: &mut PageCtx<'_>) {
@@ -76,22 +98,32 @@ impl SettingsApp {
             .color(theme::text_secondary()),
         );
         ui.add_space(8.0);
-        Self::row_inline(ui, lang.pick("D-Bus listener", "D-Bus dinleyicisi"), |ui| {
-            let mut enabled = cx.cfg.notch.notifications.windows_listener_enabled;
-            if ui
-                .toggle(&mut enabled, lang.pick("Enabled", "Etkin"))
-                .changed()
-            {
-                cx.cfg.notch.notifications.windows_listener_enabled = enabled;
-                *cx.changed = true;
-                *cx.native_notification_action = Some(if enabled {
-                    NativeNotificationAction::Connect
-                } else {
-                    NativeNotificationAction::Disconnect
-                });
-            }
+        // There used to be a "D-Bus listener" switch here. It only wrote a
+        // config field the overlay never read, so it did nothing. The monitor
+        // is started by "Show notifications in the notch" above, and what this
+        // row reports is the overlay's real state, read back over the control
+        // socket.
+        Self::row_inline(ui, lang.pick("D-Bus monitor", "D-Bus izleyicisi"), |ui| {
+            let (state, color) = Self::notify_monitor_state(ui, lang);
+            let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+            ui.painter().circle_filled(dot.center(), 3.5, color);
+            ui.label(RichText::new(state).size(12.0).color(color));
         });
         ui.add_space(4.0);
+        ui.label(
+            RichText::new(lang.pick(
+                "The monitor follows \u{201c}Show notifications in the notch\u{201d} above, so \
+                 there is no second switch to leave stranded. Status comes from the running \
+                 overlay, which has to be running to report it.",
+                "\u{0130}zleyici yukar\u{0131}daki \u{201c}\u{00c7}entikte bildirimleri \
+                 g\u{00f6}ster\u{201d} anahtar\u{0131}na ba\u{011f}l\u{0131}d\u{0131}r; ayr\u{0131} \
+                 bir anahtar yoktur. Durum \u{00e7}al\u{0131}\u{015f}an uygulamadan okunur, bu \
+                 y\u{00fc}zden Venu'nun a\u{00e7}\u{0131}k olmas\u{0131} gerekir.",
+            ))
+            .size(11.0)
+            .color(theme::text_tertiary()),
+        );
+        ui.add_space(8.0);
         ui.label(
             RichText::new(lang.pick(
                 "Venu keeps the latest four in memory for this session only. Clearing them in \
@@ -101,6 +133,92 @@ impl SettingsApp {
             .size(11.0)
             .color(theme::text_tertiary()),
         );
+    }
+
+    /// Asks the running overlay for its monitor state and reports it in the
+    /// user's words. The request is throttled: Settings is a separate process,
+    /// so this is the only way to know whether the D-Bus monitor attached.
+    fn notify_monitor_state(ui: &mut egui::Ui, lang: Language) -> (&'static str, Color32) {
+        let now = ui.input(|i| i.time);
+        let id = egui::Id::new("notif_monitor_status_request");
+        let last = ui
+            .data_mut(|d| d.get_temp::<f64>(id))
+            .unwrap_or(f64::NEG_INFINITY);
+        let requested = now - last >= 2.0;
+        if requested {
+            let _ = crate::ipc::send_control_command(crate::ipc::CMD_NOTIFY_STATUS);
+            ui.data_mut(|d| d.insert_temp(id, now));
+        }
+
+        match crate::ipc::read_notify_status() {
+            Some(status) if !status.notifications_enabled => (
+                lang.pick(
+                    "Paused \u{2014} notifications are off above",
+                    "Duraklat\u{0131}ld\u{0131} \u{2014} bildirimler kapal\u{0131}",
+                ),
+                theme::text_tertiary(),
+            ),
+            Some(status) if status.monitor_connected => (
+                lang.pick("Watching the session bus", "Oturum veriyolu izleniyor"),
+                theme::accent(),
+            ),
+            Some(_) => (
+                lang.pick(
+                    "No session bus, or the monitor was denied",
+                    "Oturum veriyolu yok veya izleyici reddedildi",
+                ),
+                CAUTION,
+            ),
+            // Nothing published yet: either the first reply is still in
+            // flight, or no overlay is running to answer.
+            None if requested => (
+                lang.pick("Checking\u{2026}", "Denetleniyor\u{2026}"),
+                theme::text_tertiary(),
+            ),
+            None => (
+                lang.pick(
+                    "Venu isn't running",
+                    "Venu \u{00e7}al\u{0131}\u{015f}m\u{0131}yor",
+                ),
+                CAUTION,
+            ),
+        }
+    }
+
+    /// Sends one TRY IT button's command to the overlay and records what came
+    /// back, so a failure is shown inline rather than silently ignored.
+    fn run_notify_action(ui: &mut egui::Ui, lang: Language, action: NotifyAction) {
+        let note = match crate::ipc::send_control_command(action.command()) {
+            Ok(true) => (
+                false,
+                match action {
+                    NotifyAction::Test => lang
+                        .pick(
+                            "Sent \u{2014} it should appear on the notch now.",
+                            "G\u{00f6}nderildi \u{2014} \u{00e7}entikte g\u{00f6}r\u{00fc}nmelidir.",
+                        )
+                        .to_owned(),
+                    NotifyAction::Clear => {
+                        lang.pick("Cleared in the notch.", "\u{00c7}entikte temizlendi.").to_owned()
+                    }
+                },
+            ),
+            Ok(false) => (
+                true,
+                lang.pick(
+                    "Venu isn't running. Start it, then try again.",
+                    "Venu \u{00e7}al\u{0131}\u{015f}m\u{0131}yor. Ba\u{015f}lat\u{0131}p tekrar deneyin.",
+                )
+                .to_owned(),
+            ),
+            Err(err) => (true, err),
+        };
+        ui.data_mut(|d| d.insert_temp(Self::notify_note_id(), note));
+    }
+
+    /// Where the TRY IT buttons leave their last reply.
+    fn notify_note_id() -> egui::Id {
+        egui::Id::new("notif_try_it_note")
     }
 
     /// Names offered as one-click additions to the allowed apps.
@@ -464,24 +582,49 @@ impl SettingsApp {
                 .button(lang.pick("Send a test notification", "Test bildirimi g\u{00f6}nder"))
                 .clicked()
             {
-                venu_core::notch::notify::global_store().write().push(
-                    "Venu",
-                    lang.pick("This is a test", "Bu bir test bildirimi"),
-                    lang.pick(
-                        "Alerts from your allowed apps will look like this.",
-                        "\u{0130}zinli uygulamalardan gelen uyar\u{0131}lar b\u{00f6}yle g\u{00f6}r\u{00fc}n\u{00fc}r.",
-                    ),
-                    venu_core::notch::notify::NotificationLevel::Info,
-                    cfg.notch.notifications.toast_duration_secs,
-                    &[],
-                );
+                Self::run_notify_action(ui, lang, NotifyAction::Test);
             }
             if ui
                 .button(lang.pick("Clear all notifications", "T\u{00fc}m bildirimleri temizle"))
                 .clicked()
             {
-                venu_core::notch::notify::global_store().write().clear_all();
+                Self::run_notify_action(ui, lang, NotifyAction::Clear);
             }
         });
+        if let Some((failed, note)) =
+            ui.data_mut(|d| d.get_temp::<(bool, String)>(Self::notify_note_id()))
+        {
+            ui.add_space(4.0);
+            ui.label(RichText::new(note).size(11.0).color(if failed {
+                CAUTION
+            } else {
+                theme::text_tertiary()
+            }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::ControlCommand;
+
+    /// The buttons talk to the overlay over the control socket. If a button's
+    /// string stopped matching a parsed command, the click would be silently
+    /// dropped by the server (it answers `err`), which is exactly the bug this
+    /// page used to have.
+    #[test]
+    fn try_it_buttons_send_wire_commands_the_overlay_dispatches() {
+        assert_eq!(NotifyAction::Test.command(), "notify-test");
+        assert_eq!(NotifyAction::Clear.command(), "notify-clear");
+
+        assert_eq!(
+            ControlCommand::from_wire(NotifyAction::Test.command()),
+            Some(ControlCommand::NotifyTest)
+        );
+        assert_eq!(
+            ControlCommand::from_wire(NotifyAction::Clear.command()),
+            Some(ControlCommand::NotifyClear)
+        );
     }
 }

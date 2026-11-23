@@ -1,6 +1,7 @@
-//! Global shortcut plumbing that does not touch Win32: key names to virtual
-//! key codes, and modifier flags for `RegisterHotKey`. Kept pure so it can be
-//! tested on any platform.
+//! Global shortcut plumbing that touches no OS: key names to virtual key codes
+//! and modifier flags for `RegisterHotKey` (Windows), and to XKB keysym names
+//! and modifier names for the `GlobalShortcuts` portal (Linux). Kept pure so
+//! it can be tested on any platform.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -36,6 +37,194 @@ pub fn status(index: usize) -> HotkeyStatus {
         Some(2) => HotkeyStatus::InUse,
         _ => HotkeyStatus::Off,
     }
+}
+
+/// A key, named independently of any toolkit.
+///
+/// Windows turns it into a virtual key code for `RegisterHotKey`; Linux turns
+/// it into an XKB keysym name for the GlobalShortcuts portal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    /// A letter, digit or punctuation key, upper-cased.
+    Char(char),
+    /// `F1`..=`F24`.
+    F(u8),
+    Escape,
+    Tab,
+    Space,
+    Enter,
+    Backspace,
+    Insert,
+    Delete,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Left,
+    Up,
+    Right,
+    Down,
+}
+
+impl Key {
+    /// Parses a key named the way the Settings recorder and egui name it:
+    /// `N`, `7`, `F5`, `Space`, `Left`, `Semicolon`.
+    pub fn parse(name: &str) -> Option<Key> {
+        let name = name.trim();
+        if let Some(n) = name.strip_prefix('F').and_then(|n| n.parse::<u8>().ok()) {
+            return (1..=24).contains(&n).then_some(Key::F(n));
+        }
+        let mut chars = name.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            if c.is_ascii_alphanumeric() {
+                return Some(Key::Char(c.to_ascii_uppercase()));
+            }
+        }
+        let key = match name {
+            "Space" => Key::Space,
+            "Enter" => Key::Enter,
+            "Tab" => Key::Tab,
+            "Backspace" => Key::Backspace,
+            "Escape" => Key::Escape,
+            "Insert" => Key::Insert,
+            "Delete" => Key::Delete,
+            "Home" => Key::Home,
+            "End" => Key::End,
+            "PageUp" => Key::PageUp,
+            "PageDown" => Key::PageDown,
+            "Left" => Key::Left,
+            "Up" => Key::Up,
+            "Right" => Key::Right,
+            "Down" => Key::Down,
+            "Semicolon" => Key::Char(';'),
+            "Equals" => Key::Char('='),
+            "Plus" => Key::Char('+'),
+            "Comma" => Key::Char(','),
+            "Minus" => Key::Char('-'),
+            "Period" => Key::Char('.'),
+            "Slash" => Key::Char('/'),
+            "Questionmark" => Key::Char('?'),
+            "Backtick" => Key::Char('`'),
+            "OpenBracket" => Key::Char('['),
+            "Backslash" => Key::Char('\\'),
+            "CloseBracket" => Key::Char(']'),
+            "Quote" => Key::Char('\''),
+            "Colon" => Key::Char(':'),
+            "Pipe" => Key::Char('|'),
+            _ => return None,
+        };
+        Some(key)
+    }
+
+    /// The XKB keysym name the portal expects in a `preferred_trigger`:
+    /// `n`, `F5`, `space`, `Page_Up`.
+    pub fn keysym(self) -> String {
+        match self {
+            Key::Char(c) => char_keysym(c),
+            Key::F(n) => format!("F{n}"),
+            Key::Escape => "Escape".to_owned(),
+            Key::Tab => "Tab".to_owned(),
+            Key::Space => "space".to_owned(),
+            Key::Enter => "Return".to_owned(),
+            Key::Backspace => "BackSpace".to_owned(),
+            Key::Insert => "Insert".to_owned(),
+            Key::Delete => "Delete".to_owned(),
+            Key::Home => "Home".to_owned(),
+            Key::End => "End".to_owned(),
+            Key::PageUp => "Page_Up".to_owned(),
+            Key::PageDown => "Page_Down".to_owned(),
+            Key::Left => "Left".to_owned(),
+            Key::Up => "Up".to_owned(),
+            Key::Right => "Right".to_owned(),
+            Key::Down => "Down".to_owned(),
+        }
+    }
+}
+
+fn char_keysym(c: char) -> String {
+    let name = match c {
+        ';' => "semicolon",
+        '=' => "equal",
+        '+' => "plus",
+        ',' => "comma",
+        '-' => "minus",
+        '.' => "period",
+        '/' => "slash",
+        '?' => "question",
+        '`' => "grave",
+        '[' => "bracketleft",
+        '\\' => "backslash",
+        ']' => "bracketright",
+        '\'' => "apostrophe",
+        ':' => "colon",
+        '|' => "bar",
+        other => return other.to_ascii_lowercase().to_string(),
+    };
+    name.to_owned()
+}
+
+/// The four modifiers the GlobalShortcuts portal understands. Super, Meta and
+/// Win are the same key, which the portal spells `LOGO`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinuxModifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub logo: bool,
+}
+
+impl LinuxModifiers {
+    pub fn from_hotkey(hotkey: &Hotkey) -> Self {
+        Self {
+            ctrl: hotkey.ctrl,
+            alt: hotkey.alt,
+            shift: hotkey.shift,
+            logo: hotkey.win,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !(self.ctrl || self.alt || self.shift || self.logo)
+    }
+
+    /// `CTRL+ALT+n`: the portal's `preferred_trigger` syntax.
+    pub fn trigger(&self, key: Key) -> String {
+        let keysym = key.keysym();
+        let mut parts: Vec<&str> = Vec::with_capacity(5);
+        if self.ctrl {
+            parts.push("CTRL");
+        }
+        if self.alt {
+            parts.push("ALT");
+        }
+        if self.shift {
+            parts.push("SHIFT");
+        }
+        if self.logo {
+            parts.push("LOGO");
+        }
+        parts.push(keysym.as_str());
+        parts.join("+")
+    }
+}
+
+/// `(modifiers, key)` for the GlobalShortcuts portal, or `None` when the
+/// shortcut has no modifier or names a key Linux cannot bind. A shortcut
+/// without a modifier would swallow that key in every app, so it is refused
+/// here just as on Windows.
+pub fn linux_registration(hotkey: &Hotkey) -> Option<(LinuxModifiers, Key)> {
+    let key = Key::parse(&hotkey.key)?;
+    let modifiers = LinuxModifiers::from_hotkey(hotkey);
+    if modifiers.is_empty() {
+        return None;
+    }
+    Some((modifiers, key))
+}
+
+/// The portal `preferred_trigger` string for a shortcut, e.g. `CTRL+ALT+n`.
+/// Also what Settings validates a recorded shortcut with on Linux.
+pub fn portal_trigger(hotkey: &Hotkey) -> Option<String> {
+    linux_registration(hotkey).map(|(modifiers, key)| modifiers.trigger(key))
 }
 
 /// `RegisterHotKey` modifier flags.
@@ -150,5 +339,74 @@ mod tests {
         assert_eq!(registration(&bare), None);
         assert_eq!(registration(&Hotkey::ctrl_alt("Paste")), None);
         assert_eq!(ctrl_alt_n.label(), "Ctrl + Alt + N");
+    }
+
+    #[test]
+    fn parses_linux_keys_and_their_keysym_names() {
+        assert_eq!(Key::parse("N"), Some(Key::Char('N')));
+        assert_eq!(Key::parse("n"), Some(Key::Char('N')));
+        assert_eq!(Key::parse("n").map(Key::keysym).as_deref(), Some("n"));
+        assert_eq!(Key::parse("C").map(Key::keysym).as_deref(), Some("c"));
+        assert_eq!(Key::parse("7").map(Key::keysym).as_deref(), Some("7"));
+        assert_eq!(Key::parse("F5"), Some(Key::F(5)));
+        assert_eq!(Key::parse("F5").map(Key::keysym).as_deref(), Some("F5"));
+        assert_eq!(Key::parse("F25"), None);
+        assert_eq!(Key::parse("F0"), None);
+        assert_eq!(Key::parse("Left").map(Key::keysym).as_deref(), Some("Left"));
+        assert_eq!(
+            Key::parse("PageUp").map(Key::keysym).as_deref(),
+            Some("Page_Up")
+        );
+        assert_eq!(
+            Key::parse("Space").map(Key::keysym).as_deref(),
+            Some("space")
+        );
+        assert_eq!(
+            Key::parse("Semicolon").map(Key::keysym).as_deref(),
+            Some("semicolon")
+        );
+        assert_eq!(Key::parse("Copy"), None);
+    }
+
+    #[test]
+    fn linux_accepts_super_and_the_usual_keys() {
+        let super_k = Hotkey {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: true,
+            key: "K".to_owned(),
+        };
+        assert_eq!(
+            linux_registration(&super_k).map(|(m, _)| m.logo),
+            Some(true)
+        );
+        assert_eq!(portal_trigger(&super_k).as_deref(), Some("LOGO+k"));
+
+        let ctrl_alt_n = Hotkey::ctrl_alt("N");
+        assert_eq!(portal_trigger(&ctrl_alt_n).as_deref(), Some("CTRL+ALT+n"));
+
+        let super_shift_f5 = Hotkey {
+            ctrl: false,
+            alt: false,
+            shift: true,
+            win: true,
+            key: "F5".to_owned(),
+        };
+        assert_eq!(
+            portal_trigger(&super_shift_f5).as_deref(),
+            Some("SHIFT+LOGO+F5")
+        );
+
+        // Bare keys, and keys Linux has no keysym for, are refused.
+        let bare = Hotkey {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+            key: "N".to_owned(),
+        };
+        assert_eq!(linux_registration(&bare), None);
+        assert_eq!(portal_trigger(&Hotkey::ctrl_alt("Paste")), None);
     }
 }
