@@ -32,7 +32,7 @@ target/release/venu --smoke-secs 5     # headless-ish smoke run, exits by itself
 ./packaging/linux/install.sh --dry-run # then without flag; --enable-service for systemd
 ```
 
-Expected baseline: all **246 tests** pass (`core 145`, `linux 76`, `golden 13`, `renderer 7`, `e2e 5`; with `--no-default-features`: `linux 75`).
+Expected baseline: all **295 tests** pass (`core 158`, `linux 105`, `golden 13`, `renderer 7`, `e2e 6`, `CLI 6`; with `--no-default-features`: `linux 104`).
 Root `Cargo.toml` enables `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`).
 
 CLI: `venu`, `--settings`, `--toggle`, `--click-through`, `--output <name>`,
@@ -41,7 +41,7 @@ CLI: `venu`, `--settings`, `--toggle`, `--click-through`, `--output <name>`,
 ## Rules for agents
 
 1. Put logic in `venu-core` when it has no OS dependency, and unit-test it there. Platform crates should only do I/O, rendering and protocol glue.
-2. Keep Linux and Windows backends behaviourally in sync. When changing core config/state, check `venu-platform-win` still compiles in principle (it is cfg-gated, so `cargo check` on Linux will not prove it).
+2. Keep Linux and Windows backends behaviourally in sync. `venu-platform-win` is a cfg-gated copy that **does not compile** today (its files still import the pre-split `crate::config` / `crate::notch::state` paths) and no CI job targets Windows; treat `venu-src/` as the behavioural reference until a `windows-check` CI job exists.
 3. Always pass `--offline`. Never add a dependency without checking it is already in `Cargo.lock` or the user approves network use.
 4. Warnings are errors (`-D warnings`). Fix, don't `#[allow]`.
 5. Wayland constraints are real: no global pointer/hotkey grabs, no foreign window access. Use layer-shell, portals, D-Bus. Don't hack around them (no X11/XWayland fallbacks, no uinput).

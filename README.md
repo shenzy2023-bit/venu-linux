@@ -17,9 +17,9 @@ Built with `smithay-client-toolkit` (`wlr-layer-shell` + `ext_background_effect_
 ## Features
 
 - **Notch layouts:** Resting pill, 3-segment split pill, and satellite pods beside the notch, driven by spring animations and rendered over `wlr-layer-shell`.
-- **13 slides:** Status checklist, Clock, Now Playing (MPRIS2 + PipeWire audio bars), Notifications (`org.freedesktop.Notifications` + local webhook), Wallpaper preview + Plasma accent extraction, Marquee, multi-provider AI Usage (`Claude`, `Codex`, `Antigravity` via `codexbar` + `/usage` webhook), System Stats (`sysinfo` + optional NVIDIA NVML + UPower), Focus Timer, Calendar (`.ics` recurrence), Quick Toggles (mic/sound/dark mode/keep awake), Shelf, and in-memory Clipboard history.
+- **13 slides:** Status checklist, Clock, Now Playing (MPRIS2 metadata, artwork, transport, position; the equaliser wave is still a placeholder pending a real peak meter), Notifications (`org.freedesktop.Notifications` + local webhook), Wallpaper preview + Plasma accent extraction, Marquee, multi-provider AI Usage (`Claude`, `Codex`, `Antigravity`, `OpenCode Go` via `codexbar` + `/usage` webhook), System Stats (`sysinfo` + optional NVIDIA NVML + UPower), Focus Timer, Calendar (`.ics` recurrence), Quick Toggles (mic/sound/dark mode/keep awake), Shelf, and in-memory Clipboard history.
 - **Languages:** Switchable English (`EN`) and Turkish (`TR`) interface across the notch, tray menu, context menu, and Settings window (`Preferences › Language / Dil`).
-- **Themes & border effects:** 6 surface themes (`Dark`, `Light`, `Frosted`, `Transparent`, `Blurred`, `Acrylic`) with `ext_background_effect_v1` blur on KWin, plus 9 border effects (Rainbow, Glass Shine, Sweeps, Breathe, Aurora, Comet, Neon, Heartbeat, Fire).
+- **Themes & border effects:** 6 surface themes (`Dark`, `Light`, `Frosted`, `Transparent`, `Blurred`, `Acrylic`) with `ext_background_effect_v1` blur on KWin, plus 11 border effects (Rainbow, Glass Shine, three Colour Sweeps, Breathe, Aurora, Comet, Neon, Heartbeat, Fire) — 12 entries including Off.
 - **Screen overlays:** Click-through Edge Marquee strips on 1–4 screen borders and periodic FlashScreen text/image reminders.
 - **Desktop integration:** FreeDesktop StatusNotifierItem tray icon (`ksni`), autostart `.desktop` entry, single-instance control socket, and a separate `--settings` window process (`eframe`/`egui`).
 
@@ -104,7 +104,7 @@ Multi-provider usage polling (`codexbar usage --provider all --format json --jso
 - `crates/venu-core` — Platform-independent state machine, geometry, layout, config, calendar, timers, and `Renderer2D` painter.
 - `crates/venu-platform-linux` — Wayland layer-shell loop, `tiny-skia`/`cosmic-text` renderer, D-Bus bridges, IPC/webhook servers, and `egui` Settings UI.
 - `crates/venu` — Application entrypoint and CLI parser.
-- `crates/venu-platform-win` — **Upstream Windows reference backend.** Retained as read-only reference; **not maintained, compiled, or tested in this Linux fork.**
+- `crates/venu-platform-win` — **Upstream Windows reference backend.** Retained as a read-only copy; it does **not** compile today (its files still import the pre-split `crate::config` / `crate::notch::state` paths) and no CI job targets Windows. See `docs/port/parity-ledger.md`.
 
 To inspect the full upstream Windows repository locally (ignored by git):
 

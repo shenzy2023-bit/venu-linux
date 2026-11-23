@@ -114,6 +114,29 @@ impl LinuxAppLoop {
                     return;
                 }
             }
+            // The resting pill's own transport buttons are targets too; check
+            // them before the open gesture, which would otherwise swallow the
+            // click (upstream's `pill_targets` runs first for the same reason).
+            if let Some(target) = self.target_at(shape, x, y) {
+                match target.hit {
+                    Hit::Pill(0) => {
+                        self.media.prev_track();
+                        self.request_redraw();
+                        return;
+                    }
+                    Hit::Pill(1) => {
+                        self.media.play_pause();
+                        self.request_redraw();
+                        return;
+                    }
+                    Hit::Pill(_) => {
+                        self.media.next_track();
+                        self.request_redraw();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             if plain_click_opens(&self.cfg.notch.input) {
                 self.state.open_sticky();
                 self.request_redraw();

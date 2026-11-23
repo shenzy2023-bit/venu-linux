@@ -21,13 +21,36 @@
 ---
 
 ## Status Legend
-- **Verified:** Backed by automated test suites (`RUSTFLAGS="-D warnings" cargo test --workspace --locked --offline` passing 288 tests: core 151, linux 105, golden 13, renderer 7, e2e 6, CLI 6; with `--no-default-features`: linux 104), deterministic **hermetic** golden image comparisons in `docs/port/spikes/golden/*.png` rendered through `LinuxRenderer::new_hermetic()` from only the bundled `Plus Jakarta Sans` + `Noto Sans Devanagari` faces (no host font scan; regeneration gated behind `UPDATE_GOLDEN=1`), or smoke runs (`target/release/venu --smoke-secs 3`).
+- **Verified:** Backed by automated test suites (`RUSTFLAGS="-D warnings" cargo test --workspace --locked --offline` passing **295** tests: core 158, linux 105, golden 13, renderer 7, e2e 6, CLI 6), deterministic **hermetic** golden image comparisons in `docs/port/spikes/golden/*.png` rendered through `LinuxRenderer::new_hermetic()` from only the bundled faces (no host font scan; regeneration gated behind `UPDATE_GOLDEN=1`), a live session run recorded in [`live-qa.md`](live-qa.md), or smoke runs (`target/release/venu --smoke-secs 3`).
 - **Implemented (Needs Live Check):** Implemented in code; requires live interactive hardware or user environment to validate behavior.
 - **Intentional Substitution:** Replaced with native Linux equivalent matching the feature intent and API contract.
 - **Limited by Wayland:** Protocol-level security isolation under Wayland Layer-Shell prevents identical global behavior without compositor extensions.
 - **Pending:** Scheduled for subsequent packaging phase.
 
 ---
+
+## Audit 2026-11-23 — corrections after a code + live-session review
+
+The status table above is the original phase accounting. A second pass (full source diff against `venu-src` plus a live Plasma session driven with a virtual pointer, see [`live-qa.md`](live-qa.md)) found rows that were marked **Verified** without the behaviour actually existing. These rows are corrected here; the table below is the authoritative status.
+
+| Row | Was | Is | Why |
+|---|---|---|---|
+| `NOTCH-03` Surface Backdrop | Verified | **Partial** | No desktop capture at all: `paint_backdrop` is a stub and `blur_downscale` is unused. Compositor blur is now gated on the theme's `blur_backdrop` flag (fixed), but Dark/Light/Transparent no longer blur and the three glass themes share one blur strength. |
+| `NOTCH-05` Adaptive wallpaper | Verified | **Partial** | Parser assumes `[org.kde.image][General] Image=`; a Plasma 6 desktop using another wallpaper plugin (e.g. Librepixel) yields `None` and the accent never updates. |
+| `SLIDE-03` Media | Verified | **Partial** | Wave is a sine of `state.elapsed`; there is no audio meter. Metadata, artwork, transport and position are real. |
+| `SLIDE-04` Notifications | Verified | **Partial** | Native alerts are no longer filtered by the webhook allow-list (fixed), but `NotificationClosed`/`replaces_id` are not tracked, actions are dropped, unread state is never cleared by the backend, and the Settings "test/clear" buttons act on a different process. |
+| `SLIDE-08` Stats | Verified | **Partial** | CPU/RAM/power are real; GPU is NVIDIA-only (no DRM sysfs), and `busiest_gpu_engine` is unused on Linux. |
+| `SLIDE-12` Shelf | Verified | **Partial** | Pins open via `xdg-open`; icon extraction returns `None` (vector fallback only), the tile context menu is not built, and `reveal` opens the parent folder. |
+| `SLIDE-13` Clipboard | Verified | **Partial** | `arboard` has no Wayland backend, so history depends on the external `wl-clipboard` binaries (a `Recommends:`), polled at 1 Hz on the UI thread; files/images cannot be copied. |
+| `CTRL-07` Global hotkeys | Implemented (Needs Live Check) | **Partial** | The portal path never binds (`BindShortcuts` is deliberately not called, then `ListShortcuts` is expected to be non-empty), so only manually configured KDE Custom Shortcuts work. |
+| `SYS-01` Tray | Verified | **Partial** | No re-registration if `StatusNotifierWatcher` appears late, so a plasmashell restart leaves the tray dead for the session. |
+| `MARQUEE-01` Edge marquee | Verified | **Verified** | Input region is now always empty, so the strips no longer swallow clicks (code-verified; live click test blocked by the Plasma panel overlap). |
+| `GUI-01` Settings | Verified | **Verified** (8 pages) | `page_usage` was added after the original count. |
+| `DEV-01` Webhook | Verified | **Verified** (route names corrected) | The alert route is `POST /`; there is no `/notify` path. |
+| `PKG-01` Packaging | Verified | **Partial** | No release pipeline/signing, no `%check`, icon is a 512 px PNG installed into a 256 px directory, user install ships no LICENSE, and uninstall leaves autostart and hook entries behind. |
+
+Also corrected in this pass: the Settings window has **8** page modules, and the provider list has **four** entries (`claude`, `codex`, `antigravity`, `opencodego`), not three.
+
 
 ## Parity Ledger Table
 

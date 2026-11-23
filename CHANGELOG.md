@@ -2,6 +2,24 @@
 
 All notable changes to the Linux port of Venu are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- Native desktop notifications are no longer filtered by the webhook allow-list; alerts from any app now raise a notch toast, matching the Windows build. (Live-verified: an unlisted app produced no toast before, and does now.)
+- The closed pill's prev / play-pause / next buttons are real targets again; the painted transport row used to be unclickable because no `Hit::Pill` target was ever produced, and the closed-click path never consulted targets anyway.
+- Clicking a resting alert toast opens the notification detail (upstream parity) instead of doing nothing.
+- Edge marquee strips no longer grab pointer input; every enabled edge used to swallow clicks while click-through was off.
+- Charging, unplugged and low-battery alerts are ported (`venu-core::notch::battery`, EN/TR), so the Settings switch is no longer inert.
+- Compositor blur is only requested by themes whose palette asks for a blurred backdrop; Dark/Light/Transparent stay sharp, and the three glass themes are no longer identical.
+- Bundled static Geist / Geist Mono / Plus Jakarta Sans / Noto Devanagari faces: Medium, SemiBold and Bold now resolve inside the requested family instead of silently falling back to a host font. Unknown Windows family names (`Segoe UI`, `Microsoft YaHei`, …) resolve to the bundled default.
+- Text layout honours the rectangle's height and uses a real ellipsis, so wrapped notification bodies no longer spill out of their box.
+- The resting slide is written back to `config.json` after a quiet beat, as the config documentation promised.
+- `pactl` is queried with `LC_ALL=C`, so a Turkish locale can no longer make the mute switch read `None`.
+- The hover peek growth is back to the Windows value (10 px, was drifts to 6 px).
+
+### Added
+- `docs/port/live-qa.md`: the first live Plasma 6 Wayland session driven end-to-end by the agent (hover, wheel, right-click menu, notifications, toast click, pill transport, slide persistence).
+
 ## [v0.6.1-linux.1] - 2026-11-20
 
 Based on upstream Windows Venu `v0.6.1` (`imnakul/venu---Dynamic-Notch-for-Windows`).
@@ -18,5 +36,5 @@ Based on upstream Windows Venu `v0.6.1` (`imnakul/venu---Dynamic-Notch-for-Windo
 
 ### Security & Hardening
 - Unified `0700` private directory enforcement (`runtime_dir`) across `venu-agent.sock`, `venu-webhook.token`, and `venu-control.sock` (including `/tmp/venu-<uid>/` fallback).
-- Strict `xdg-open` target validation allowing only `http://`, `https://`, or canonicalized existing local filesystem paths.
+- Strict `xdg-open` target validation allowing only `http://`, `https://`, or a local path without control characters or a leading `-` (the check does not canonicalise or test existence; `window/helpers.rs` adds the path checks it needs).
 - Deterministic `UPDATE_GOLDEN=1` golden render verification without modifying tracked PNGs during normal test runs.
