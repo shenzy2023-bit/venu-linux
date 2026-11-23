@@ -14,7 +14,7 @@ use eframe::egui::{
 
 use venu_core::config::{AppConfig, BorderEffect, BorderEffectConfig, ShapeConfig, SlideKind};
 use venu_core::notch::geom::NotchShape;
-use venu_core::notch::paint::{PaintInputs, Painter, Scene};
+use venu_core::notch::paint::{PaintArgs, PaintInputs, Painter, Scene};
 use venu_core::notch::state::NotchState;
 
 use crate::renderer::LinuxRenderer;
@@ -139,7 +139,17 @@ pub fn show(
             painter, renderer, ..
         } = &mut *cache;
         painter.paint(
-            renderer, win_w, win_h, scale, &cfg, &state, shape, &scene, &inputs,
+            renderer,
+            PaintArgs {
+                width: win_w,
+                height: win_h,
+                scale,
+                cfg: &cfg,
+                state: &state,
+                shape,
+                scene: &scene,
+                inputs: &inputs,
+            },
         );
         let pixmap = cache.renderer.pixmap();
         let image = ColorImage::from_rgba_premultiplied(

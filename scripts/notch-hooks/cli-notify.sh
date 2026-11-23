@@ -49,7 +49,32 @@ print(json.dumps({
 }, separators=(",", ":")))
 ' "$TITLE" "$BODY" "$LEVEL" "$APP" "$DURATION" 2>/dev/null)"
 else
-    PAYLOAD="{\"app\":\"${APP}\",\"title\":\"${TITLE}\",\"body\":\"${BODY}\",\"level\":\"${LEVEL}\",\"duration\":${DURATION}}"
+    # No python3: build the JSON by hand, but keep every value inert. Control
+    # characters (including newlines and tabs) are dropped, then backslashes and
+    # quotes are escaped so a title can never break out of its JSON string.
+    json_escape() {
+        local value
+        value=$(printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177')
+        value=${value//\\/\\\\}
+        value=${value//\"/\\\"}
+        printf '%s' "$value"
+    }
+
+    SAFE_APP="$(json_escape "$APP")"
+    SAFE_TITLE="$(json_escape "$TITLE")"
+    SAFE_BODY="$(json_escape "$BODY")"
+    SAFE_LEVEL="$(json_escape "$LEVEL")"
+    case "$SAFE_LEVEL" in
+        info|success|warning|action) ;;
+        *) SAFE_LEVEL="info" ;;
+    esac
+
+    SAFE_DURATION="$DURATION"
+    case "$SAFE_DURATION" in
+        ''|.|*[!0-9.]*|*.*.*) SAFE_DURATION="4.5" ;;
+    esac
+
+    PAYLOAD="{\"app\":\"${SAFE_APP}\",\"title\":\"${SAFE_TITLE}\",\"body\":\"${SAFE_BODY}\",\"level\":\"${SAFE_LEVEL}\",\"duration\":${SAFE_DURATION}}"
 fi
 
 if [ -n "$PAYLOAD" ]; then
@@ -67,11 +92,30 @@ if [ -n "$PAYLOAD" ]; then
         elif command -v nc >/dev/null 2>&1; then
             LEN=$(printf '%s' "$PAYLOAD" | wc -c | tr -d ' ')
             if [ -n "$TOKEN" ]; then
-                printf 'POST / HTTP/1.1\r\nHost: %s:%s\r\nContent-Type: application/json\r\nAuthorization: Bearer %s\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' \
-                    "$HOST" "$PORT" "$TOKEN" "$LEN" "$PAYLOAD" | nc -w 2 "$HOST" "$PORT" >/dev/null 2>&1 || true
+                {
+                    cat <<EOF
+POST / HTTP/1.1
+Host: ${HOST}:${PORT}
+Content-Type: application/json
+Authorization: Bearer ${TOKEN}
+Content-Length: ${LEN}
+Connection: close
+
+EOF
+                    printf '%s' "$PAYLOAD"
+                } | nc -w 2 "$HOST" "$PORT" >/dev/null 2>&1 || true
             else
-                printf 'POST / HTTP/1.1\r\nHost: %s:%s\r\nContent-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' \
-                    "$HOST" "$PORT" "$LEN" "$PAYLOAD" | nc -w 2 "$HOST" "$PORT" >/dev/null 2>&1 || true
+                {
+                    cat <<EOF
+POST / HTTP/1.1
+Host: ${HOST}:${PORT}
+Content-Type: application/json
+Content-Length: ${LEN}
+Connection: close
+
+EOF
+                    printf '%s' "$PAYLOAD"
+                } | nc -w 2 "$HOST" "$PORT" >/dev/null 2>&1 || true
             fi
         fi
     fi

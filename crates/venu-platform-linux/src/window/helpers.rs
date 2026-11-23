@@ -144,6 +144,20 @@ fn spawn_xdg_open(target: &str) {
 }
 
 impl LinuxAppLoop {
+    /// Re-syncs the edge overlay only when its inputs changed.
+    ///
+    /// `sync` deep-compares the whole config to decide whether to redraw, and
+    /// calling that on every dispatched event is real work for nothing: the
+    /// revision is bumped exactly where the config, the surface or the output
+    /// changed, so everything else skips it.
+    pub(super) fn sync_edge_overlay_if_needed(&mut self, qh: &QueueHandle<Self>) {
+        if self.overlay_sync_rev == self.last_overlay_sync_rev {
+            return;
+        }
+        self.last_overlay_sync_rev = self.overlay_sync_rev;
+        self.sync_edge_overlay(qh);
+    }
+
     pub(super) fn sync_edge_overlay(&mut self, qh: &QueueHandle<Self>) {
         self.edge_overlay.sync(
             &self.cfg,

@@ -13,7 +13,7 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use venu_core::config::MouseTrigger;
+use venu_core::config::{InputConfig, MouseTrigger};
 use venu_core::notch::geom::NotchShape;
 use venu_core::notch::layout::{self, Hit, ShelfRow, Target};
 use venu_core::notch::notify;
@@ -51,6 +51,17 @@ pub(super) fn matches_mouse_trigger(
     }
 }
 
+/// Whether a plain left click on the closed pill opens it.
+///
+/// A middle-click or side-button trigger leaves plain clicks alone, and so do
+/// the modifier triggers: a closed Wayland layer surface never receives the
+/// modifier keys, so those can never fire there. Keeping plain click working
+/// is what stops a config carried over from Windows from locking the user out.
+pub(super) fn plain_click_opens(input: &InputConfig) -> bool {
+    input.open_with.clicks()
+        && (input.mouse_trigger == MouseTrigger::Off || input.mouse_trigger.needs_modifiers())
+}
+
 impl LinuxAppLoop {
     pub(super) fn target_at(&self, shape: NotchShape, x: f32, y: f32) -> Option<Target> {
         scene::target_at(&self.cfg, &self.state, shape, self.target_context(), x, y)
@@ -77,9 +88,7 @@ impl LinuxAppLoop {
             if self.state.editing {
                 self.state.cancel_edit();
             }
-            if self.cfg.notch.input.open_with.clicks()
-                && self.cfg.notch.input.mouse_trigger == MouseTrigger::Off
-            {
+            if plain_click_opens(&self.cfg.notch.input) {
                 self.state.open_sticky();
                 self.request_redraw();
             }
@@ -182,29 +191,46 @@ impl LinuxAppLoop {
     }
 
     fn flip_toggle(&mut self, toggle: Toggle) {
+        // The flip itself stays here: it is a user action, it needs `&mut`, and
+        // waiting for the poller's next cycle would make the switch feel dead.
+        // What it does not do is read the daemon back — that is the poller's job.
+        let mut next = self.toggle_states;
         match toggle {
             Toggle::Mic => {
-                let next = !self.audio.mic_muted().unwrap_or(false);
-                self.audio.set_mic_muted(next);
+                let muted = !self.audio.mic_muted().unwrap_or(false);
+                self.audio.set_mic_muted(muted);
+                next.mic = Some(!muted);
             }
             Toggle::Sound => {
-                let next = !self.audio.is_muted().unwrap_or(false);
-                self.audio.set_muted(next);
+                let muted = !self.audio.is_muted().unwrap_or(false);
+                self.audio.set_muted(muted);
+                next.sound = Some(!muted);
             }
             Toggle::DarkMode => {
-                let next = !self.toggles.is_dark_mode().unwrap_or(false);
-                if let Err(err) = self.toggles.set_dark_mode(next) {
-                    eprintln!("[venu-toggles] dark mode toggle failed: {err}");
+                let dark = !self.toggles.is_dark_mode().unwrap_or(false);
+                match self.toggles.set_dark_mode(dark) {
+                    Ok(()) => next.dark = Some(dark),
+                    Err(err) => eprintln!("[venu-toggles] dark mode toggle failed: {err}"),
                 }
             }
             Toggle::KeepAwake => {
-                let next = !self.toggles.is_keep_awake();
-                if let Err(err) = self.toggles.set_keep_awake(next) {
-                    eprintln!("[venu-toggles] keep-awake toggle failed: {err}");
+                let awake = !self.toggles.is_keep_awake();
+                match self.toggles.set_keep_awake(awake) {
+                    Ok(()) => next.awake = awake,
+                    Err(err) => eprintln!("[venu-toggles] keep-awake toggle failed: {err}"),
                 }
             }
         }
-        self.refresh_toggle_states();
+        // Keep-awake is a cookie this process owns, so the local value is the
+        // only truth for it, whatever the click did.
+        next.awake = self.toggles.is_keep_awake();
+        if next != self.toggle_states {
+            self.toggle_states = next;
+        }
+
+        // Ask the poller for the authoritative values on its own thread: no
+        // `wpctl`/`kreadconfig6` spawn on the UI thread for a click.
+        self.system_poller.trigger_refresh();
     }
 }
 
@@ -307,7 +333,14 @@ impl PointerHandler for LinuxAppLoop {
                     } else if button == BTN_LEFT {
                         self.handle_left_click(pos.0, pos.1);
                     } else if button == BTN_RIGHT {
-                        self.open_context_menu(pos.0, pos.1);
+                        let menu_allowed = if self.state.is_open() {
+                            self.cfg.notch.input.menu_on_panel
+                        } else {
+                            self.cfg.notch.input.menu_on_pill
+                        };
+                        if menu_allowed {
+                            self.open_context_menu(pos.0, pos.1);
+                        }
                     } else if button == BTN_MIDDLE
                         && self.cfg.notch.input.mouse_trigger == MouseTrigger::Off
                     {

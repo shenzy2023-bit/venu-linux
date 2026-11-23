@@ -12,14 +12,20 @@ use wayland_client::{
 use super::LinuxAppLoop;
 
 impl LinuxAppLoop {
-    pub(super) fn sync_keyboard_interactivity(&mut self) {
-        let desired = if self.state.editing || self.menu.is_some() {
+    /// The keyboard mode the current state asks for: exclusive while typing or
+    /// with the menu up, on demand while the panel is open, none while closed.
+    pub(super) fn desired_keyboard_interactivity(&self) -> KeyboardInteractivity {
+        if self.state.editing || self.menu.is_some() {
             KeyboardInteractivity::Exclusive
         } else if self.state.is_open() {
             KeyboardInteractivity::OnDemand
         } else {
             KeyboardInteractivity::None
-        };
+        }
+    }
+
+    pub(super) fn sync_keyboard_interactivity(&mut self) {
+        let desired = self.desired_keyboard_interactivity();
         if desired != self.keyboard_interactivity {
             if let Some(layer) = self.layer.as_ref() {
                 layer.set_keyboard_interactivity(desired);
@@ -66,12 +72,16 @@ impl KeyboardHandler for LinuxAppLoop {
     ) {
         match event.keysym {
             Keysym::Escape => {
-                if let Some(mut menu) = self.menu.take() {
+                // The menu and an edit field are transient: Escape always
+                // dismisses them. Closing the whole panel is a separate,
+                // user-configurable rule.
+                if let Some(menu) = self.menu.as_mut() {
                     menu.close();
-                    self.menu = Some(menu);
-                } else if self.state.editing {
+                }
+                if self.state.editing {
                     self.state.cancel_edit();
-                } else if self.state.is_open() {
+                }
+                if self.state.is_open() && self.cfg.notch.input.close_on_esc {
                     self.state.close_now();
                 }
                 self.request_redraw();

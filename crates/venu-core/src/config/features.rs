@@ -525,6 +525,7 @@ impl Default for UsageConfig {
                 "claude".to_string(),
                 "codex".to_string(),
                 "antigravity".to_string(),
+                "opencodego".to_string(),
             ],
         }
     }

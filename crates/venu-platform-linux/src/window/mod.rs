@@ -24,7 +24,7 @@ use smithay_client_toolkit::{
     registry::RegistryState,
     seat::{keyboard::Modifiers, SeatState},
     shell::{
-        wlr_layer::{Anchor, KeyboardInteractivity, Layer, LayerShell, LayerSurface},
+        wlr_layer::{KeyboardInteractivity, LayerShell, LayerSurface},
         WaylandSurface,
     },
     shm::{slot::SlotPool, Shm},
@@ -39,21 +39,23 @@ use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_surface_v1::ExtBackgroundEffectSurfaceV1,
 };
 
-use venu_core::config::{AppConfig, ClipboardConfig, NotchAlign, SlideKind};
+use venu_core::config::{AppConfig, ClipboardConfig, InputConfig, SlideKind};
 use venu_core::flash::FlashClock;
 use venu_core::notch::calendar;
 use venu_core::notch::geom::NotchShape;
-use venu_core::notch::layout::{self, PodCandidates};
+use venu_core::notch::layout::{self, PodCandidates, Rect};
 use venu_core::notch::menu::MenuView;
 use venu_core::notch::notify::{self, NotificationLevel, UsageSnapshot};
-use venu_core::notch::paint::{Motion, PaintInputs, Painter, Scene, StatsView, ToggleStates};
+use venu_core::notch::paint::{
+    Motion, PaintArgs, PaintInputs, Painter, Scene, StatsView, ToggleStates,
+};
 use venu_core::notch::scene::{self, TargetContext, HOVER_SLOP};
 use venu_core::notch::shelf;
 use venu_core::notch::state::NotchState;
 use venu_core::notch::timer;
 use venu_core::platform::{
-    AudioControl, Clipboard, GlobalHotkeys, ImageData, MediaProvider, MediaSnapshot,
-    NotificationProvider, PowerProvider, Renderer2D, SystemStats,
+    Clipboard, GlobalHotkeys, ImageData, MediaProvider, MediaSnapshot, NotificationProvider,
+    Renderer2D,
 };
 
 use crate::audio::LinuxAudioControl;
@@ -65,9 +67,8 @@ use crate::hotkeys::LinuxGlobalHotkeys;
 use crate::ipc::{ControlBindError, ControlCommand, ControlServer};
 use crate::media::LinuxMediaProvider;
 use crate::notifications::LinuxNotificationProvider;
-use crate::power::LinuxPowerProvider;
 use crate::renderer::LinuxRenderer;
-use crate::stats::LinuxSystemStats;
+use crate::system_poller::SystemPoller;
 use crate::toggles::LinuxToggles;
 use crate::tray::{LinuxTrayIcon, TrayAction};
 use crate::usage_poller::UsagePoller;
@@ -78,8 +79,26 @@ use crate::webhook::{
 use helpers::{LinuxShelfBackend, SmokeTempDir};
 use layer::{compute_surface_size, WakeCallback};
 
-/// Cadence for polling system stats, power, audio, toggles, and clipboard.
+/// Cadence for the checks that stay on the UI thread because they are cheap:
+/// clipboard, config file mtime, the Settings child, wallpaper accent. The
+/// blocking system probes (UPower, sysinfo/NVML, `wpctl`, `kreadconfig6`) live
+/// in [`crate::system_poller`], off this thread entirely.
 const SLOW_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How often the visible AI Usage slide repaints so reset countdowns stay fresh.
+const USAGE_REPAINT_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Room the painter needs around the notch's own shape, in logical pixels, for
+/// the drop shadow, the top flares and the animated border glow. The shadow's
+/// outermost ring reaches `34 * 1.25` logical pixels below the slab
+/// (`theme::shadow_spread` at full expansion), so this has to stay above that:
+/// damage that stops short leaves last frame's pixels on screen.
+const SHADOW_SLACK: f32 = 48.0;
+/// Room around a pod, split segment or menu card for its own shadow.
+const SATELLITE_SLACK: f32 = 16.0;
+
+/// A rect in buffer pixels, as `damage_buffer` and the pool take it:
+/// `(x, y, width, height)`.
+type DamagePx = (i32, i32, i32, i32);
 
 /// Statistics returned when the Wayland loop exits cleanly.
 #[derive(Debug, Clone, Copy)]
@@ -227,10 +246,15 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         .and_then(|m| m.modified())
         .ok();
     let usage_poller = if options.smoke_secs.is_none() {
+        // Live and always active: the poller runs continuously whether the
+        // notch is open or resting, so pills and snapshot data never go stale.
         Some(UsagePoller::start(&cfg.notch.usage, Some(ipc_wake.clone())))
     } else {
         None
     };
+    // The blocking system probes run on their own thread, demand driven, and
+    // wake this loop only when a value the UI draws actually changed.
+    let system_poller = SystemPoller::start(Some(ipc_wake.clone()));
     let flash_enabled_wake = Arc::new(AtomicBool::new(cfg.flash.enabled));
 
     let mut app = LinuxAppLoop {
@@ -255,8 +279,9 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         webhook,
         usage_poller,
         last_usage_rev: notify::provider_usage_revision(),
-        power: LinuxPowerProvider::new(),
-        stats: LinuxSystemStats::new(),
+        system_poller,
+        last_system_rev: 0,
+        system_demand: (false, false),
         stats_view: StatsView::default(),
         audio: LinuxAudioControl::new(),
         toggles: LinuxToggles::new(),
@@ -274,6 +299,7 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         last_plasma_wallpaper: None,
         adaptive_accent: None,
         last_slow_poll: Instant::now() - SLOW_POLL_INTERVAL,
+        last_usage_repaint: Instant::now() - USAGE_REPAINT_INTERVAL,
 
         exit: false,
         first_configure: true,
@@ -290,6 +316,7 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
 
         layer: None,
         blur_effect: None,
+        blur_mgr: None,
         keyboard: None,
         pointer: None,
         cursor: None,
@@ -311,6 +338,17 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         flash_enabled_wake: Arc::clone(&flash_enabled_wake),
         selected_output: None,
         edge_overlay: EdgeOverlayManager::new(),
+        monitor_name: options.monitor_name.clone(),
+        bound_output_name: None,
+        pending_rebind: false,
+        // Bumped by every rebind, config reload and hotplug; the loop only
+        // re-syncs the edge overlay when this has moved, instead of deep
+        // comparing the whole config every dispatch.
+        overlay_sync_rev: 1,
+        last_overlay_sync_rev: 0,
+        last_damage_px: None,
+        last_buffer_dims: (0, 0),
+        force_full_damage: true,
     };
 
     // Roundtrip twice so OutputState receives wl_output / xdg_output metadata.
@@ -321,57 +359,15 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         .roundtrip(&mut app)
         .map_err(|e| format!("Wayland roundtrip failed: {e}"))?;
 
-    let outputs = list_outputs(&app.output_state);
-    let selected = if let Some(name) = options.monitor_name.as_deref() {
-        outputs.iter().find(|o| o.name == name)
-    } else {
-        outputs.get(app.cfg.notch.monitor_index)
-    };
-    let selected_name = selected.map(|o| o.name.clone()).unwrap_or_default();
-    let selected_wl_output = selected.map(|o| o.wl_output.clone());
-    app.selected_output = selected_wl_output.clone();
+    // Optional ext_background_effect_v1 blur manager, bound once and reused
+    // for every surface the notch rebinds to.
+    app.blur_mgr = globals.bind(&qh, 1..=1, ()).ok();
 
-    let output_width = selected.and_then(|o| o.size.and_then(|(w, _)| u32::try_from(w).ok()));
-    app.output_width = output_width;
-    let (surface_w, surface_h) = compute_surface_size(&app.cfg, output_width);
-    app.width = surface_w;
-    app.height = surface_h;
-
-    if let Some(o) = selected {
-        app.scale = o.scale.max(1);
-    }
-
-    app.fullscreen_monitor = Some(FullscreenMonitor::start(selected_name));
-
-    let surface = app.compositor.create_surface(&qh);
-    let layer = app.layer_shell.create_layer_surface(
-        &qh,
-        surface,
-        Layer::Overlay,
-        Some("venu-notch"),
-        selected_wl_output.as_ref(),
-    );
-
-    let anchor = match app.cfg.notch.align {
-        NotchAlign::Left => Anchor::TOP | Anchor::LEFT,
-        NotchAlign::Right => Anchor::TOP | Anchor::RIGHT,
-        NotchAlign::Center => Anchor::TOP,
-    };
-    layer.set_anchor(anchor);
-    layer.set_exclusive_zone(-1);
-    layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-    layer.set_size(surface_w, surface_h);
-
-    // Optional ext_background_effect_v1 blur manager.
-    let blur_mgr: Result<ExtBackgroundEffectManagerV1, _> = globals.bind(&qh, 1..=1, ());
-    if let Ok(mgr) = blur_mgr {
-        let eff = mgr.get_background_effect(layer.wl_surface(), &qh, ());
-        app.blur_effect = Some((mgr, eff));
-    }
-
-    layer.commit();
-    app.layer = Some(layer);
-    app.sync_edge_overlay(&qh);
+    // The first bind is a rebind with nothing to keep: it resolves the output
+    // from `--output` or `monitor_index`, sizes the surface to it, and points
+    // the fullscreen monitor at the same output.
+    app.create_or_rebind_layer_surface(&qh, true);
+    app.sync_edge_overlay_if_needed(&qh);
 
     // If --smoke-secs is set, spawn a lightweight sleeper that pokes the Wayland
     // display queue with wl_display.sync when the deadline arrives so
@@ -441,8 +437,16 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
 
         app.poll_fullscreen();
         app.poll_platform();
+
+        // A reloaded config can change which monitor or which side of it the
+        // notch lives on. Handled here, where the queue handle is available.
+        if app.pending_rebind {
+            app.pending_rebind = false;
+            app.create_or_rebind_layer_surface(&qh, true);
+        }
+
         app.tick_flash(&qh);
-        app.sync_edge_overlay(&qh);
+        app.sync_edge_overlay_if_needed(&qh);
 
         if app.needs_redraw && !app.frame_pending {
             app.needs_redraw = false;
@@ -492,8 +496,15 @@ pub struct LinuxAppLoop {
     pub(super) webhook: Option<WebhookServer>,
     pub(super) usage_poller: Option<UsagePoller>,
     pub(super) last_usage_rev: u64,
-    pub(super) power: LinuxPowerProvider,
-    pub(super) stats: LinuxSystemStats,
+    /// Background owner of the blocking system probes (UPower, sysinfo/NVML,
+    /// `wpctl`, `kreadconfig6`). The UI thread only reads its snapshot.
+    pub(super) system_poller: SystemPoller,
+    /// Revision of the last system snapshot applied to `stats_view` /
+    /// `toggle_states`.
+    pub(super) last_system_rev: u64,
+    /// `(want_stats, want_toggles)`: which blocking probes the current face
+    /// draws, pushed to the poller only when it changes.
+    pub(super) system_demand: (bool, bool),
     pub(super) stats_view: StatsView,
     pub(super) audio: LinuxAudioControl,
     pub(super) toggles: LinuxToggles,
@@ -511,6 +522,8 @@ pub struct LinuxAppLoop {
     pub(super) last_plasma_wallpaper: Option<PathBuf>,
     pub(super) adaptive_accent: Option<[f32; 4]>,
     pub(super) last_slow_poll: Instant,
+    /// Last time the AI Usage slide asked for a repaint to refresh countdowns.
+    pub(super) last_usage_repaint: Instant,
 
     pub(super) exit: bool,
     pub(super) first_configure: bool,
@@ -548,6 +561,84 @@ pub struct LinuxAppLoop {
     pub(super) flash_enabled_wake: Arc<AtomicBool>,
     pub(super) selected_output: Option<wl_output::WlOutput>,
     pub(super) edge_overlay: EdgeOverlayManager,
+    /// The `--output` override, kept for every later rebind: the CLI wins over
+    /// `monitor_index` for the whole run, not just at startup.
+    pub(super) monitor_name: Option<String>,
+    /// Output name the layer surface is currently bound to, so a hotplug can
+    /// tell "same monitor, ignore" from "that monitor is gone, move".
+    pub(super) bound_output_name: Option<String>,
+    /// `ext_background_effect_manager_v1`, bound once and reused for every
+    /// new surface (null when the compositor does not offer blur).
+    pub(super) blur_mgr: Option<ExtBackgroundEffectManagerV1>,
+    /// Config changed in a way that needs a different surface (monitor or
+    /// alignment). Handled in the loop, where the `QueueHandle` is at hand.
+    pub(super) pending_rebind: bool,
+    /// Bumped whenever the edge overlay's inputs changed (startup, rebind,
+    /// hotplug, config reload). See `sync_edge_overlay_if_needed`.
+    pub(super) overlay_sync_rev: u64,
+    pub(super) last_overlay_sync_rev: u64,
+    /// Last frame's painted bounds in buffer pixels, so shrinking content
+    /// (a closing menu, a collapsing pill) is damaged and erased.
+    pub(super) last_damage_px: Option<DamagePx>,
+    /// Buffer size of the last frame; a change forces a full damage.
+    pub(super) last_buffer_dims: (u32, u32),
+    /// Full-buffer damage is owed: first frame, a rebind, or a fullscreen
+    /// suppression transition left the surface in an unknown state.
+    pub(super) force_full_damage: bool,
+}
+
+/// One frame of the Wayland hover rules, with no I/O, returning the expansion
+/// target to hand to [`NotchState::tick`]: the dwell timer that turns
+/// "resting on the pill" into "open", the click-held panel that only lets go
+/// once the cursor has been on it and left, and the peek that says the pill is
+/// about to open.
+///
+/// `on_target` is the pill or a pod, `over` also counts the open menu card,
+/// and `hover_ok` is the user's settings gate (hover enabled, not paused,
+/// not blocked, not suppressed by a full-screen app).
+pub(super) fn step_hover(
+    state: &mut NotchState,
+    input: &InputConfig,
+    collapse_delay: Duration,
+    dt: f32,
+    on_target: bool,
+    over: bool,
+    hover_ok: bool,
+) -> f32 {
+    // A delay the user set is a delay they get, and one left at zero opens as
+    // soon as the cursor arrives.
+    let delay_secs = input.hover_delay_ms.min(InputConfig::MAX_HOVER_DELAY_MS) as f32 / 1000.0;
+    if on_target && hover_ok && !state.open_target {
+        state.dwell += dt;
+    } else {
+        state.dwell = 0.0;
+    }
+    let hover_opens = hover_ok && on_target && state.dwell >= delay_secs;
+
+    // A click-opened panel stays until the cursor has been on it and left
+    // (when leaving closes it), so a shortcut can open it from anywhere
+    // without it closing at once.
+    if state.sticky && over {
+        state.sticky_entered = true;
+    }
+    if state.sticky && state.sticky_entered && !over && input.close_on_leave {
+        state.release_sticky();
+    }
+
+    // With "close when the cursor leaves" off, an open panel stays open until
+    // Esc or a click elsewhere.
+    let keep_open = state.open_target && !input.close_on_leave;
+    let hover_hold =
+        keep_open || (over && !state.hover_blocked && (state.open_target || hover_opens));
+
+    let target_expand = state.set_hovered(hover_hold, collapse_delay);
+
+    // The closed pill grows a touch under the cursor: it says "this opens",
+    // and while the delay is counting down it says "about to". Only when hover
+    // can actually open it.
+    state.peeking = on_target && !state.open_target && !state.hover_blocked && hover_ok;
+
+    target_expand
 }
 
 impl LinuxAppLoop {
@@ -598,6 +689,10 @@ impl LinuxAppLoop {
                 self.state.close_now();
                 self.menu = None;
             }
+            // Either way the surface's content is about to change wholesale:
+            // entering clears it, leaving redraws the notch from scratch.
+            self.force_full_damage = true;
+            self.last_damage_px = None;
             self.needs_redraw = true;
         }
     }
@@ -699,6 +794,11 @@ impl LinuxAppLoop {
                 ControlCommand::Settings => {
                     self.open_settings();
                 }
+                ControlCommand::RefreshUsage => {
+                    if let Some(poller) = &self.usage_poller {
+                        poller.trigger_refresh();
+                    }
+                }
             }
         }
 
@@ -776,6 +876,18 @@ impl LinuxAppLoop {
             changed = true;
         }
 
+        // Tell the poller which faces are on screen (it drops to the idle
+        // cadence and skips the probes nothing draws), then pick up whatever it
+        // has published since the last frame.
+        let demand = self.system_demand();
+        if demand != self.system_demand {
+            self.system_demand = demand;
+            self.system_poller.set_demand(demand.0, demand.1);
+        }
+        if self.apply_system_snapshot() {
+            changed = true;
+        }
+
         if self.last_slow_poll.elapsed() >= SLOW_POLL_INTERVAL && self.refresh_slow_poll() {
             changed = true;
         }
@@ -788,6 +900,16 @@ impl LinuxAppLoop {
     fn refresh_slow_poll(&mut self) -> bool {
         self.last_slow_poll = Instant::now();
         let mut changed = false;
+
+        // Live usage countdowns (`1h 29m`) drift between polls; repaint the
+        // Usage slide every ~15s while it is the visible face (open panel or
+        // resting pill) so they never look frozen.
+        let usage_visible =
+            self.cfg.notch.effective_slides().get(self.state.active) == Some(&SlideKind::Usage);
+        if usage_visible && self.last_usage_repaint.elapsed() >= USAGE_REPAINT_INTERVAL {
+            self.last_usage_repaint = Instant::now();
+            changed = true;
+        }
 
         if let Some(child) = &mut self.settings_child {
             if let Ok(Some(_)) = child.try_wait() {
@@ -802,7 +924,13 @@ impl LinuxAppLoop {
             self.config_mtime = current_mtime;
             let reloaded = AppConfig::load();
             if reloaded != self.cfg {
+                let previous_target = (self.cfg.notch.align, self.cfg.notch.monitor_index);
                 self.cfg = reloaded;
+                // A different monitor or alignment needs a different surface;
+                // the loop does the rebind where the queue handle is at hand.
+                if (self.cfg.notch.align, self.cfg.notch.monitor_index) != previous_target {
+                    self.pending_rebind = true;
+                }
                 calendar::configure(
                     &self.cfg.notch.calendar.source,
                     self.cfg.notch.calendar.refresh_mins,
@@ -812,6 +940,9 @@ impl LinuxAppLoop {
                 self.notifications.set_toast_duration_secs(
                     self.cfg.notch.notifications.toast_duration_secs.max(1.0) as u64,
                 );
+                if let Some(webhook) = &self.webhook {
+                    webhook.update_allowed_apps(self.cfg.notch.notifications.allowed_apps.clone());
+                }
                 if let Some(poller) = &self.usage_poller {
                     poller.update_config(&self.cfg.notch.usage);
                 }
@@ -827,25 +958,15 @@ impl LinuxAppLoop {
                         layer.commit();
                     }
                 }
+                // The edge overlay draws from the same config: a reload has to
+                // reach it on the next pass, and only then.
+                self.overlay_sync_rev = self.overlay_sync_rev.wrapping_add(1);
                 self.state.dirty = true;
                 changed = true;
             }
         }
 
         if self.refresh_wallpaper_and_accent() {
-            changed = true;
-        }
-
-        let stats_snap = self.stats.sample();
-        let power_state = self.power.power_state();
-        let mut new_stats = StatsView::from(&stats_snap);
-        new_stats.power_value = scene::format_power_value(power_state);
-        if new_stats != self.stats_view {
-            self.stats_view = new_stats;
-            changed = true;
-        }
-
-        if self.refresh_toggle_states() {
             changed = true;
         }
 
@@ -872,24 +993,76 @@ impl LinuxAppLoop {
         changed
     }
 
-    fn refresh_toggle_states(&mut self) -> bool {
+    /// Which of the blocking system probes the visible face actually draws.
+    ///
+    /// The Stats slide is the only thing that shows CPU/RAM/GPU and the Controls
+    /// slide the only one that shows the mute/dark switches, so each probe is
+    /// only worth running while its slide is on screen: the open panel, the
+    /// resting pill, or one of the split-pill segments. Everything else rides
+    /// the idle cadence and only keeps the battery reading fresh.
+    fn system_demand(&self) -> (bool, bool) {
+        let slides = self.cfg.notch.effective_slides();
+        let faces = [
+            slides.get(self.state.active).copied(),
+            self.state.split[0].visible(),
+            self.state.split[1].visible(),
+        ];
+        let want_stats = faces.iter().flatten().any(|kind| *kind == SlideKind::Stats);
+        let want_toggles = faces
+            .iter()
+            .flatten()
+            .any(|kind| *kind == SlideKind::Controls);
+        (want_stats, want_toggles)
+    }
+
+    /// Merges the poller's latest snapshot into the paint inputs.
+    ///
+    /// Returns whether anything the notch draws changed. `keep-awake` stays
+    /// local on purpose: it is a cookie this process owns, not a probe.
+    fn apply_system_snapshot(&mut self) -> bool {
+        let revision = self.system_poller.revision();
+        if revision == self.last_system_rev {
+            return false;
+        }
+        self.last_system_rev = revision;
+        let snapshot = self.system_poller.snapshot();
+        let mut changed = false;
+
+        if let Some(mut stats) = snapshot.stats_view {
+            if let Some(power) = snapshot.power_state {
+                stats.power_value = scene::format_power_value(power);
+            }
+            if stats != self.stats_view {
+                self.stats_view = stats;
+                changed = true;
+            }
+        }
+
+        // A probe with no answer must not wipe a value the UI already shows
+        // (a click sets one of these before the poller has re-read it).
         let next = ToggleStates {
-            mic: self.audio.mic_muted().map(|muted| !muted),
-            sound: self.audio.is_muted().map(|muted| !muted),
-            dark: self.toggles.is_dark_mode(),
+            mic: snapshot.mic.or(self.toggle_states.mic),
+            sound: snapshot.sound.or(self.toggle_states.sound),
+            dark: snapshot.dark.or(self.toggle_states.dark),
             awake: self.toggles.is_keep_awake(),
         };
         if next != self.toggle_states {
             self.toggle_states = next;
-            true
-        } else {
-            false
+            changed = true;
         }
+
+        changed
     }
 
     fn is_animating(&self, target_expand: f32) -> bool {
+        // The dwell timer and the collapse delay are time, not position: the
+        // frame loop has to keep going while either is in flight even if the
+        // cursor never moves again.
+        let hover_pending = self.state.dwell > 0.0 && !self.state.open_target;
         self.state.expand.velocity.abs() > 0.0
             || (self.state.expand.value - target_expand).abs() > 0.001
+            || hover_pending
+            || self.state.collapse_pending()
             || self.state.toast_progress.velocity.abs() > 0.0
             || self.state.carousel.velocity.abs() > 0.0
             || self.state.peek.velocity.abs() > 0.0
@@ -933,12 +1106,13 @@ impl LinuxAppLoop {
 
         let on_pill = self.cursor.is_some_and(|(x, y)| hit_shape.contains(x, y));
         let on_pod = self.cursor.and_then(|(x, y)| scene::pod_at(&scene, x, y));
+        let on_target = on_pill || on_pod.is_some();
         let menu_up = self.menu.as_ref().is_some_and(|m| !m.closing);
         let on_menu = menu_up
             && self
                 .cursor
                 .is_some_and(|(x, y)| self.menu.as_ref().is_some_and(|m| m.rect.contains(x, y)));
-        let over = on_pill || on_pod.is_some() || on_menu;
+        let over = on_target || on_menu;
 
         if !over {
             self.state.hover_blocked = false;
@@ -950,22 +1124,16 @@ impl LinuxAppLoop {
             && !self.state.hover_blocked
             && !self.suppressed_by_fullscreen;
 
-        if self.state.sticky && over {
-            self.state.sticky_entered = true;
-        }
-        if self.state.sticky && self.state.sticky_entered && !over {
-            self.state.sticky = false;
-            self.state.sticky_entered = false;
-        }
-
         let collapse_delay = Duration::from_millis(self.cfg.notch.collapse_delay_ms as u64);
-        let hover_opens = hover_ok && (on_pill || on_pod.is_some());
-        let target_expand = self.state.set_hovered(
-            over && (hover_opens || self.state.is_open()),
+        let target_expand = step_hover(
+            &mut self.state,
+            &self.cfg.notch.input,
             collapse_delay,
+            dt,
+            on_target,
+            over,
+            hover_ok,
         );
-        self.state.peeking =
-            !self.state.is_open() && (on_pill || on_pod.is_some()) && !self.state.hover_blocked;
 
         self.state.tick(&self.cfg, target_expand, dt);
 
@@ -1041,14 +1209,16 @@ impl LinuxAppLoop {
         } else {
             self.painter.paint(
                 &mut self.renderer,
-                buf_w,
-                buf_h,
-                scale,
-                &self.cfg,
-                &self.state,
-                shape,
-                &scene,
-                &inputs,
+                PaintArgs {
+                    width: buf_w,
+                    height: buf_h,
+                    scale,
+                    cfg: &self.cfg,
+                    state: &self.state,
+                    shape,
+                    scene: &scene,
+                    inputs: &inputs,
+                },
             );
         }
 
@@ -1094,10 +1264,36 @@ impl LinuxAppLoop {
         }
         self.frames += 1;
 
+        // Damage only what this frame and the previous one actually painted:
+        // the notch is a mostly transparent overlay, and uploading the whole
+        // surface again for a two pixel breathing dot is wasted bandwidth (and,
+        // on a HiDPI 4K output, tens of megabytes a second).
+        let suppress = self.suppressed_by_fullscreen;
+        let force_full =
+            self.force_full_damage || self.last_buffer_dims != (buf_w, buf_h) || suppress;
+        let bounds = if suppress {
+            Rect::default()
+        } else {
+            let shape = self.current_shape();
+            let scene = self.build_scene(&shape);
+            frame_bounds(&shape, &scene, self.menu.as_ref().map(|menu| menu.rect))
+        };
+        let (damage, next_prev) = compute_frame_damage_px(
+            bounds,
+            self.last_damage_px,
+            scale_i,
+            buf_w,
+            buf_h,
+            force_full,
+        );
+        self.last_damage_px = next_prev;
+        self.last_buffer_dims = (buf_w, buf_h);
+        self.force_full_damage = false;
+
         layer.wl_surface().set_buffer_scale(scale_i);
         layer
             .wl_surface()
-            .damage_buffer(0, 0, buf_w as i32, buf_h as i32);
+            .damage_buffer(damage.0, damage.1, damage.2, damage.3);
 
         if keep_animating {
             self.frame_pending = true;
@@ -1127,16 +1323,312 @@ impl Drop for LinuxAppLoop {
     }
 }
 
+/// Logical bounds covering everything one frame can paint: the notch's own
+/// shape plus the shadow, flare and border glow around it, every pod and split
+/// segment, and the open menu card.
+///
+/// Errs wide on purpose. Under-damaging leaves last frame's pixels on screen;
+/// over-damaging only costs a few wasted rows.
+fn frame_bounds(shape: &NotchShape, scene: &Scene, menu: Option<Rect>) -> Rect {
+    let mut bounds = Rect::new(
+        shape.left - SHADOW_SLACK,
+        // The notch hangs off the top edge; nothing is painted above it.
+        0.0,
+        shape.right + SHADOW_SLACK,
+        shape.bottom + SHADOW_SLACK,
+    );
+
+    for pod in scene.pods.iter().flatten() {
+        let pod_shape = &pod.shape;
+        let pod_rect = Rect::new(
+            pod_shape.left,
+            pod_shape.top,
+            pod_shape.right,
+            pod_shape.bottom,
+        );
+        bounds = union_bounds(bounds, inflate_bounds(pod_rect, SATELLITE_SLACK));
+    }
+
+    for segment in scene.segments.iter().flatten() {
+        // Split segments share the pill's vertical extent and sit inside its
+        // horizontal span; only their shadow reaches past it.
+        let segment_rect = Rect::new(segment.left, shape.top, segment.right, shape.bottom);
+        bounds = union_bounds(bounds, inflate_bounds(segment_rect, SATELLITE_SLACK));
+    }
+
+    if let Some(menu) = menu {
+        bounds = union_bounds(bounds, inflate_bounds(menu, SATELLITE_SLACK));
+    }
+
+    bounds
+}
+
+fn inflate_bounds(rect: Rect, slack: f32) -> Rect {
+    Rect::new(
+        rect.left - slack,
+        rect.top - slack,
+        rect.right + slack,
+        rect.bottom + slack,
+    )
+}
+
+fn union_bounds(a: Rect, b: Rect) -> Rect {
+    Rect::new(
+        a.left.min(b.left),
+        a.top.min(b.top),
+        a.right.max(b.right),
+        a.bottom.max(b.bottom),
+    )
+}
+
+/// Converts a frame's logical bounds into a `damage_buffer` rect in buffer
+/// pixels and returns it together with this frame's own bounds, ready to be
+/// stored as the previous frame for the next call.
+///
+/// The union with `prev_px` is what makes shrinking content disappear: a menu
+/// that just closed or a pill that just collapsed has to repaint the area it
+/// used to cover, or the compositor keeps showing it. Everything is clamped to
+/// the buffer, and `force_full` (first frame, resized buffer, a fullscreen
+/// transition) simply damages all of it.
+fn compute_frame_damage_px(
+    logical_bounds: Rect,
+    prev_px: Option<DamagePx>,
+    scale: i32,
+    buf_w: u32,
+    buf_h: u32,
+    force_full: bool,
+) -> (DamagePx, Option<DamagePx>) {
+    let full = (0, 0, buf_w.max(1) as i32, buf_h.max(1) as i32);
+    let scale = scale.max(1) as f32;
+    let current = pixel_bounds(logical_bounds, scale);
+
+    if force_full {
+        return (full, current);
+    }
+    let Some(current) = current else {
+        // Nothing was painted, so nothing needs to change. Wayland has no
+        // "damage nothing", so damage the smallest legal rect instead of the
+        // whole buffer.
+        return ((0, 0, 1, 1), None);
+    };
+
+    let union = match prev_px {
+        Some(prev) => union_px(current, prev),
+        None => current,
+    };
+    match clamp_px(union, buf_w, buf_h) {
+        Some(damage) => (damage, Some(current)),
+        None => (full, Some(current)),
+    }
+}
+
+/// Rounds a logical rect out to whole pixels, `None` when it is empty.
+fn pixel_bounds(bounds: Rect, scale: f32) -> Option<DamagePx> {
+    let x0 = (bounds.left * scale).floor() as i32;
+    let y0 = (bounds.top * scale).floor() as i32;
+    let x1 = (bounds.right * scale).ceil() as i32;
+    let y1 = (bounds.bottom * scale).ceil() as i32;
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w <= 0 || h <= 0 {
+        None
+    } else {
+        Some((x0, y0, w, h))
+    }
+}
+
+fn union_px(a: DamagePx, b: DamagePx) -> DamagePx {
+    let x0 = a.0.min(b.0);
+    let y0 = a.1.min(b.1);
+    let x1 = (a.0 + a.2).max(b.0 + b.2);
+    let y1 = (a.1 + a.3).max(b.1 + b.3);
+    (x0, y0, x1 - x0, y1 - y0)
+}
+
+fn clamp_px(rect: DamagePx, buf_w: u32, buf_h: u32) -> Option<DamagePx> {
+    let x0 = rect.0.max(0);
+    let y0 = rect.1.max(0);
+    let x1 = (rect.0 + rect.2).min(buf_w as i32);
+    let y1 = (rect.1 + rect.3).min(buf_h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        None
+    } else {
+        Some((x0, y0, x1 - x0, y1 - y0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::helpers::{validate_xdg_open_target, SmokeTempDir};
-    use super::layer::{compute_surface_size, MIN_SURFACE_W, SURFACE_H};
+    use super::layer::{compute_surface_size, resolve_target_index, MIN_SURFACE_W, SURFACE_H};
     use super::pointer::{
-        matches_mouse_trigger, BTN_BACK, BTN_EXTRA, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT,
-        BTN_SIDE,
+        matches_mouse_trigger, plain_click_opens, BTN_BACK, BTN_EXTRA, BTN_FORWARD, BTN_LEFT,
+        BTN_MIDDLE, BTN_RIGHT, BTN_SIDE,
     };
     use super::*;
-    use venu_core::config::MouseTrigger;
+    use venu_core::config::{MouseTrigger, OpenWith};
+
+    fn hover_input(delay_ms: u32, close_on_leave: bool) -> InputConfig {
+        InputConfig {
+            hover_delay_ms: delay_ms,
+            close_on_leave,
+            ..InputConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_plain_click_never_locks_the_user_out() {
+        let mut input = InputConfig {
+            open_with: OpenWith::Both,
+            ..InputConfig::default()
+        };
+        // Click opening on, no gesture claimed: a plain click opens it.
+        assert!(plain_click_opens(&input));
+
+        // Gestures that do not use the left button claim the click: the user
+        // asked for that one gesture, and the side buttons still arrive.
+        for trigger in [
+            MouseTrigger::MiddleClick,
+            MouseTrigger::BackButton,
+            MouseTrigger::ForwardButton,
+        ] {
+            input.mouse_trigger = trigger;
+            assert!(!plain_click_opens(&input), "{trigger:?}");
+        }
+
+        // Modifier triggers can never fire on a closed Wayland surface, so a
+        // plain click has to stay a way in for configs brought from Windows.
+        for trigger in [
+            MouseTrigger::CtrlClick,
+            MouseTrigger::AltClick,
+            MouseTrigger::ShiftClick,
+        ] {
+            input.mouse_trigger = trigger;
+            assert!(plain_click_opens(&input), "{trigger:?}");
+        }
+
+        // With click opening off, nothing opens on click whatever the gesture.
+        input.open_with = OpenWith::Hover;
+        input.mouse_trigger = MouseTrigger::Off;
+        assert!(!plain_click_opens(&input));
+    }
+
+    #[test]
+    fn hover_waits_for_the_configured_delay_before_opening() {
+        let cfg = AppConfig::default();
+        let mut state = NotchState::new(&cfg);
+        let input = hover_input(200, true);
+        let collapse = Duration::from_millis(0);
+
+        // 50 ms of resting is not the 200 ms the setting asks for.
+        let mut target = step_hover(&mut state, &input, collapse, 0.05, true, true, true);
+        assert_eq!(target, 0.0);
+        assert!(state.peeking, "the pill peeks while the delay counts down");
+
+        target = step_hover(&mut state, &input, collapse, 0.05, true, true, true);
+        assert_eq!(target, 0.0, "only 100 ms of dwell so far");
+        assert!(!state.open_target);
+
+        // Four more frames cross 200 ms and open it.
+        for _ in 0..4 {
+            target = step_hover(&mut state, &input, collapse, 0.05, true, true, true);
+        }
+        assert_eq!(target, 1.0);
+        assert!(state.open_target);
+        assert!(!state.peeking, "an open panel does not peek");
+
+        // Leaving the pill resets the timer, so crossing it on the way
+        // somewhere else never counts as a rest.
+        let mut state = NotchState::new(&cfg);
+        step_hover(&mut state, &input, collapse, 0.05, true, true, true);
+        assert!(state.dwell > 0.0);
+        step_hover(&mut state, &input, collapse, 0.05, false, false, true);
+        assert_eq!(state.dwell, 0.0);
+    }
+
+    #[test]
+    fn zero_delay_opens_on_the_first_frame() {
+        let cfg = AppConfig::default();
+        let mut state = NotchState::new(&cfg);
+        let input = hover_input(0, true);
+        let target = step_hover(
+            &mut state,
+            &input,
+            Duration::from_millis(0),
+            0.016,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(target, 1.0);
+        assert!(state.open_target);
+    }
+
+    #[test]
+    fn close_on_leave_off_keeps_the_panel_open_after_the_cursor_leaves() {
+        let mut cfg = AppConfig::default();
+        cfg.notch.input.close_on_leave = false;
+        let mut state = NotchState::new(&cfg);
+        let input = hover_input(0, false);
+
+        // A click (or shortcut) opened it and the cursor has been on it.
+        state.open_sticky();
+        state.sticky_entered = true;
+        state.set_hovered(true, Duration::from_millis(0));
+
+        // The cursor has been away for longer than any collapse delay.
+        let target = step_hover(
+            &mut state,
+            &input,
+            Duration::from_millis(0),
+            1.0,
+            false,
+            false,
+            false,
+        );
+        assert!(target > 0.5);
+        assert_eq!(state.set_hovered(target > 0.5, Duration::ZERO), 1.0);
+        assert!(!state.collapse_pending(), "nothing is waiting to collapse");
+    }
+
+    #[test]
+    fn close_on_leave_on_releases_a_click_opened_panel() {
+        let mut cfg = AppConfig::default();
+        cfg.notch.input.close_on_leave = true;
+        let mut state = NotchState::new(&cfg);
+        let input = hover_input(0, true);
+
+        state.open_sticky();
+        state.sticky_entered = true;
+        state.set_hovered(true, Duration::ZERO);
+
+        // Switched "close on leave" on while it was open: the next exit
+        // releases the sticky hold instead of keeping it forever.
+        let target_expand = step_hover(
+            &mut state,
+            &input,
+            Duration::from_millis(0),
+            0.5,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(target_expand, 0.0);
+        assert!(!state.sticky);
+        assert_eq!(state.set_hovered(false, Duration::ZERO), 0.0);
+    }
+
+    #[test]
+    fn output_resolution_prefers_the_cli_name_then_the_index() {
+        let names = ["DP-1", "HDMI-A-1"];
+        assert_eq!(resolve_target_index(&names, Some("HDMI-A-1"), 0), Some(1));
+        assert_eq!(resolve_target_index(&names, None, 0), Some(0));
+        assert_eq!(resolve_target_index(&names, None, 1), Some(1));
+        // An index left over from an unplugged monitor falls back to the last.
+        assert_eq!(resolve_target_index(&names, None, 7), Some(1));
+        // A `--output` name that is gone falls back to the index rule.
+        assert_eq!(resolve_target_index(&names, Some("eDP-9"), 0), Some(0));
+        assert_eq!(resolve_target_index(&[], None, 0), None);
+    }
 
     #[test]
     fn mouse_triggers_match_buttons_and_modifiers() {
@@ -1248,5 +1740,167 @@ mod tests {
         assert!(validate_xdg_open_target("bad\0path").is_err());
         assert!(validate_xdg_open_target("bad\npath").is_err());
         assert!(validate_xdg_open_target("/nonexistent/venu-missing-file-12345").is_err());
+    }
+
+    fn damage_rect(left: f32, top: f32, right: f32, bottom: f32) -> Rect {
+        Rect::new(left, top, right, bottom)
+    }
+
+    #[test]
+    fn damage_covers_the_previous_frame_so_shrinking_content_is_erased() {
+        // The notch grows: this frame is 100..300 wide, last frame was a small
+        // pill at 0..50, so both have to be repainted.
+        let (damage, prev) = compute_frame_damage_px(
+            damage_rect(100.0, 0.0, 300.0, 200.0),
+            Some((0, 0, 50, 50)),
+            1,
+            800,
+            400,
+            false,
+        );
+        assert_eq!(damage, (0, 0, 300, 200));
+        assert_eq!(prev, Some((100, 0, 200, 200)));
+
+        // Then the menu closes and the panel shrinks back inside the old
+        // bounds: the union still covers the area the menu used to occupy, and
+        // the next frame forgets it because `prev` tracks the smaller rect.
+        let (damage, prev) = compute_frame_damage_px(
+            damage_rect(120.0, 0.0, 280.0, 150.0),
+            prev,
+            1,
+            800,
+            400,
+            false,
+        );
+        assert_eq!(damage, (100, 0, 200, 200));
+        assert_eq!(prev, Some((120, 0, 160, 150)));
+
+        // With nothing painted before, only this frame is damaged.
+        let (damage, prev) =
+            compute_frame_damage_px(damage_rect(10.0, 0.0, 40.0, 20.0), None, 1, 800, 400, false);
+        assert_eq!(damage, (10, 0, 30, 20));
+        assert_eq!(prev, Some((10, 0, 30, 20)));
+    }
+
+    #[test]
+    fn damage_is_clamped_to_the_buffer() {
+        // The shadow slack can push bounds past every edge, including negative
+        // x on a centered pill; damage has to stay inside the buffer.
+        let (damage, prev) = compute_frame_damage_px(
+            damage_rect(-50.0, -20.0, 900.0, 500.0),
+            None,
+            1,
+            800,
+            400,
+            false,
+        );
+        assert_eq!(damage, (0, 0, 800, 400));
+        assert_eq!(prev, Some((-50, -20, 950, 520)));
+
+        // A frame entirely off the buffer is a stale configure, not a reason to
+        // blank the surface.
+        let (damage, prev) = compute_frame_damage_px(
+            damage_rect(2000.0, 900.0, 2100.0, 1000.0),
+            None,
+            1,
+            800,
+            400,
+            false,
+        );
+        assert_eq!(damage, (0, 0, 800, 400));
+        assert_eq!(prev, Some((2000, 900, 100, 100)));
+    }
+
+    #[test]
+    fn damage_scales_with_the_buffer_scale() {
+        // 10..20 logical at 2x is 20..40 in buffer pixels.
+        let (damage, prev) =
+            compute_frame_damage_px(damage_rect(10.0, 5.0, 20.0, 15.0), None, 2, 800, 400, false);
+        assert_eq!(damage, (20, 10, 20, 20));
+        assert_eq!(prev, Some((20, 10, 20, 20)));
+
+        // A zero or negative scale is treated as 1, never as a divide by zero.
+        let (damage, _) =
+            compute_frame_damage_px(damage_rect(10.0, 5.0, 20.0, 15.0), None, 0, 800, 400, false);
+        assert_eq!(damage, (10, 5, 10, 10));
+    }
+
+    #[test]
+    fn damage_falls_back_to_the_full_buffer() {
+        // First configure, a resized buffer, or a fullscreen transition: the
+        // surface state is unknown, so all of it is repainted.
+        let (damage, prev) = compute_frame_damage_px(
+            damage_rect(1.0, 2.0, 3.0, 4.0),
+            Some((0, 0, 10, 10)),
+            1,
+            800,
+            400,
+            true,
+        );
+        assert_eq!(damage, (0, 0, 800, 400));
+        assert_eq!(prev, Some((1, 2, 2, 2)));
+
+        // A suppressed frame paints nothing: full damage, and no stale bounds
+        // are carried into the frame that brings the notch back.
+        let (damage, prev) =
+            compute_frame_damage_px(Rect::default(), Some((0, 0, 10, 10)), 1, 800, 400, true);
+        assert_eq!(damage, (0, 0, 800, 400));
+        assert_eq!(prev, None);
+
+        // Empty bounds without the full-damage flag still produce a legal rect.
+        let (damage, prev) = compute_frame_damage_px(Rect::default(), None, 1, 800, 400, false);
+        assert_eq!(damage, (0, 0, 1, 1));
+        assert_eq!(prev, None);
+    }
+
+    #[test]
+    fn frame_bounds_cover_the_shape_pods_and_the_open_menu() {
+        let shape = NotchShape {
+            left: 400.0,
+            top: 0.0,
+            right: 800.0,
+            bottom: 34.0,
+            radius_top: 0.0,
+            radius_bottom: 16.0,
+            flare: 12.0,
+        };
+        let pod_shape = NotchShape {
+            left: 860.0,
+            top: 0.0,
+            right: 940.0,
+            bottom: 34.0,
+            radius_top: 0.0,
+            radius_bottom: 16.0,
+            flare: 8.0,
+        };
+        let scene = Scene {
+            segments: [None, None],
+            pods: [
+                Some(venu_core::notch::paint::PodDraw {
+                    kind: venu_core::notch::layout::PodKind::Timer,
+                    shape: pod_shape,
+                    alpha: 1.0,
+                }),
+                None,
+            ],
+        };
+        let menu = damage_rect(700.0, 40.0, 900.0, 260.0);
+
+        let bounds = frame_bounds(&shape, &scene, Some(menu));
+        // Shadow slack around the slab itself.
+        assert!(bounds.left <= shape.left - SHADOW_SLACK + 0.01);
+        assert!(bounds.top <= 0.0);
+        assert!(bounds.right >= shape.right + SHADOW_SLACK - 0.01);
+        assert!(bounds.bottom >= shape.bottom + SHADOW_SLACK - 0.01);
+        // The pod sits outside the slab and still has to be repainted.
+        assert!(bounds.right >= pod_shape.right + SATELLITE_SLACK - 0.01);
+        // So does the menu card below the pill.
+        assert!(bounds.bottom >= menu.bottom + SATELLITE_SLACK - 0.01);
+
+        // With no menu and no pods the bounds are the slab plus its slack.
+        let plain = frame_bounds(&shape, &Scene::default(), None);
+        assert_eq!(plain.top, 0.0);
+        assert!((plain.right - (shape.right + SHADOW_SLACK)).abs() < 0.01);
+        assert!((plain.bottom - (shape.bottom + SHADOW_SLACK)).abs() < 0.01);
     }
 }

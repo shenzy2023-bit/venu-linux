@@ -1,9 +1,14 @@
 //! Idempotent, reversible CLI hook wiring for Claude Code, Codex CLI, and Antigravity.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Map, Value};
+
+/// Monotonic suffix keeping sibling temp files unique within a process.
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 const VENU_HOOK_SCRIPTS: &[&str] = &[
     "claude-activity.sh",
@@ -178,15 +183,67 @@ fn write_with_backup(
     }
 
     if !dry_run {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
-        }
-        fs::write(path, new_content)
-            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+        write_file_atomically(path, new_content)?;
     }
 
     Ok(())
+}
+
+/// Writes `content` to `path` through a sibling temp file plus `fs::rename`,
+/// so an interrupted run never leaves a truncated `settings.json`, `config.toml`
+/// or hook script. Existing permissions are carried over to the new file.
+fn write_file_atomically(path: &Path, content: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+
+    let existing_permissions = fs::metadata(path).ok().map(|m| m.permissions());
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("venu-file");
+
+    for _ in 0..8 {
+        let unique = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(
+            ".{file_name}.venu-tmp.{}.{unique}",
+            std::process::id()
+        ));
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!("failed to write {}: {err}", path.display()));
+            }
+        };
+
+        let result = file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                if let Some(permissions) = existing_permissions.clone() {
+                    fs::set_permissions(&tmp_path, permissions)?;
+                }
+                fs::rename(&tmp_path, path)
+            });
+        if let Err(err) = result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed to write {}: {err}", path.display()));
+        }
+        return Ok(());
+    }
+
+    Err(format!(
+        "failed to write {}: could not create a temp file",
+        path.display()
+    ))
 }
 
 fn backup_path_for(path: &Path) -> PathBuf {
@@ -604,6 +661,7 @@ fn update_codex_toml(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -822,6 +880,43 @@ mod tests {
         .unwrap();
         assert_eq!(agy["customKey"], 42);
         assert!(home.join(".claude/settings.json.venu-bak").exists());
+    }
+
+    #[test]
+    fn settings_written_atomically_keep_permissions_and_leave_no_temp_files() {
+        let temp = TestDir::new("atomic");
+        let home = temp.path().join("home");
+        let hooks = temp.path().join("hooks");
+        let claude_dir = home.join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        create_dummy_hooks(&hooks);
+
+        let settings = claude_dir.join("settings.json");
+        fs::write(&settings, r#"{"theme":"dark"}"#).unwrap();
+        fs::set_permissions(&settings, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let opts = SetupHooksOptions {
+            dry_run: false,
+            remove: false,
+            home_override: Some(home.clone()),
+            hooks_dir_override: Some(hooks),
+        };
+        run_setup_hooks(&opts).unwrap();
+
+        let mode = fs::metadata(&settings).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "existing permissions must be preserved");
+        let rewritten: Value = serde_json::from_str(&fs::read_to_string(&settings).unwrap())
+            .expect("settings.json must stay valid JSON");
+        assert_eq!(rewritten["theme"], "dark");
+        assert!(rewritten["hooks"]["Stop"].is_array());
+
+        let leftovers: Vec<String> = fs::read_dir(&claude_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".venu-tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
     }
 
     #[test]

@@ -288,6 +288,65 @@ fn setup_hooks_preserves_existing_configs_and_backups_roundtrip() {
 }
 
 #[test]
+fn help_version_and_unknown_arguments_are_reported() {
+    let env = TempEnv::new();
+
+    for flag in ["--help", "-h"] {
+        let help = output(env.command().arg(flag));
+        assert_success(&help);
+        assert!(
+            text(&help.stdout).contains("Usage: venu [OPTIONS]"),
+            "{flag}"
+        );
+    }
+    let help_text = text(&output(env.command().arg("--help")).stdout);
+    for flag in [
+        "--settings",
+        "--toggle",
+        "--click-through",
+        "--output",
+        "--smoke-secs",
+        "--setup-hooks",
+        "--dry-run",
+        "--remove",
+        "-V, --version",
+    ] {
+        assert!(help_text.contains(flag), "--help does not mention {flag}");
+    }
+
+    for flag in ["--version", "-V"] {
+        let version = output(env.command().arg(flag));
+        assert_success(&version);
+        assert_eq!(
+            text(&version.stdout).trim(),
+            format!("venu {}", env!("CARGO_PKG_VERSION")),
+            "{flag}"
+        );
+    }
+
+    for args in [
+        vec!["--not-a-flag"],
+        vec!["--smoke-secs"],
+        vec!["--smoke-secs", "soon"],
+        vec!["--output"],
+    ] {
+        let result = output(env.command().args(&args));
+        assert_eq!(
+            result.status.code(),
+            Some(2),
+            "{args:?} should exit with code 2; stdout: {}\nstderr: {}",
+            text(&result.stdout),
+            text(&result.stderr)
+        );
+        assert!(
+            text(&result.stderr).contains("--help"),
+            "{args:?} stderr should point at --help: {}",
+            text(&result.stderr)
+        );
+    }
+}
+
+#[test]
 fn toggle_and_click_through_fail_cleanly_without_running_instance() {
     let env = TempEnv::new();
     for flag in ["--toggle", "--click-through"] {

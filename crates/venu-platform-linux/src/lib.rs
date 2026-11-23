@@ -21,6 +21,7 @@ pub mod power;
 pub mod renderer;
 pub(crate) mod runtime_dir;
 pub mod stats;
+pub mod system_poller;
 pub mod toggles;
 pub mod tray;
 pub mod usage_poller;

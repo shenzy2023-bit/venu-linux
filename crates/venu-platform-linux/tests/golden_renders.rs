@@ -8,11 +8,24 @@ use venu_core::notch::layout::Rect;
 use venu_core::notch::menu::{glyph as menu_glyph, Half, MenuCommand, MenuRow, MenuView};
 use venu_core::notch::notify::{self, NotificationLevel, ProviderUsage, RateWindow, UsageStore};
 use venu_core::notch::paint::{
-    Clock, PaintInputs, Painter, Scene, SegmentDraw, StatsView, ToggleStates,
+    Clock, PaintArgs, PaintInputs, Painter, Scene, SegmentDraw, StatsView, ToggleStates,
 };
 use venu_core::notch::state::NotchState;
 use venu_core::platform::{ImageData, MediaSnapshot};
 use venu_platform_linux::renderer::LinuxRenderer;
+
+/// The bundled face the hermetic renderer ships. Golden renders must resolve
+/// the same glyphs on every machine, so no golden config asks for a host font.
+const GOLDEN_FAMILY: &str = "Plus Jakarta Sans";
+
+/// A config whose every text field points at the bundled face.
+fn golden_config() -> AppConfig {
+    let mut cfg = AppConfig::default();
+    cfg.notch.font_family = GOLDEN_FAMILY.to_string();
+    cfg.font.family = GOLDEN_FAMILY.to_string();
+    cfg.flash.font.family = GOLDEN_FAMILY.to_string();
+    cfg
+}
 
 fn golden_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -172,7 +185,7 @@ fn synthetic_album_art() -> ImageData {
 #[test]
 fn golden_compact_clock() {
     let (win_w, win_h) = (460u32, 90u32);
-    let mut cfg = AppConfig::default();
+    let mut cfg = golden_config();
     cfg.notch.set_deck(vec![SlideKind::Clock], |_| true);
 
     let mut state = NotchState::new(&cfg);
@@ -188,17 +201,19 @@ fn golden_compact_clock() {
     };
 
     let mut painter = Painter::new();
-    let mut renderer = LinuxRenderer::new();
+    let mut renderer = LinuxRenderer::new_hermetic();
     painter.paint(
         &mut renderer,
-        win_w,
-        win_h,
-        1.0,
-        &cfg,
-        &state,
-        shape,
-        &scene,
-        &inputs,
+        PaintArgs {
+            width: win_w,
+            height: win_h,
+            scale: 1.0,
+            cfg: &cfg,
+            state: &state,
+            shape,
+            scene: &scene,
+            inputs: &inputs,
+        },
     );
 
     save_and_assert_golden(
@@ -214,7 +229,7 @@ fn golden_compact_clock() {
 #[test]
 fn golden_split_pill() {
     let (win_w, win_h) = (640u32, 96u32);
-    let mut cfg = AppConfig::default();
+    let mut cfg = golden_config();
     cfg.notch.set_deck(
         vec![SlideKind::Clock, SlideKind::Media, SlideKind::Stats],
         |_| true,
@@ -277,17 +292,19 @@ fn golden_split_pill() {
     };
 
     let mut painter = Painter::new();
-    let mut renderer = LinuxRenderer::new();
+    let mut renderer = LinuxRenderer::new_hermetic();
     painter.paint(
         &mut renderer,
-        win_w,
-        win_h,
-        1.0,
-        &cfg,
-        &state,
-        shape,
-        &scene,
-        &inputs,
+        PaintArgs {
+            width: win_w,
+            height: win_h,
+            scale: 1.0,
+            cfg: &cfg,
+            state: &state,
+            shape,
+            scene: &scene,
+            inputs: &inputs,
+        },
     );
 
     save_and_assert_golden(
@@ -303,7 +320,7 @@ fn golden_split_pill() {
 #[test]
 fn golden_media_expanded() {
     let (win_w, win_h) = (640u32, 300u32);
-    let mut cfg = AppConfig::default();
+    let mut cfg = golden_config();
     cfg.notch.set_deck(vec![SlideKind::Media], |_| true);
 
     let mut state = NotchState::new(&cfg);
@@ -331,17 +348,19 @@ fn golden_media_expanded() {
     };
 
     let mut painter = Painter::new();
-    let mut renderer = LinuxRenderer::new();
+    let mut renderer = LinuxRenderer::new_hermetic();
     painter.paint(
         &mut renderer,
-        win_w,
-        win_h,
-        1.0,
-        &cfg,
-        &state,
-        shape,
-        &scene,
-        &inputs,
+        PaintArgs {
+            width: win_w,
+            height: win_h,
+            scale: 1.0,
+            cfg: &cfg,
+            state: &state,
+            shape,
+            scene: &scene,
+            inputs: &inputs,
+        },
     );
 
     save_and_assert_golden(
@@ -357,7 +376,7 @@ fn golden_media_expanded() {
 #[test]
 fn golden_toggles_expanded() {
     let (win_w, win_h) = (640u32, 300u32);
-    let mut cfg = AppConfig::default();
+    let mut cfg = golden_config();
     cfg.notch.set_deck(vec![SlideKind::Controls], |_| true);
 
     let mut state = NotchState::new(&cfg);
@@ -379,17 +398,19 @@ fn golden_toggles_expanded() {
     };
 
     let mut painter = Painter::new();
-    let mut renderer = LinuxRenderer::new();
+    let mut renderer = LinuxRenderer::new_hermetic();
     painter.paint(
         &mut renderer,
-        win_w,
-        win_h,
-        1.0,
-        &cfg,
-        &state,
-        shape,
-        &scene,
-        &inputs,
+        PaintArgs {
+            width: win_w,
+            height: win_h,
+            scale: 1.0,
+            cfg: &cfg,
+            state: &state,
+            shape,
+            scene: &scene,
+            inputs: &inputs,
+        },
     );
 
     save_and_assert_golden(
@@ -405,7 +426,7 @@ fn golden_toggles_expanded() {
 #[test]
 fn golden_notifications_expanded() {
     let (win_w, win_h) = (640u32, 300u32);
-    let mut cfg = AppConfig::default();
+    let mut cfg = golden_config();
     cfg.notch.set_deck(vec![SlideKind::Notifications], |_| true);
 
     {
@@ -450,17 +471,19 @@ fn golden_notifications_expanded() {
     };
 
     let mut painter = Painter::new();
-    let mut renderer = LinuxRenderer::new();
+    let mut renderer = LinuxRenderer::new_hermetic();
     painter.paint(
         &mut renderer,
-        win_w,
-        win_h,
-        1.0,
-        &cfg,
-        &state,
-        shape,
-        &scene,
-        &inputs,
+        PaintArgs {
+            width: win_w,
+            height: win_h,
+            scale: 1.0,
+            cfg: &cfg,
+            state: &state,
+            shape,
+            scene: &scene,
+            inputs: &inputs,
+        },
     );
 
     save_and_assert_golden(
@@ -476,7 +499,7 @@ fn golden_notifications_expanded() {
 #[test]
 fn golden_border_rainbow() {
     let (win_w, win_h) = (460u32, 96u32);
-    let mut cfg = AppConfig::default();
+    let mut cfg = golden_config();
     cfg.notch.set_deck(vec![SlideKind::Clock], |_| true);
     cfg.notch.border_effect.effect = BorderEffect::Rainbow;
     cfg.notch.border_effect.scope = EffectScope::Always;
@@ -496,17 +519,19 @@ fn golden_border_rainbow() {
     };
 
     let mut painter = Painter::new();
-    let mut renderer = LinuxRenderer::new();
+    let mut renderer = LinuxRenderer::new_hermetic();
     painter.paint(
         &mut renderer,
-        win_w,
-        win_h,
-        1.0,
-        &cfg,
-        &state,
-        shape,
-        &scene,
-        &inputs,
+        PaintArgs {
+            width: win_w,
+            height: win_h,
+            scale: 1.0,
+            cfg: &cfg,
+            state: &state,
+            shape,
+            scene: &scene,
+            inputs: &inputs,
+        },
     );
 
     save_and_assert_golden(
@@ -522,7 +547,7 @@ fn golden_border_rainbow() {
 #[test]
 fn golden_context_menu() {
     let (win_w, win_h) = (520u32, 320u32);
-    let mut cfg = AppConfig::default();
+    let mut cfg = golden_config();
     cfg.notch.set_deck(vec![SlideKind::Clock], |_| true);
 
     let mut state = NotchState::new(&cfg);
@@ -574,17 +599,19 @@ fn golden_context_menu() {
     };
 
     let mut painter = Painter::new();
-    let mut renderer = LinuxRenderer::new();
+    let mut renderer = LinuxRenderer::new_hermetic();
     painter.paint(
         &mut renderer,
-        win_w,
-        win_h,
-        1.0,
-        &cfg,
-        &state,
-        shape,
-        &scene,
-        &inputs,
+        PaintArgs {
+            width: win_w,
+            height: win_h,
+            scale: 1.0,
+            cfg: &cfg,
+            state: &state,
+            shape,
+            scene: &scene,
+            inputs: &inputs,
+        },
     );
 
     save_and_assert_golden(
@@ -599,7 +626,7 @@ fn golden_context_menu() {
 
 #[test]
 fn golden_flash_center() {
-    use venu_core::config::{FlashAnim, FlashBackground, FlashConfig, FlashContent};
+    use venu_core::config::{FlashAnim, FlashBackground, FlashConfig, FlashContent, FontConfig};
     use venu_core::flash::{FlashFrameState, FlashPhase};
     use venu_platform_linux::flash::render_flash_frame;
 
@@ -615,6 +642,12 @@ fn golden_flash_center() {
         bg_strength: 0.85,
         bg_padding: 48.0,
         anim: FlashAnim::ZoomCenter,
+        font: FontConfig {
+            family: GOLDEN_FAMILY.to_string(),
+            size: 96.0,
+            bold: true,
+            italic: false,
+        },
         ..FlashConfig::default()
     };
     let state = FlashFrameState {
@@ -624,7 +657,7 @@ fn golden_flash_center() {
         anim_progress: 1.0,
     };
 
-    let mut renderer = LinuxRenderer::new();
+    let mut renderer = LinuxRenderer::new_hermetic();
     render_flash_frame(&mut renderer, &cfg, &state, win_w, win_h);
 
     save_and_assert_golden(
@@ -647,12 +680,12 @@ fn golden_edge_marquee() {
         text: "VENU EDGE MARQUEE • STAY FOCUSED".to_string(),
         phrase_spacing: 6,
         thickness: strip_h,
-        ..Default::default()
+        ..golden_config()
     };
     cfg.colors.bg_color = [0.08, 0.08, 0.12, 0.90];
     cfg.colors.text_color = [1.0, 0.9, 0.2, 1.0];
 
-    let mut renderer = LinuxRenderer::new();
+    let mut renderer = LinuxRenderer::new_hermetic();
     let cycle_w = render_edge_strip(&mut renderer, strip_w, strip_h, &cfg, 24.0, Edge::Top);
     assert!(
         cycle_w > 10.0,
@@ -794,7 +827,7 @@ fn render_usage_golden(filename: &str, lang: Language, fixture: UsageStore) {
     let (win_w, win_h) = (640u32, 300u32);
     let mut cfg = AppConfig {
         language: lang,
-        ..AppConfig::default()
+        ..golden_config()
     };
     cfg.notch.set_deck(vec![SlideKind::Usage], |_| true);
 
@@ -812,17 +845,19 @@ fn render_usage_golden(filename: &str, lang: Language, fixture: UsageStore) {
 
     with_usage_fixture(fixture, || {
         let mut painter = Painter::new();
-        let mut renderer = LinuxRenderer::new();
+        let mut renderer = LinuxRenderer::new_hermetic();
         painter.paint(
             &mut renderer,
-            win_w,
-            win_h,
-            1.0,
-            &cfg,
-            &state,
-            shape,
-            &scene,
-            &inputs,
+            PaintArgs {
+                width: win_w,
+                height: win_h,
+                scale: 1.0,
+                cfg: &cfg,
+                state: &state,
+                shape,
+                scene: &scene,
+                inputs: &inputs,
+            },
         );
 
         save_and_assert_golden(&renderer, filename, win_w, win_h, (win_w / 2, 110), (4, 4));

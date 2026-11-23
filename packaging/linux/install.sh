@@ -60,9 +60,14 @@ run() {
 }
 
 if [[ ! -x "$BIN_SRC" ]]; then
-    echo "Release binary not found or not executable at: $BIN_SRC" >&2
-    echo "Build it first with: RUSTFLAGS=\"-D warnings\" cargo build --release --offline -p venu" >&2
-    exit 1
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        echo "[dry-run] Note: release binary not yet built at $BIN_SRC"
+        echo "[dry-run]       build it with: RUSTFLAGS=\"-D warnings\" cargo build --release --offline -p venu"
+    else
+        echo "Release binary not found or not executable at: $BIN_SRC" >&2
+        echo "Build it first with: RUSTFLAGS=\"-D warnings\" cargo build --release --offline -p venu" >&2
+        exit 1
+    fi
 fi
 
 run mkdir -p \

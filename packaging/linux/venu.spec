@@ -7,8 +7,8 @@ License:        MIT
 URL:            https://github.com/imnakul/venu---Dynamic-Notch-for-Windows
 Source0:        %{name}-%{version}.tar.gz
 
-BuildRequires:  cargo >= 1.78
-BuildRequires:  rust >= 1.78
+BuildRequires:  cargo >= 1.88
+BuildRequires:  rust >= 1.88
 BuildRequires:  gcc
 BuildRequires:  pkgconf-pkg-config
 BuildRequires:  wayland-devel

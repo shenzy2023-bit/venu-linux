@@ -18,7 +18,10 @@ use crate::notch::state::NotchState;
 use crate::notch::theme::{self, Rgba};
 use crate::platform::{FontWeight, MediaSnapshot, Renderer2D, TextAlign, TextStyle};
 
-use super::paint::{rounded_rect_path, Motion, PaintInputs, Painter};
+use super::paint::{
+    rounded_rect_path, CentredText, Motion, PaintInputs, Painter, SwitchSpec, TextBlock,
+    TimelineSpec, WaveSpec,
+};
 
 pub const WAVE_BARS: usize = 4;
 
@@ -291,7 +294,17 @@ impl Painter {
                     );
 
                     if let Some(on) = toggle {
-                        self.menu_switch(r, cfg, &colors, right - 10.0, cy, *on, a);
+                        self.menu_switch(
+                            r,
+                            cfg,
+                            &colors,
+                            SwitchSpec {
+                                right: right - 10.0,
+                                cy,
+                                on: *on,
+                                alpha: a,
+                            },
+                        );
                     }
                     y += menu_model::ROW_H;
                 }
@@ -344,17 +357,19 @@ impl Painter {
     }
 
     /// Small on/off switch ending at `right`, centred on `cy`.
-    #[allow(clippy::too_many_arguments)]
     fn menu_switch(
         &self,
         r: &mut dyn Renderer2D,
         cfg: &AppConfig,
         colors: &MenuColors,
-        right: f32,
-        cy: f32,
-        on: bool,
-        a: f32,
+        spec: SwitchSpec,
     ) {
+        let SwitchSpec {
+            right,
+            cy,
+            on,
+            alpha: a,
+        } = spec;
         let (w, h) = (26.0, 15.0);
         let track = Rect::new(right - w, cy - h * 0.5, right, cy + h * 0.5);
         if on {
@@ -373,17 +388,15 @@ impl Painter {
     }
 
     /// Animated 4-bar equalizer wave.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn wave(
-        &self,
-        r: &mut dyn Renderer2D,
-        cx: f32,
-        cy: f32,
-        max_h: f32,
-        bar_w: f32,
-        levels: &[f32; WAVE_BARS],
-        color: Rgba,
-    ) {
+    pub(super) fn wave(&self, r: &mut dyn Renderer2D, spec: WaveSpec<'_>) {
+        let WaveSpec {
+            cx,
+            cy,
+            max_h,
+            bar_w,
+            levels,
+            color,
+        } = spec;
         let gap = bar_w;
         let span = WAVE_BARS as f32 * bar_w + (WAVE_BARS - 1) as f32 * gap;
         let start_x = cx - span * 0.5;
@@ -432,32 +445,38 @@ impl Painter {
             let cy = (body.top + body.bottom) * 0.5;
             self.wave(
                 r,
-                cx,
-                cy - 18.0,
-                18.0,
-                4.0,
-                &[0.3; WAVE_BARS],
-                theme::fade(self.pal.text_lo, alpha * 0.8),
+                WaveSpec {
+                    cx,
+                    cy: cy - 18.0,
+                    max_h: 18.0,
+                    bar_w: 4.0,
+                    levels: &[0.3; WAVE_BARS],
+                    color: theme::fade(self.pal.text_lo, alpha * 0.8),
+                },
             );
             self.centred_label(
                 r,
-                family,
-                s.media_empty_title,
-                theme::SIZE_LABEL,
-                FontWeight::Bold,
-                body,
-                cy + 2.0,
-                theme::fade(self.pal.text_lo, alpha),
+                CentredText {
+                    family,
+                    text: s.media_empty_title,
+                    size: theme::SIZE_LABEL,
+                    weight: FontWeight::Bold,
+                    area: body,
+                    y: cy + 2.0,
+                    color: theme::fade(self.pal.text_lo, alpha),
+                },
             );
             self.centred_label(
                 r,
-                family,
-                s.media_empty_hint,
-                11.5,
-                FontWeight::Medium,
-                body,
-                cy + 20.0,
-                theme::fade(self.pal.text_lo, alpha * 0.8),
+                CentredText {
+                    family,
+                    text: s.media_empty_hint,
+                    size: 11.5,
+                    weight: FontWeight::Medium,
+                    area: body,
+                    y: cy + 20.0,
+                    color: theme::fade(self.pal.text_lo, alpha * 0.8),
+                },
             );
             return;
         }
@@ -495,12 +514,14 @@ impl Painter {
             let levels = self.wave_levels(state, now.is_playing);
             self.wave(
                 r,
-                (art.left + art.right) * 0.5,
-                (art.top + art.bottom) * 0.5,
-                side * 0.36,
-                (side * 0.07).max(3.0),
-                &levels,
-                theme::fade(cfg.notch.accent, alpha * 0.9),
+                WaveSpec {
+                    cx: (art.left + art.right) * 0.5,
+                    cy: (art.top + art.bottom) * 0.5,
+                    max_h: side * 0.36,
+                    bar_w: (side * 0.07).max(3.0),
+                    levels: &levels,
+                    color: theme::fade(cfg.notch.accent, alpha * 0.9),
+                },
             );
         }
 
@@ -525,25 +546,29 @@ impl Painter {
             let mut y = art.bottom + 12.0;
             y += self.centred_label(
                 r,
-                family,
-                title,
-                15.0,
-                FontWeight::SemiBold,
-                column,
-                y,
-                theme::fade(self.pal.text_hi, alpha),
+                CentredText {
+                    family,
+                    text: title,
+                    size: 15.0,
+                    weight: FontWeight::SemiBold,
+                    area: column,
+                    y,
+                    color: theme::fade(self.pal.text_hi, alpha),
+                },
             );
             if !byline.is_empty() {
                 y += 2.0;
                 self.centred_label(
                     r,
-                    family,
-                    &byline,
-                    12.0,
-                    FontWeight::Medium,
-                    column,
-                    y,
-                    theme::fade(self.pal.text_mid, alpha),
+                    CentredText {
+                        family,
+                        text: &byline,
+                        size: 12.0,
+                        weight: FontWeight::Medium,
+                        area: column,
+                        y,
+                        color: theme::fade(self.pal.text_mid, alpha),
+                    },
                 );
             }
             let line_y = buttons_top - 12.0;
@@ -552,47 +577,53 @@ impl Painter {
                 r,
                 cfg,
                 now,
-                column.left + inset,
-                column.right - inset,
-                line_y,
-                alpha,
+                TimelineSpec {
+                    left: column.left + inset,
+                    right: column.right - inset,
+                    cy: line_y,
+                    alpha,
+                },
             );
         } else {
             let mut y = column.top + 2.0;
             y += self.label(
                 r,
-                family,
-                title,
-                15.0,
-                FontWeight::SemiBold,
-                0.0,
-                column.right - column.left,
-                column.left,
-                y,
-                theme::fade(self.pal.text_hi, alpha),
+                TextBlock {
+                    family,
+                    text: title,
+                    size: 15.0,
+                    weight: FontWeight::SemiBold,
+                    max_w: column.right - column.left,
+                    x: column.left,
+                    y,
+                    color: theme::fade(self.pal.text_hi, alpha),
+                },
             );
             if !byline.is_empty() {
                 self.label(
                     r,
-                    family,
-                    &byline,
-                    12.0,
-                    FontWeight::Medium,
-                    0.0,
-                    column.right - column.left,
-                    column.left,
-                    y + 2.0,
-                    theme::fade(self.pal.text_mid, alpha),
+                    TextBlock {
+                        family,
+                        text: &byline,
+                        size: 12.0,
+                        weight: FontWeight::Medium,
+                        max_w: column.right - column.left,
+                        x: column.left,
+                        y: y + 2.0,
+                        color: theme::fade(self.pal.text_mid, alpha),
+                    },
                 );
             }
             self.paint_timeline(
                 r,
                 cfg,
                 now,
-                column.left,
-                column.right,
-                buttons_top - 12.0,
-                alpha,
+                TimelineSpec {
+                    left: column.left,
+                    right: column.right,
+                    cy: buttons_top - 12.0,
+                    alpha,
+                },
             );
         }
 
@@ -618,17 +649,19 @@ impl Painter {
     }
 
     /// Elapsed time, thin progress track with accent fill + thumb, total time.
-    #[allow(clippy::too_many_arguments)]
     fn paint_timeline(
         &self,
         r: &mut dyn Renderer2D,
         cfg: &AppConfig,
         now: &MediaSnapshot,
-        left: f32,
-        right: f32,
-        cy: f32,
-        alpha: f32,
+        spec: TimelineSpec,
     ) {
+        let TimelineSpec {
+            left,
+            right,
+            cy,
+            alpha,
+        } = spec;
         if now.duration_secs == 0 || right - left < 80.0 {
             return;
         }
@@ -696,18 +729,16 @@ impl Painter {
     }
 
     /// One line centred across `area`, top at `y`. Returns its height.
-    #[allow(clippy::too_many_arguments)]
-    fn centred_label(
-        &self,
-        r: &mut dyn Renderer2D,
-        family: &str,
-        text: &str,
-        size: f32,
-        weight: FontWeight,
-        area: Rect,
-        y: f32,
-        color: Rgba,
-    ) -> f32 {
+    fn centred_label(&self, r: &mut dyn Renderer2D, spec: CentredText<'_>) -> f32 {
+        let CentredText {
+            family,
+            text,
+            size,
+            weight,
+            area,
+            y,
+            color,
+        } = spec;
         let style = TextStyle {
             family: Some(family.to_string()),
             size,
@@ -749,23 +780,27 @@ impl Painter {
             );
             self.centred_label(
                 r,
-                family,
-                s.shelf_empty_title,
-                13.0,
-                FontWeight::SemiBold,
-                body,
-                cy - 6.0,
-                theme::fade(self.pal.text_hi, alpha),
+                CentredText {
+                    family,
+                    text: s.shelf_empty_title,
+                    size: 13.0,
+                    weight: FontWeight::SemiBold,
+                    area: body,
+                    y: cy - 6.0,
+                    color: theme::fade(self.pal.text_hi, alpha),
+                },
             );
             self.centred_label(
                 r,
-                family,
-                s.shelf_empty_hint,
-                11.0,
-                FontWeight::Medium,
-                body,
-                cy + 14.0,
-                theme::fade(self.pal.text_lo, alpha),
+                CentredText {
+                    family,
+                    text: s.shelf_empty_hint,
+                    size: 11.0,
+                    weight: FontWeight::Medium,
+                    area: body,
+                    y: cy + 14.0,
+                    color: theme::fade(self.pal.text_lo, alpha),
+                },
             );
             return;
         }
@@ -778,28 +813,30 @@ impl Painter {
             };
             self.label(
                 r,
-                family,
-                &heading,
-                theme::SIZE_LABEL - 1.0,
-                FontWeight::Bold,
-                theme::TRACK_LABEL,
-                body.right - x - 60.0,
-                x,
-                y,
-                theme::fade(self.pal.text_lo, alpha),
+                TextBlock {
+                    family,
+                    text: &heading,
+                    size: theme::SIZE_LABEL - 1.0,
+                    weight: FontWeight::Bold,
+                    max_w: body.right - x - 60.0,
+                    x,
+                    y,
+                    color: theme::fade(self.pal.text_lo, alpha),
+                },
             );
             if row == ShelfRow::Pinned && grid.pinned_overflow > 0 {
                 self.label(
                     r,
-                    family,
-                    &format!("+{} MORE IN SETTINGS", grid.pinned_overflow),
-                    theme::SIZE_LABEL - 1.5,
-                    FontWeight::Bold,
-                    theme::TRACK_LABEL,
-                    160.0,
-                    body.right - 150.0,
-                    y,
-                    theme::fade(self.pal.text_lo, alpha * 0.8),
+                    TextBlock {
+                        family,
+                        text: &format!("+{} MORE IN SETTINGS", grid.pinned_overflow),
+                        size: theme::SIZE_LABEL - 1.5,
+                        weight: FontWeight::Bold,
+                        max_w: 160.0,
+                        x: body.right - 150.0,
+                        y,
+                        color: theme::fade(self.pal.text_lo, alpha * 0.8),
+                    },
                 );
             }
         }
@@ -842,18 +879,20 @@ impl Painter {
 
             self.centred_label(
                 r,
-                family,
-                &entry.name,
-                9.5,
-                FontWeight::Medium,
-                Rect::new(
-                    tile_rect.left + 3.0,
-                    tile_rect.top,
-                    tile_rect.right - 3.0,
-                    tile_rect.bottom,
-                ),
-                tile_rect.top + 41.0,
-                theme::fade(self.pal.text_mid, shown),
+                CentredText {
+                    family,
+                    text: &entry.name,
+                    size: 9.5,
+                    weight: FontWeight::Medium,
+                    area: Rect::new(
+                        tile_rect.left + 3.0,
+                        tile_rect.top,
+                        tile_rect.right - 3.0,
+                        tile_rect.bottom,
+                    ),
+                    y: tile_rect.top + 41.0,
+                    color: theme::fade(self.pal.text_mid, shown),
+                },
             );
         }
     }
@@ -905,23 +944,27 @@ impl Painter {
             );
             self.centred_label(
                 r,
-                family,
-                s.clip_off_title,
-                13.0,
-                FontWeight::SemiBold,
-                body,
-                cy - 6.0,
-                theme::fade(self.pal.text_hi, alpha),
+                CentredText {
+                    family,
+                    text: s.clip_off_title,
+                    size: 13.0,
+                    weight: FontWeight::SemiBold,
+                    area: body,
+                    y: cy - 6.0,
+                    color: theme::fade(self.pal.text_hi, alpha),
+                },
             );
             self.centred_label(
                 r,
-                family,
-                s.clip_off_hint,
-                11.0,
-                FontWeight::Medium,
-                body,
-                cy + 14.0,
-                theme::fade(self.pal.text_lo, alpha),
+                CentredText {
+                    family,
+                    text: s.clip_off_hint,
+                    size: 11.0,
+                    weight: FontWeight::Medium,
+                    area: body,
+                    y: cy + 14.0,
+                    color: theme::fade(self.pal.text_lo, alpha),
+                },
             );
             return;
         }
@@ -938,27 +981,30 @@ impl Painter {
 
         self.label(
             r,
-            family,
-            &format!("{}  \u{00B7}  {}", s.clip_heading_prefix, items.len()),
-            theme::SIZE_LABEL - 1.0,
-            FontWeight::Bold,
-            theme::TRACK_LABEL,
-            body.right - body.left - 70.0,
-            body.left,
-            body.top,
-            theme::fade(self.pal.text_lo, alpha),
+            TextBlock {
+                family,
+                text: &format!("{}  \u{00B7}  {}", s.clip_heading_prefix, items.len()),
+                size: theme::SIZE_LABEL - 1.0,
+                weight: FontWeight::Bold,
+                max_w: body.right - body.left - 70.0,
+                x: body.left,
+                y: body.top,
+                color: theme::fade(self.pal.text_lo, alpha),
+            },
         );
 
         if items.is_empty() {
             self.centred_label(
                 r,
-                family,
-                s.clip_empty_hint,
-                12.0,
-                FontWeight::Medium,
-                body,
-                cy - 4.0,
-                theme::fade(self.pal.text_lo, alpha),
+                CentredText {
+                    family,
+                    text: s.clip_empty_hint,
+                    size: 12.0,
+                    weight: FontWeight::Medium,
+                    area: body,
+                    y: cy - 4.0,
+                    color: theme::fade(self.pal.text_lo, alpha),
+                },
             );
             return;
         }
@@ -966,15 +1012,16 @@ impl Painter {
         let clear = layout::clipboard_clear_button(body);
         self.label(
             r,
-            family,
-            s.clip_clear,
-            theme::SIZE_LABEL - 1.0,
-            FontWeight::Bold,
-            theme::TRACK_LABEL,
-            clear.right - clear.left,
-            clear.left + 8.0,
-            body.top,
-            theme::fade(cfg.notch.accent, alpha),
+            TextBlock {
+                family,
+                text: s.clip_clear,
+                size: theme::SIZE_LABEL - 1.0,
+                weight: FontWeight::Bold,
+                max_w: clear.right - clear.left,
+                x: clear.left + 8.0,
+                y: body.top,
+                color: theme::fade(cfg.notch.accent, alpha),
+            },
         );
 
         let rows = layout::clipboard_rows(body, items.len());
@@ -1010,15 +1057,16 @@ impl Painter {
             let text_x = badge.right + 8.0;
             self.label(
                 r,
-                family,
-                &one_line_text(text),
-                11.5,
-                FontWeight::Medium,
-                0.0,
-                (row.right - text_x - 8.0).max(16.0),
-                text_x,
-                row.top + 6.0,
-                theme::fade(self.pal.text_hi, alpha * 0.92),
+                TextBlock {
+                    family,
+                    text: &one_line_text(text),
+                    size: 11.5,
+                    weight: FontWeight::Medium,
+                    max_w: (row.right - text_x - 8.0).max(16.0),
+                    x: text_x,
+                    y: row.top + 6.0,
+                    color: theme::fade(self.pal.text_hi, alpha * 0.92),
+                },
             );
         }
     }

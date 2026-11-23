@@ -16,7 +16,7 @@ use eframe::egui::{
 use venu_core::config::{AppConfig, SlideKind};
 use venu_core::notch::geom::NotchShape;
 use venu_core::notch::layout::{self, PodKind};
-use venu_core::notch::paint::{PaintInputs, Painter, PodDraw, Scene, SegmentDraw};
+use venu_core::notch::paint::{PaintArgs, PaintInputs, Painter, PodDraw, Scene, SegmentDraw};
 use venu_core::notch::state::NotchState;
 
 use crate::renderer::LinuxRenderer;
@@ -104,12 +104,14 @@ pub fn show(ui: &mut egui::Ui, cfg: &AppConfig, mode: Mode, content: Content) {
             render_preview_frame(
                 &mut cache,
                 cfg,
-                mode,
-                content,
-                frame.size(),
-                win_w,
-                win_h,
-                scale,
+                PreviewFrame {
+                    mode,
+                    content,
+                    logical_size: frame.size(),
+                    win_w,
+                    win_h,
+                    scale,
+                },
             );
             let pixmap = cache.renderer.pixmap();
             let image = ColorImage::from_rgba_premultiplied(
@@ -142,17 +144,26 @@ pub fn show(ui: &mut egui::Ui, cfg: &AppConfig, mode: Mode, content: Content) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_preview_frame(
-    cache: &mut PreviewCache,
-    cfg: &AppConfig,
+/// Which preview to draw, at the size it has to fill.
+struct PreviewFrame {
     mode: Mode,
     content: Content,
+    /// The logical size the notch is laid out against, before scaling.
     logical_size: Vec2,
     win_w: u32,
     win_h: u32,
     scale: f32,
-) {
+}
+
+fn render_preview_frame(cache: &mut PreviewCache, cfg: &AppConfig, frame: PreviewFrame) {
+    let PreviewFrame {
+        mode,
+        content,
+        logical_size,
+        win_w,
+        win_h,
+        scale,
+    } = frame;
     let look = &cfg.notch.shape;
     let floating = cfg.notch.offset_y > 0;
     let top = if floating { 12.0 } else { 0.0 };
@@ -198,14 +209,16 @@ fn render_preview_frame(
         } = cache;
         painter.paint(
             renderer,
-            win_w,
-            win_h,
-            scale,
-            &preview_cfg,
-            &state,
-            shape,
-            &scene,
-            &inputs,
+            PaintArgs {
+                width: win_w,
+                height: win_h,
+                scale,
+                cfg: &preview_cfg,
+                state: &state,
+                shape,
+                scene: &scene,
+                inputs: &inputs,
+            },
         );
         return;
     }
@@ -301,14 +314,16 @@ fn render_preview_frame(
     } = cache;
     painter.paint(
         renderer,
-        win_w,
-        win_h,
-        scale,
-        &preview_cfg,
-        &state,
-        main,
-        &scene,
-        &inputs,
+        PaintArgs {
+            width: win_w,
+            height: win_h,
+            scale,
+            cfg: &preview_cfg,
+            state: &state,
+            shape: main,
+            scene: &scene,
+            inputs: &inputs,
+        },
     );
 }
 

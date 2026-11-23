@@ -52,7 +52,26 @@ impl LinuxRenderer {
         font_system
             .db_mut()
             .load_font_data(NOTO_DEVANAGARI.to_vec());
+        Self::with_font_system(font_system)
+    }
 
+    /// A renderer that only knows the fonts bundled with Venu.
+    ///
+    /// [`Self::new`] lets `cosmic-text` scan the host's font directories, so
+    /// text shaping depends on whatever the machine happens to have installed.
+    /// Golden renders need the same glyphs on every machine, so this
+    /// constructor starts from an empty database and loads only the bundled
+    /// faces.
+    pub fn new_hermetic() -> Self {
+        let mut db = cosmic_text::fontdb::Database::new();
+        db.load_font_data(PLUS_JAKARTA_SANS.to_vec());
+        db.load_font_data(NOTO_DEVANAGARI.to_vec());
+        db.set_sans_serif_family(DEFAULT_FONT_FAMILY);
+        db.set_monospace_family(DEFAULT_FONT_FAMILY);
+        Self::with_font_system(FontSystem::new_with_locale_and_db("en-US".to_string(), db))
+    }
+
+    fn with_font_system(font_system: FontSystem) -> Self {
         let Some(pixmap) = Pixmap::new(1, 1) else {
             unreachable!("1x1 pixmap dimensions are always valid");
         };
@@ -844,4 +863,85 @@ fn cmds_to_path(cmds: &[PathCmd]) -> Option<Path> {
         }
     }
     pb.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn families(renderer: &LinuxRenderer) -> Vec<String> {
+        renderer
+            .font_system
+            .db()
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn hermetic_renderer_loads_only_the_bundled_faces() {
+        let renderer = LinuxRenderer::new_hermetic();
+        let db = renderer.font_system.db();
+
+        assert_eq!(
+            db.faces().count(),
+            2,
+            "hermetic renderer should hold exactly the two bundled faces, got families {:?}",
+            families(&renderer)
+        );
+        for face in db.faces() {
+            assert!(
+                matches!(face.source, cosmic_text::fontdb::Source::Binary(_)),
+                "hermetic renderer loaded a font from disk: {:?}",
+                face.families
+            );
+        }
+
+        let names = families(&renderer);
+        assert!(
+            names.iter().any(|n| n == "Plus Jakarta Sans"),
+            "bundled sans face missing, got {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| n == "Noto Sans Devanagari"),
+            "bundled Devanagari face missing, got {names:?}"
+        );
+    }
+
+    #[test]
+    fn hermetic_renderer_draws_text_without_host_fonts() {
+        let mut renderer = LinuxRenderer::new_hermetic();
+        renderer.begin_frame(240, 64, 1.0);
+        renderer.clear([0.0, 0.0, 0.0, 0.0]);
+
+        let style = TextStyle {
+            family: Some("Plus Jakarta Sans".to_string()),
+            size: 28.0,
+            weight: FontWeight::SemiBold,
+            ..Default::default()
+        };
+        let measured = renderer.measure_text("VENU 14:30", &style, 220.0);
+        assert!(
+            measured.width > 40.0 && measured.height > 10.0,
+            "bundled font should measure glyphs, got {measured:?}"
+        );
+
+        renderer.draw_text(
+            "VENU 14:30",
+            &style,
+            Rect::new(0.0, 0.0, 220.0, 48.0),
+            [1.0, 1.0, 1.0, 1.0],
+        );
+        renderer.end_frame();
+
+        let lit = renderer
+            .pixmap()
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .count();
+        assert!(lit > 100, "expected rendered glyph coverage, got {lit}");
+    }
 }

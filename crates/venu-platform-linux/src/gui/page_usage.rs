@@ -8,15 +8,16 @@ use venu_core::config::{SlideKind, UsageConfig};
 use venu_core::i18n::{Language, NotchStrings};
 use venu_core::notch::usage::{
     format_window_reset, localized_window_label, provider_usage_store, visible_providers,
+    UsageStore,
 };
 
-use crate::usage_poller::is_codexbar_available;
+use crate::usage_poller::{is_codexbar_available, load_usage_snapshot, usage_snapshot_path};
 
 use super::{theme, PageCtx, SettingsApp, ToggleExt};
 
 const CODEXBAR_PROBE_TTL: Duration = Duration::from_secs(5);
 
-const CANONICAL_PROVIDERS: [(&str, &str, Color32, &str, &str); 3] = [
+const CANONICAL_PROVIDERS: [(&str, &str, Color32, &str, &str); 4] = [
     (
         "claude",
         "Claude",
@@ -38,11 +39,30 @@ const CANONICAL_PROVIDERS: [(&str, &str, Color32, &str, &str); 3] = [
         "Antigravity quota windows",
         "Antigravity kota pencereleri",
     ),
+    (
+        "opencodego",
+        "OpenCode",
+        Color32::from_rgb(56, 189, 248),
+        "OpenCode Go 5h / weekly / monthly limits",
+        "OpenCode Go 5 saatlik / haftal\u{0131}k / ayl\u{0131}k limitler",
+    ),
 ];
+
+/// Maps the `opencode` config alias onto its canonical provider id.
+fn canonical_provider_id(id: &str) -> &str {
+    if id.eq_ignore_ascii_case("opencode") {
+        "opencodego"
+    } else {
+        id
+    }
+}
 
 impl SettingsApp {
     /// Renders the AI Usage tab under the Slides settings page.
     pub(super) fn tab_slides_usage(ui: &mut egui::Ui, cx: &mut PageCtx<'_>) {
+        // Keep the live snapshot fresh while the tab is open: the notch process
+        // writes `usage-snapshot.json` and this window re-reads it.
+        ui.ctx().request_repaint_after(Duration::from_secs(2));
         Self::deck_hint(ui, cx.cfg, SlideKind::Usage, cx.changed);
         let lang = cx.cfg.language;
         let available = cached_codexbar_probe(ui.ctx(), false);
@@ -158,6 +178,13 @@ fn draw_codexbar_status_card(ui: &mut egui::Ui, lang: Language, available: bool)
                     {
                         let _ = cached_codexbar_probe(ui.ctx(), true);
                     }
+                    if ui
+                        .small_button(lang.pick("Refresh now", "\u{015e}imdi Yenile"))
+                        .clicked()
+                    {
+                        let _ = cached_codexbar_probe(ui.ctx(), true);
+                        let _ = crate::ipc::send_control_command("refresh-usage");
+                    }
                 });
             });
             if !available {
@@ -181,7 +208,9 @@ fn draw_provider_toggles(
     changed: &mut bool,
 ) {
     for (id, label, color, desc_en, desc_tr) in CANONICAL_PROVIDERS {
-        let mut enabled = configured.iter().any(|p| p.eq_ignore_ascii_case(id));
+        let mut enabled = configured
+            .iter()
+            .any(|p| canonical_provider_id(p).eq_ignore_ascii_case(id));
         ui.horizontal(|ui| {
             let (dot_rect, _) =
                 ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::hover());
@@ -206,34 +235,62 @@ fn draw_provider_toggles(
 }
 
 fn update_provider_list(configured: &mut Vec<String>, target_id: &str, enabled: bool) {
+    let target = canonical_provider_id(target_id).to_ascii_lowercase();
+    let matches_target = |p: &String| canonical_provider_id(p).eq_ignore_ascii_case(&target);
     if enabled {
-        if !configured.iter().any(|p| p.eq_ignore_ascii_case(target_id)) {
+        if !configured.iter().any(matches_target) {
             configured.push(target_id.to_string());
         }
         let custom: Vec<String> = configured
             .iter()
             .filter(|id| {
-                !CANONICAL_PROVIDERS
-                    .iter()
-                    .any(|(canon, _, _, _, _)| id.eq_ignore_ascii_case(canon))
+                !CANONICAL_PROVIDERS.iter().any(|(canon, _, _, _, _)| {
+                    canonical_provider_id(id).eq_ignore_ascii_case(canon)
+                })
             })
             .cloned()
             .collect();
         let mut ordered = Vec::with_capacity(configured.len());
         for (canon, _, _, _, _) in CANONICAL_PROVIDERS {
-            if configured.iter().any(|p| p.eq_ignore_ascii_case(canon)) {
+            if configured
+                .iter()
+                .any(|p| canonical_provider_id(p).eq_ignore_ascii_case(canon))
+            {
                 ordered.push(canon.to_string());
             }
         }
         ordered.extend(custom);
         *configured = ordered;
     } else {
-        configured.retain(|p| !p.eq_ignore_ascii_case(target_id));
+        configured.retain(|p| !matches_target(p));
     }
 }
 
+/// Reads the live usage store for the Settings window.
+///
+/// The notch process persists `usage-snapshot.json`; this reads it (cached by
+/// file mtime so the 2s auto-repaint does not re-parse it every frame) and
+/// falls back to the in-process store when no snapshot exists yet.
+fn live_usage_store(ctx: &egui::Context) -> UsageStore {
+    let path = usage_snapshot_path();
+    let Ok(mtime) = std::fs::metadata(&path).and_then(|meta| meta.modified()) else {
+        return provider_usage_store().read().clone();
+    };
+    let id = egui::Id::new("venu_usage_snapshot");
+    if let Some((cached_mtime, cached)) =
+        ctx.data(|data| data.get_temp::<(SystemTime, UsageStore)>(id))
+    {
+        if cached_mtime == mtime {
+            return cached;
+        }
+    }
+    let store = load_usage_snapshot().unwrap_or_else(|| provider_usage_store().read().clone());
+    ctx.data_mut(|data| data.insert_temp(id, (mtime, store.clone())));
+    store
+}
+
 fn draw_live_snapshot(ui: &mut egui::Ui, lang: Language, configured: &[String]) {
-    let store = provider_usage_store().read().clone();
+    let store = live_usage_store(ui.ctx());
     let providers = visible_providers(&store, configured);
     let strings = NotchStrings::for_lang(lang);
 
@@ -257,14 +314,16 @@ fn draw_live_snapshot(ui: &mut egui::Ui, lang: Language, configured: &[String]) 
     for provider in providers {
         let dot_color = CANONICAL_PROVIDERS
             .iter()
-            .find(|(id, _, _, _, _)| *id == provider.id)
+            .find(|(id, _, _, _, _)| {
+                canonical_provider_id(id).eq_ignore_ascii_case(canonical_provider_id(&provider.id))
+            })
             .map(|(_, _, c, _, _)| *c)
             .unwrap_or(theme::accent());
 
         let mut parts: Vec<String> = provider
             .windows
             .iter()
-            .take(2)
+            .take(3)
             .map(|w| {
                 let mut s = format!(
                     "{} {:.0}%",

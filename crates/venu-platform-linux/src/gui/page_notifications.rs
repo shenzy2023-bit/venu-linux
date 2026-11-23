@@ -214,7 +214,6 @@ impl SettingsApp {
         }
 
         if edited {
-            venu_core::notch::notify::update_server_allowed_apps(notes.allowed_apps.clone());
             *changed = true;
         }
     }

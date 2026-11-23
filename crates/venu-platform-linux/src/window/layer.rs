@@ -10,7 +10,7 @@ use smithay_client_toolkit::{
     registry_handlers,
     seat::SeatState,
     shell::{
-        wlr_layer::{LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
+        wlr_layer::{Anchor, Layer, LayerShellHandler, LayerSurface, LayerSurfaceConfigure},
         WaylandSurface,
     },
     shm::{Shm, ShmHandler},
@@ -24,11 +24,13 @@ use wayland_protocols::ext::background_effect::v1::client::{
     ext_background_effect_surface_v1::{self, ExtBackgroundEffectSurfaceV1},
 };
 
-use venu_core::config::AppConfig;
+use venu_core::config::{AppConfig, NotchAlign};
 use venu_core::notch::geom::{shape_scanline_rects, NotchShape};
 use venu_core::notch::layout;
 use venu_core::notch::paint::Scene;
 use venu_core::notch::scene;
+
+use crate::fullscreen::FullscreenMonitor;
 
 use super::LinuxAppLoop;
 
@@ -76,7 +78,163 @@ pub fn find_output(output_state: &OutputState, name: &str) -> Option<wl_output::
         .map(|o| o.wl_output)
 }
 
+/// Pick which output the notch belongs on.
+///
+/// An explicit `--output` name wins over `monitor_index`. A name that is no
+/// longer present falls back to the index rule, and an index past the end of
+/// the list falls back to the last output, so unplugging a monitor never
+/// leaves the notch without a surface at all.
+pub(super) fn resolve_target_index(
+    names: &[&str],
+    monitor_name: Option<&str>,
+    monitor_index: usize,
+) -> Option<usize> {
+    if let Some(name) = monitor_name {
+        if let Some(found) = names.iter().position(|n| *n == name) {
+            return Some(found);
+        }
+    }
+    if names.is_empty() {
+        None
+    } else {
+        Some(monitor_index.min(names.len() - 1))
+    }
+}
+
+/// [`resolve_target_index`] over the live output list.
+pub(super) fn resolve_target_output<'a>(
+    outputs: &'a [OutputSummary],
+    monitor_name: Option<&str>,
+    monitor_index: usize,
+) -> Option<&'a OutputSummary> {
+    let names: Vec<&str> = outputs.iter().map(|o| o.name.as_str()).collect();
+    resolve_target_index(&names, monitor_name, monitor_index).map(|i| &outputs[i])
+}
+
 impl LinuxAppLoop {
+    /// Create the notch's layer surface, or move the existing one to the
+    /// output the configuration now points at.
+    ///
+    /// Used for the first bind and for every hotplug or monitor change, so
+    /// there is exactly one place that knows how to set the surface up.
+    /// Returns `true` when a surface was created or replaced.
+    pub(super) fn create_or_rebind_layer_surface(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        force_recreate: bool,
+    ) -> bool {
+        let outputs = list_outputs(&self.output_state);
+        let target = resolve_target_output(
+            &outputs,
+            self.monitor_name.as_deref(),
+            self.cfg.notch.monitor_index,
+        );
+        let target_name = target.map(|o| o.name.clone());
+        let target_wl_output = target.map(|o| o.wl_output.clone());
+        let output_width = target.and_then(|o| o.size.and_then(|(w, _)| u32::try_from(w).ok()));
+        let scale = target.map_or(1, |o| o.scale.max(1));
+
+        // Nothing to do while the same output is still there at the same size.
+        let needs_rebind = self.layer.is_none()
+            || force_recreate
+            || target_name != self.bound_output_name
+            || output_width != self.output_width;
+        if !needs_rebind {
+            return false;
+        }
+
+        let (new_w, new_h) = compute_surface_size(&self.cfg, output_width);
+
+        // Tear the old protocol objects down first: the blur object belongs to
+        // the surface it was created for, so it has to go before the surface.
+        if let Some((_, effect)) = self.blur_effect.take() {
+            effect.destroy();
+        }
+        // Dropping the layer surface destroys the layer role and wl_surface.
+        self.layer = None;
+        self.frame_pending = false;
+        self.last_input_rects.clear();
+        self.last_blur_rects.clear();
+        // A new surface has nothing painted on it yet, so the first frame has
+        // to damage the whole buffer and forget the old one's bounds.
+        self.last_damage_px = None;
+        self.force_full_damage = true;
+        // The edge overlay follows this surface's output: a rebind is exactly
+        // the moment it has to be re-synced.
+        self.overlay_sync_rev = self.overlay_sync_rev.wrapping_add(1);
+        // Pointer state belongs to the old surface: its leave event will be
+        // filtered out as stale, so forget the position rather than believe a
+        // stale one, and do not carry a held button onto the new surface.
+        self.cursor = None;
+        self.left_down = false;
+        self.right_down = false;
+        // A menu card is positioned in the old surface's coordinates.
+        self.menu = None;
+
+        let surface = self.compositor.create_surface(qh);
+        let layer = self.layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Overlay,
+            Some("venu-notch"),
+            target_wl_output.as_ref(),
+        );
+
+        let anchor = match self.cfg.notch.align {
+            NotchAlign::Left => Anchor::TOP | Anchor::LEFT,
+            NotchAlign::Right => Anchor::TOP | Anchor::RIGHT,
+            NotchAlign::Center => Anchor::TOP,
+        };
+        layer.set_anchor(anchor);
+        layer.set_exclusive_zone(-1);
+        let keyboard = self.desired_keyboard_interactivity();
+        layer.set_keyboard_interactivity(keyboard);
+        layer.set_size(new_w, new_h);
+
+        // Optional ext_background_effect_v1 blur, rebound to the new surface.
+        if let Some(mgr) = self.blur_mgr.as_ref() {
+            let effect = mgr.get_background_effect(layer.wl_surface(), qh, ());
+            self.blur_effect = Some((mgr.clone(), effect));
+        }
+
+        layer.commit();
+        self.layer = Some(layer);
+
+        self.keyboard_interactivity = keyboard;
+        self.width = new_w;
+        self.height = new_h;
+        self.output_width = output_width;
+        self.scale = scale;
+        self.selected_output = target_wl_output;
+        self.bound_output_name = target_name.clone();
+        self.first_configure = true;
+
+        // Fullscreen has to be watched on the output the notch actually sits
+        // on, not the one it started on.
+        let monitor = target_name.unwrap_or_default();
+        match self.fullscreen_monitor.as_mut() {
+            Some(handle) => handle.set_target_output(&monitor),
+            None => self.fullscreen_monitor = Some(FullscreenMonitor::start(monitor)),
+        }
+
+        true
+    }
+
+    /// Any output hotplug: move the notch if its output went away or came
+    /// back, then re-sync the edge overlay, which follows the same output.
+    /// The fresh surface's own configure event asks for the first frame.
+    pub(super) fn handle_output_change(&mut self, qh: &QueueHandle<Self>) {
+        // Before the first bind there is nothing to move: `run` creates the
+        // surface once the initial output roundtrips have settled.
+        if self.layer.is_some() {
+            self.create_or_rebind_layer_surface(qh, false);
+        }
+        // A hotplug can leave the surface where it is and still move the
+        // overlay's target output, so take the revision by hand here.
+        self.overlay_sync_rev = self.overlay_sync_rev.wrapping_add(1);
+        self.sync_edge_overlay_if_needed(qh);
+    }
+
     pub(super) fn update_regions(
         &mut self,
         qh: &QueueHandle<Self>,
@@ -262,7 +420,7 @@ impl OutputHandler for LinuxAppLoop {
         qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
-        self.sync_edge_overlay(qh);
+        self.handle_output_change(qh);
     }
 
     fn update_output(
@@ -271,7 +429,7 @@ impl OutputHandler for LinuxAppLoop {
         qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
-        self.sync_edge_overlay(qh);
+        self.handle_output_change(qh);
     }
 
     fn output_destroyed(
@@ -280,7 +438,7 @@ impl OutputHandler for LinuxAppLoop {
         qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
-        self.sync_edge_overlay(qh);
+        self.handle_output_change(qh);
     }
 }
 
@@ -293,7 +451,16 @@ impl LayerShellHandler for LinuxAppLoop {
         if self.edge_overlay.handle_closed(layer) {
             return;
         }
-        self.exit = true;
+        // A surface replaced during a monitor rebind can still have a close
+        // event in flight. Only the live one means the compositor wants the
+        // notch gone; a stale one must not take the whole app down.
+        let is_current = self
+            .layer
+            .as_ref()
+            .is_some_and(|cur| cur.wl_surface() == layer.wl_surface());
+        if is_current {
+            self.exit = true;
+        }
     }
 
     fn configure(
@@ -321,6 +488,9 @@ impl LayerShellHandler for LinuxAppLoop {
 
         if self.first_configure {
             self.first_configure = false;
+            // Nothing is on the surface yet: the first frame owns all of it.
+            self.force_full_damage = true;
+            self.last_damage_px = None;
             self.draw(qh);
         } else {
             self.request_redraw();

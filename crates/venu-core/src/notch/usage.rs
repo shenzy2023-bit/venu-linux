@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use parking_lot::RwLock;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::calendar::days_from_civil;
@@ -20,7 +20,8 @@ const HOOK_FRESH_WINDOW_SECS: u64 = 5 * 60;
 const HOOK_METADATA_TTL_SECS: u64 = 15 * 60;
 
 /// Single rate-limit or usage window for an AI provider (e.g. `5h`, `7d`, `Session`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RateWindow {
     pub label: String,
     pub used_pct: f32,
@@ -30,7 +31,8 @@ pub struct RateWindow {
 }
 
 /// Aggregated usage state for one AI provider (`claude`, `codex`, `antigravity`, ...).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProviderUsage {
     pub id: String,
     pub label: String,
@@ -43,7 +45,8 @@ pub struct ProviderUsage {
 }
 
 /// Shared multi-provider usage store read by the notch and updated by hooks / `codexbar`.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UsageStore {
     pub providers: Vec<ProviderUsage>,
     pub last_poll_secs: u64,
@@ -89,6 +92,7 @@ pub fn provider_display_label(id: &str) -> String {
         "claude" => "Claude".to_string(),
         "codex" => "Codex".to_string(),
         "antigravity" => "Antigravity".to_string(),
+        "opencodego" | "opencode" => "OpenCode".to_string(),
         "" => "AI".to_string(),
         other => {
             let mut chars = other.chars();
@@ -112,9 +116,18 @@ pub fn localized_window_label(label: &str, lang: crate::i18n::Language) -> Strin
         "monthly" => "Ayl\u{0131}k".to_string(),
         "extra" => "Ek".to_string(),
         "limit" => "Limit".to_string(),
-        "5h" => "5s".to_string(),
+        "5-hour" | "5h" => "5s".to_string(),
         "7d" => "7g".to_string(),
         _ => label.to_string(),
+    }
+}
+
+/// Maps the `opencode` config/hook alias onto its canonical `opencodego` id.
+fn canonical_provider_alias(id: &str) -> &str {
+    if id.eq_ignore_ascii_case("opencode") {
+        "opencodego"
+    } else {
+        id
     }
 }
 
@@ -123,7 +136,7 @@ fn normalize_provider_id(id: &str) -> String {
     if trimmed.is_empty() || trimmed.contains('@') {
         "claude".to_string()
     } else {
-        trimmed
+        canonical_provider_alias(&trimmed).to_string()
     }
 }
 
@@ -199,6 +212,26 @@ impl UsageStore {
         self.last_poll_ok = false;
     }
 
+    /// Applies one provider's successful poll result immediately.
+    ///
+    /// Unlike [`UsageStore::apply_codexbar_poll`], providers refreshed by other
+    /// concurrent workers are left untouched, so a single fast provider never
+    /// waits for (or invalidates) a slow one.
+    pub fn apply_provider_result(&mut self, provider: ProviderUsage, poll_secs: u64) {
+        self.upsert_provider(provider);
+        self.last_poll_secs = poll_secs;
+        self.last_poll_ok = true;
+    }
+
+    /// Marks only `provider_id` stale, leaving other healthy providers fresh.
+    pub fn mark_provider_stale(&mut self, provider_id: &str, poll_secs: u64) {
+        let id = normalize_provider_id(provider_id);
+        if let Some(provider) = self.providers.iter_mut().find(|p| p.id == id) {
+            provider.stale = true;
+        }
+        self.last_poll_secs = poll_secs;
+    }
+
     /// Returns true if a provider is flagged stale or older than `max_age_secs`.
     pub fn is_provider_stale(p: &ProviderUsage, now_secs: u64, max_age_secs: u64) -> bool {
         p.stale || now_secs.saturating_sub(p.updated_at_secs) > max_age_secs
@@ -217,7 +250,8 @@ pub fn visible_providers(store: &UsageStore, configured: &[String]) -> Vec<Provi
     let mut out = Vec::new();
     let mut seen: Vec<String> = Vec::new();
     for raw_id in configured {
-        let id = raw_id.trim().to_ascii_lowercase();
+        let raw = raw_id.trim().to_ascii_lowercase();
+        let id = canonical_provider_alias(&raw).to_string();
         if id.is_empty() || seen.iter().any(|s| s == &id) {
             continue;
         }
@@ -302,6 +336,20 @@ pub fn apply_codexbar_poll_result(providers: Vec<ProviderUsage>, poll_secs: u64)
 pub fn mark_codexbar_poll_failed(poll_secs: u64) {
     let store = provider_usage_store();
     store.write().mark_poll_failed(poll_secs);
+    bump_provider_usage_revision();
+}
+
+/// Applies one provider's `codexbar` result to the global store immediately.
+pub fn apply_codexbar_provider_result(provider: ProviderUsage, poll_secs: u64) {
+    let store = provider_usage_store();
+    store.write().apply_provider_result(provider, poll_secs);
+    bump_provider_usage_revision();
+}
+
+/// Marks only `provider_id` stale in the global store and bumps its revision.
+pub fn mark_codexbar_provider_stale(provider_id: &str, poll_secs: u64) {
+    let store = provider_usage_store();
+    store.write().mark_provider_stale(provider_id, poll_secs);
     bump_provider_usage_revision();
 }
 
@@ -397,7 +445,11 @@ pub fn parse_codexbar_json(
         if id.is_empty() || id.contains('@') {
             continue;
         }
-        if !normalized_filter.is_empty() && !normalized_filter.iter().any(|allowed| allowed == &id)
+        if !normalized_filter.is_empty()
+            && !normalized_filter.iter().any(|allowed| {
+                canonical_provider_alias(allowed)
+                    .eq_ignore_ascii_case(canonical_provider_alias(&id))
+            })
         {
             continue;
         }
@@ -440,7 +492,10 @@ pub fn parse_codexbar_json(
         parsed.sort_by_key(|p| {
             normalized_filter
                 .iter()
-                .position(|allowed| allowed == &p.id)
+                .position(|allowed| {
+                    canonical_provider_alias(allowed)
+                        .eq_ignore_ascii_case(canonical_provider_alias(&p.id))
+                })
                 .unwrap_or(usize::MAX)
         });
     }
@@ -1148,10 +1203,167 @@ mod tests {
             "Haftal\u{0131}k"
         );
         assert_eq!(localized_window_label("5h", Language::Tr), "5s");
+        assert_eq!(localized_window_label("5-hour", Language::Tr), "5s");
         assert_eq!(localized_window_label("7d", Language::Tr), "7g");
         assert_eq!(
             localized_window_label("Gemini Models", Language::Tr),
             "Gemini Models"
         );
+    }
+
+    /// Real `codexbar usage --provider opencodego --format json --json-only` payload.
+    const OPENCODEGO_FIXTURE: &str = r#"[{"source":"local+cli","provider":"opencodego","pace":{"primary":{"deltaPercent":-74,"expectedUsedPercent":77,"stage":"farBehind"}},"usage":{"tertiary":{"usedPercent":0,"windowMinutes":43200,"resetsAt":"2026-12-21T09:14:28Z"},"secondary":{"usedPercent":1,"windowMinutes":10080,"resetsAt":"2026-11-22T23:59:59Z"},"primary":{"usedPercent":3,"windowMinutes":300,"resetsAt":"2026-11-21T14:28:56Z"},"updatedAt":"2026-11-21T13:18:49Z"},"rateWindowLabels":{"tertiary":"Monthly","secondary":"Weekly","primary":"5-hour"}}]"#;
+
+    #[test]
+    fn parses_real_opencodego_payload_with_all_three_windows() {
+        use crate::i18n::Language;
+
+        let now = parse_iso8601_utc_secs("2026-11-21T13:18:49Z").unwrap();
+        let parsed =
+            parse_codexbar_json(OPENCODEGO_FIXTURE, &["opencodego".to_string()], now).unwrap();
+        assert_eq!(parsed.len(), 1);
+        let provider = &parsed[0];
+        assert_eq!(provider.id, "opencodego");
+        assert_eq!(provider.label, "OpenCode");
+        assert_eq!(provider.windows.len(), 3);
+
+        let labels: Vec<&str> = provider.windows.iter().map(|w| w.label.as_str()).collect();
+        assert_eq!(labels, vec!["5-hour", "Weekly", "Monthly"]);
+        assert_eq!(provider.windows[0].used_pct, 3.0);
+        assert_eq!(provider.windows[0].window_minutes, Some(300));
+        assert_eq!(provider.windows[0].resets_at.as_deref(), Some("1h 10m"));
+        assert_eq!(provider.windows[1].used_pct, 1.0);
+        assert_eq!(provider.windows[2].used_pct, 0.0);
+
+        // The `opencode` alias selects the same provider entry.
+        let aliased =
+            parse_codexbar_json(OPENCODEGO_FIXTURE, &["opencode".to_string()], now).unwrap();
+        assert_eq!(aliased.len(), 1);
+        assert_eq!(aliased[0].id, "opencodego");
+        assert_eq!(
+            localized_window_label(&aliased[0].windows[0].label, Language::Tr),
+            "5s"
+        );
+        assert_eq!(
+            localized_window_label(&aliased[0].windows[2].label, Language::Tr),
+            "Ayl\u{0131}k"
+        );
+    }
+
+    #[test]
+    fn per_provider_updates_do_not_stale_healthy_concurrent_providers() {
+        let mut store = UsageStore::default();
+        store.apply_provider_result(
+            ProviderUsage {
+                id: "opencodego".to_string(),
+                label: provider_display_label("opencodego"),
+                windows: vec![RateWindow {
+                    label: "5-hour".to_string(),
+                    used_pct: 3.0,
+                    ..Default::default()
+                }],
+                updated_at_secs: SAMPLE_NOW,
+                ..Default::default()
+            },
+            SAMPLE_NOW,
+        );
+        store.apply_provider_result(
+            ProviderUsage {
+                id: "codex".to_string(),
+                label: provider_display_label("codex"),
+                windows: vec![RateWindow {
+                    label: "Session".to_string(),
+                    used_pct: 11.0,
+                    ..Default::default()
+                }],
+                updated_at_secs: SAMPLE_NOW,
+                ..Default::default()
+            },
+            SAMPLE_NOW,
+        );
+        assert!(store.last_poll_ok);
+
+        // Aliased ids land on the canonical provider.
+        store.apply_provider_result(
+            ProviderUsage {
+                id: "opencode".to_string(),
+                windows: vec![RateWindow {
+                    label: "5-hour".to_string(),
+                    used_pct: 4.0,
+                    ..Default::default()
+                }],
+                updated_at_secs: SAMPLE_NOW + 10,
+                ..Default::default()
+            },
+            SAMPLE_NOW + 10,
+        );
+        assert_eq!(
+            store
+                .providers
+                .iter()
+                .filter(|p| p.id == "opencodego")
+                .count(),
+            1
+        );
+
+        // Only the failing provider becomes stale; codex stays healthy.
+        store.mark_provider_stale("antigravity", SAMPLE_NOW + 20);
+        store.mark_provider_stale("opencode", SAMPLE_NOW + 30);
+        let opencode = store
+            .providers
+            .iter()
+            .find(|p| p.id == "opencodego")
+            .unwrap();
+        let codex = store.providers.iter().find(|p| p.id == "codex").unwrap();
+        assert!(opencode.stale);
+        assert!(!codex.stale, "a healthy provider must not be staled");
+        assert!(store.last_poll_ok, "partial failures keep the poll healthy");
+        assert_eq!(store.last_poll_secs, SAMPLE_NOW + 30);
+        assert_eq!(opencode.windows[0].used_pct, 4.0);
+    }
+
+    #[test]
+    fn usage_store_json_round_trips() {
+        let store = UsageStore {
+            providers: vec![ProviderUsage {
+                id: "opencodego".to_string(),
+                label: "OpenCode".to_string(),
+                plan: Some("Go".to_string()),
+                context_used_pct: Some(12.5),
+                cost_usd: Some(0.42),
+                windows: vec![
+                    RateWindow {
+                        label: "5-hour".to_string(),
+                        used_pct: 3.0,
+                        resets_at: Some("4h 38m".to_string()),
+                        resets_at_secs: Some(SAMPLE_NOW + 16_680),
+                        window_minutes: Some(300),
+                    },
+                    RateWindow {
+                        label: "Weekly".to_string(),
+                        used_pct: 1.0,
+                        resets_at: None,
+                        resets_at_secs: None,
+                        window_minutes: Some(10_080),
+                    },
+                ],
+                updated_at_secs: SAMPLE_NOW,
+                stale: false,
+            }],
+            last_poll_secs: SAMPLE_NOW,
+            last_poll_ok: true,
+        };
+
+        let encoded = serde_json::to_string(&store).unwrap();
+        let decoded: UsageStore = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, store);
+
+        // Unknown future fields and missing ones stay forward compatible.
+        let sparse: UsageStore =
+            serde_json::from_str(r#"{"providers":[{"id":"opencodego"}]}"#).unwrap();
+        assert_eq!(sparse.providers.len(), 1);
+        assert_eq!(sparse.providers[0].id, "opencodego");
+        assert!(sparse.providers[0].windows.is_empty());
+        assert_eq!(sparse.last_poll_secs, 0);
     }
 }

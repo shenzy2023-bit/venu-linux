@@ -373,6 +373,108 @@ pub fn clock_key() -> u64 {
         | (c.weekday as u64) << 40
 }
 
+// -- parameter bundles ------------------------------------------------------
+//
+// Drawing needs a lot of coordinates: a point, a size, a colour and the text
+// itself. Passing them one by one makes call sites unreadable and signatures
+// long, so the helpers below take small named structs instead. They are plain
+// data with no behaviour, built inline at the call site.
+
+/// One run of text placed at a point and clipped to `max_w`.
+pub(super) struct TextBlock<'a> {
+    pub family: &'a str,
+    pub text: &'a str,
+    pub size: f32,
+    pub weight: FontWeight,
+    pub max_w: f32,
+    pub x: f32,
+    pub y: f32,
+    pub color: Rgba,
+}
+
+/// One run of text centred horizontally inside `area`.
+pub(super) struct CentredText<'a> {
+    pub family: &'a str,
+    pub text: &'a str,
+    pub size: f32,
+    pub weight: FontWeight,
+    pub area: Rect,
+    pub y: f32,
+    pub color: Rgba,
+}
+
+/// One slide face drawn into `shape` at `alpha`.
+#[derive(Clone, Copy)]
+pub(super) struct FaceSlot {
+    pub slide: SlideKind,
+    pub shape: NotchShape,
+    pub alpha: f32,
+}
+
+/// A batch of carousel slides drawn into `shape`.
+pub(super) struct CarouselSpec<'a> {
+    pub slides: &'a [SlideKind],
+    pub shape: NotchShape,
+    pub alpha: f32,
+}
+
+/// A marquee strip: its box, font size and the colour the edges fade to.
+pub(super) struct StripSpec {
+    pub rect: Rect,
+    pub size: f32,
+    pub alpha: f32,
+    pub fade_to: Rgba,
+}
+
+/// A circular progress indicator.
+#[derive(Clone, Copy)]
+pub(super) struct RingSpec {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub progress: f32,
+    pub tone: Rgba,
+    pub alpha: f32,
+}
+
+/// One frame's geometry and the borrowed state it is painted from.
+pub struct PaintArgs<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub scale: f32,
+    pub cfg: &'a AppConfig,
+    pub state: &'a NotchState,
+    pub shape: NotchShape,
+    pub scene: &'a Scene,
+    pub inputs: &'a PaintInputs<'a>,
+}
+
+/// An audio-wave row centred on `(cx, cy)`.
+pub(super) struct WaveSpec<'a> {
+    pub cx: f32,
+    pub cy: f32,
+    pub max_h: f32,
+    pub bar_w: f32,
+    pub levels: &'a [f32; WAVE_BARS],
+    pub color: Rgba,
+}
+
+/// The placement of one context-menu switch.
+pub(super) struct SwitchSpec {
+    pub right: f32,
+    pub cy: f32,
+    pub on: bool,
+    pub alpha: f32,
+}
+
+/// The placement of one media timeline bar.
+pub(super) struct TimelineSpec {
+    pub left: f32,
+    pub right: f32,
+    pub cy: f32,
+    pub alpha: f32,
+}
+
 pub struct Painter {
     /// Resolved once per frame from the configured theme, so no drawing code
     /// ever has to branch on which theme is active.
@@ -617,20 +719,17 @@ impl Painter {
     }
 
     /// One-shot "lay this string out and draw it" for the common case.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn label(
-        &self,
-        r: &mut dyn Renderer2D,
-        family: &str,
-        text: &str,
-        size: f32,
-        weight: FontWeight,
-        _tracking: f32,
-        max_w: f32,
-        x: f32,
-        y: f32,
-        color: Rgba,
-    ) -> f32 {
+    pub(super) fn label(&self, r: &mut dyn Renderer2D, block: TextBlock<'_>) -> f32 {
+        let TextBlock {
+            family,
+            text,
+            size,
+            weight,
+            max_w,
+            x,
+            y,
+            color,
+        } = block;
         let style = TextStyle {
             family: Some(family.to_string()),
             size,
@@ -692,22 +791,21 @@ impl Painter {
     }
 
     /// Wrapped body text, for messages that may run past one line.
-    #[allow(clippy::too_many_arguments)]
-    fn paragraph(
-        &self,
-        r: &mut dyn Renderer2D,
-        family: &str,
-        text: &str,
-        size: f32,
-        max_w: f32,
-        x: f32,
-        y: f32,
-        color: Rgba,
-    ) {
+    fn paragraph(&self, r: &mut dyn Renderer2D, block: TextBlock<'_>) {
+        let TextBlock {
+            family,
+            text,
+            size,
+            weight,
+            max_w,
+            x,
+            y,
+            color,
+        } = block;
         let style = TextStyle {
             family: Some(family.to_string()),
             size,
-            weight: FontWeight::SemiBold,
+            weight,
             wrap: true,
             ..Default::default()
         };
@@ -718,19 +816,17 @@ impl Painter {
     // -- frame --------------------------------------------------------------
 
     /// Paint one frame into `r`. `shape` is in window-local coordinates.
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint(
-        &mut self,
-        r: &mut dyn Renderer2D,
-        win_w: u32,
-        win_h: u32,
-        scale: f32,
-        cfg: &AppConfig,
-        state: &NotchState,
-        shape: NotchShape,
-        scene: &Scene,
-        inputs: &PaintInputs<'_>,
-    ) {
+    pub fn paint(&mut self, r: &mut dyn Renderer2D, args: PaintArgs<'_>) {
+        let PaintArgs {
+            width: win_w,
+            height: win_h,
+            scale,
+            cfg,
+            state,
+            shape,
+            scene,
+            inputs,
+        } = args;
         if win_w == 0 || win_h == 0 {
             return;
         }
@@ -807,23 +903,45 @@ impl Painter {
             let idx = state.active.min(slides.len().saturating_sub(1));
             let toast_up = notify::global_store().read().active_toast.is_some();
             if toast_up || scene.segments.iter().all(Option::is_none) {
-                self.paint_collapsed(r, cfg, state, inputs, slides[idx], shape, collapsed_alpha);
+                self.paint_collapsed(
+                    r,
+                    cfg,
+                    state,
+                    inputs,
+                    FaceSlot {
+                        slide: slides[idx],
+                        shape,
+                        alpha: collapsed_alpha,
+                    },
+                );
             } else {
                 self.paint_split(
                     r,
                     cfg,
                     state,
                     inputs,
-                    slides[idx],
-                    shape,
+                    FaceSlot {
+                        slide: slides[idx],
+                        shape,
+                        alpha: collapsed_alpha,
+                    },
                     scene,
-                    collapsed_alpha,
                 );
             }
         }
 
         if expanded_alpha > 0.004 {
-            self.paint_carousel(r, cfg, state, inputs, slides, shape, expanded_alpha);
+            self.paint_carousel(
+                r,
+                cfg,
+                state,
+                inputs,
+                CarouselSpec {
+                    slides,
+                    shape,
+                    alpha: expanded_alpha,
+                },
+            );
         }
 
         // Hover highlight and click ripple over whatever is under them: the
@@ -1261,17 +1379,19 @@ impl Painter {
 
     // -- collapsed ----------------------------------------------------------
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_collapsed(
         &mut self,
         r: &mut dyn Renderer2D,
         cfg: &AppConfig,
         state: &NotchState,
         inputs: &PaintInputs<'_>,
-        slide: SlideKind,
-        shape: NotchShape,
-        alpha: f32,
+        face: FaceSlot,
     ) {
+        let FaceSlot {
+            slide,
+            shape,
+            alpha,
+        } = face;
         let family = &cfg.notch.font_family;
         let cy = (shape.top + shape.bottom) * 0.5;
 
@@ -1302,15 +1422,16 @@ impl Painter {
 
             self.label(
                 r,
-                family,
-                &app_name.to_uppercase(),
-                theme::SIZE_LABEL - 2.0,
-                FontWeight::Bold,
-                0.5,
-                pill_w - 4.0,
-                pill_rect.left + 6.0,
-                pill_rect.top + 2.0,
-                theme::fade(app_color, alpha),
+                TextBlock {
+                    family,
+                    text: &app_name.to_uppercase(),
+                    size: theme::SIZE_LABEL - 2.0,
+                    weight: FontWeight::Bold,
+                    max_w: pill_w - 4.0,
+                    x: pill_rect.left + 6.0,
+                    y: pill_rect.top + 2.0,
+                    color: theme::fade(app_color, alpha),
+                },
             );
 
             // Title + Body text preview
@@ -1343,23 +1464,35 @@ impl Painter {
         // its own read of the same store.
         drop(store_read);
 
-        self.paint_face(r, cfg, state, inputs, slide, shape, alpha);
+        self.paint_face(
+            r,
+            cfg,
+            state,
+            inputs,
+            FaceSlot {
+                slide,
+                shape,
+                alpha,
+            },
+        );
     }
 
     /// One slide's compact face, laid out inside `shape`: the whole pill, or
     /// one segment of a split pill. Every face sizes itself from the shape it
     /// is given, which is what lets the split pill reuse them unchanged.
-    #[allow(clippy::too_many_arguments)]
     fn paint_face(
         &mut self,
         r: &mut dyn Renderer2D,
         cfg: &AppConfig,
         state: &NotchState,
         inputs: &PaintInputs<'_>,
-        slide: SlideKind,
-        shape: NotchShape,
-        alpha: f32,
+        face: FaceSlot,
     ) {
+        let FaceSlot {
+            slide,
+            shape,
+            alpha,
+        } = face;
         let s = NotchStrings::for_lang(cfg.language);
         let family = &cfg.notch.font_family;
         let pad = theme::PILL_GUTTER;
@@ -1459,15 +1592,17 @@ impl Painter {
                     r,
                     cfg,
                     state,
-                    Rect {
-                        left: shape.left + 2.0,
-                        top: shape.top,
-                        right: shape.right - 2.0,
-                        bottom: shape.bottom,
+                    StripSpec {
+                        rect: Rect {
+                            left: shape.left + 2.0,
+                            top: shape.top,
+                            right: shape.right - 2.0,
+                            bottom: shape.bottom,
+                        },
+                        size: cfg.marquee.pill_font(theme::SIZE_PILL),
+                        alpha,
+                        fade_to: cfg.notch.surface,
                     },
-                    cfg.marquee.pill_font(theme::SIZE_PILL),
-                    alpha,
-                    cfg.notch.surface,
                 );
             }
 
@@ -1533,15 +1668,16 @@ impl Painter {
                     let avail = (shape.right - pad - text_x).max(10.0);
                     self.label(
                         r,
-                        family,
-                        &label,
-                        theme::SIZE_PILL,
-                        FontWeight::SemiBold,
-                        0.0,
-                        avail,
-                        text_x,
-                        cy - theme::SIZE_PILL * 0.72,
-                        theme::fade(self.pal.text_hi, alpha),
+                        TextBlock {
+                            family,
+                            text: &label,
+                            size: theme::SIZE_PILL,
+                            weight: FontWeight::SemiBold,
+                            max_w: avail,
+                            x: text_x,
+                            y: cy - theme::SIZE_PILL * 0.72,
+                            color: theme::fade(self.pal.text_hi, alpha),
+                        },
                     );
                 }
             }
@@ -1553,15 +1689,17 @@ impl Painter {
                 let levels = self.wave_levels(state, now.is_playing);
                 self.wave(
                     r,
-                    shape.left + pad + wave_w * 0.5,
-                    cy,
-                    shape.height() * 0.42,
-                    3.0,
-                    &levels,
-                    theme::fade(
-                        cfg.notch.accent,
-                        alpha * if now.is_playing { 1.0 } else { 0.6 },
-                    ),
+                    WaveSpec {
+                        cx: shape.left + pad + wave_w * 0.5,
+                        cy,
+                        max_h: shape.height() * 0.42,
+                        bar_w: 3.0,
+                        levels: &levels,
+                        color: theme::fade(
+                            cfg.notch.accent,
+                            alpha * if now.is_playing { 1.0 } else { 0.6 },
+                        ),
+                    },
                 );
 
                 let text_x = shape.left + pad + wave_w + 9.0;
@@ -1821,15 +1959,16 @@ impl Painter {
                 };
                 self.label(
                     r,
-                    family,
-                    word,
-                    theme::SIZE_LABEL - 1.0,
-                    FontWeight::Bold,
-                    theme::TRACK_LABEL,
-                    inner_w * 0.5,
-                    left + 14.0,
-                    cy - 7.0,
-                    theme::fade(self.pal.text_lo, alpha),
+                    TextBlock {
+                        family,
+                        text: word,
+                        size: theme::SIZE_LABEL - 1.0,
+                        weight: FontWeight::Bold,
+                        max_w: inner_w * 0.5,
+                        x: left + 14.0,
+                        y: cy - 7.0,
+                        color: theme::fade(self.pal.text_lo, alpha),
+                    },
                 );
                 let clock_str = view.clock();
                 let (style, sz) =
@@ -1875,27 +2014,29 @@ impl Painter {
                 let lead_w = lead_sz.width.max(1.0);
                 self.label(
                     r,
-                    family,
-                    &lead,
-                    theme::SIZE_LABEL,
-                    FontWeight::Bold,
-                    0.0,
-                    inner_w,
-                    left,
-                    cy - 7.0,
-                    theme::fade(tone, alpha),
+                    TextBlock {
+                        family,
+                        text: &lead,
+                        size: theme::SIZE_LABEL,
+                        weight: FontWeight::Bold,
+                        max_w: inner_w,
+                        x: left,
+                        y: cy - 7.0,
+                        color: theme::fade(tone, alpha),
+                    },
                 );
                 self.label(
                     r,
-                    family,
-                    &title,
-                    theme::SIZE_PILL - 1.0,
-                    FontWeight::SemiBold,
-                    0.0,
-                    (inner_w - lead_w - 10.0).max(10.0),
-                    left + lead_w + 10.0,
-                    cy - 8.5,
-                    theme::fade(self.pal.text_hi, alpha),
+                    TextBlock {
+                        family,
+                        text: &title,
+                        size: theme::SIZE_PILL - 1.0,
+                        weight: FontWeight::SemiBold,
+                        max_w: (inner_w - lead_w - 10.0).max(10.0),
+                        x: left + lead_w + 10.0,
+                        y: cy - 8.5,
+                        color: theme::fade(self.pal.text_hi, alpha),
+                    },
                 );
             }
 
@@ -1927,15 +2068,16 @@ impl Painter {
                 let text = s.shelf_pinned(count);
                 self.label(
                     r,
-                    family,
-                    &text,
-                    theme::SIZE_PILL,
-                    FontWeight::SemiBold,
-                    0.0,
-                    (inner_w - 20.0).max(10.0),
-                    shape.left + pad + 20.0,
-                    cy - theme::SIZE_PILL * 0.72,
-                    theme::fade(self.pal.text_hi, alpha),
+                    TextBlock {
+                        family,
+                        text: &text,
+                        size: theme::SIZE_PILL,
+                        weight: FontWeight::SemiBold,
+                        max_w: (inner_w - 20.0).max(10.0),
+                        x: shape.left + pad + 20.0,
+                        y: cy - theme::SIZE_PILL * 0.72,
+                        color: theme::fade(self.pal.text_hi, alpha),
+                    },
                 );
             }
 
@@ -1958,15 +2100,16 @@ impl Painter {
                 };
                 self.label(
                     r,
-                    family,
-                    &text,
-                    theme::SIZE_PILL,
-                    FontWeight::SemiBold,
-                    0.0,
-                    (inner_w - 20.0).max(10.0),
-                    shape.left + pad + 20.0,
-                    cy - theme::SIZE_PILL * 0.72,
-                    theme::fade(self.pal.text_hi, alpha),
+                    TextBlock {
+                        family,
+                        text: &text,
+                        size: theme::SIZE_PILL,
+                        weight: FontWeight::SemiBold,
+                        max_w: (inner_w - 20.0).max(10.0),
+                        x: shape.left + pad + 20.0,
+                        y: cy - theme::SIZE_PILL * 0.72,
+                        color: theme::fade(self.pal.text_hi, alpha),
+                    },
                 );
             }
         }
@@ -1974,25 +2117,37 @@ impl Painter {
 
     // -- split pill and pods ------------------------------------------------
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_split(
         &mut self,
         r: &mut dyn Renderer2D,
         cfg: &AppConfig,
         state: &NotchState,
         inputs: &PaintInputs<'_>,
-        center: SlideKind,
-        shape: NotchShape,
+        face: FaceSlot,
         scene: &Scene,
-        alpha: f32,
     ) {
+        let FaceSlot {
+            slide: center,
+            shape,
+            alpha,
+        } = face;
         let [left, right] = scene.segments;
         let middle = NotchShape {
             left: left.map(|s| s.right).unwrap_or(shape.left),
             right: right.map(|s| s.left).unwrap_or(shape.right),
             ..shape
         };
-        self.paint_clipped_face(r, cfg, state, inputs, center, middle, alpha);
+        self.paint_clipped_face(
+            r,
+            cfg,
+            state,
+            inputs,
+            FaceSlot {
+                slide: center,
+                shape: middle,
+                alpha,
+            },
+        );
 
         let cy = (shape.top + shape.bottom) * 0.5;
         let rule_half = shape.height() * 0.22;
@@ -2009,7 +2164,17 @@ impl Painter {
                 ..shape
             };
             let shown = alpha * segment.alpha;
-            self.paint_clipped_face(r, cfg, state, inputs, segment.kind, part, shown);
+            self.paint_clipped_face(
+                r,
+                cfg,
+                state,
+                inputs,
+                FaceSlot {
+                    slide: segment.kind,
+                    shape: part,
+                    alpha: shown,
+                },
+            );
             self.fill_rrect(
                 r,
                 Rect {
@@ -2024,17 +2189,19 @@ impl Painter {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_clipped_face(
         &mut self,
         r: &mut dyn Renderer2D,
         cfg: &AppConfig,
         state: &NotchState,
         inputs: &PaintInputs<'_>,
-        slide: SlideKind,
-        shape: NotchShape,
-        alpha: f32,
+        face: FaceSlot,
     ) {
+        let FaceSlot {
+            slide,
+            shape,
+            alpha,
+        } = face;
         if alpha <= 0.004 || shape.width() < 8.0 {
             return;
         }
@@ -2056,7 +2223,17 @@ impl Painter {
             right: shape.right,
             bottom: shape.bottom,
         });
-        self.paint_face(r, cfg, state, inputs, slide, shape, alpha);
+        self.paint_face(
+            r,
+            cfg,
+            state,
+            inputs,
+            FaceSlot {
+                slide,
+                shape,
+                alpha,
+            },
+        );
         r.pop_clip_rect();
     }
 
@@ -2092,7 +2269,17 @@ impl Painter {
                 } else {
                     BREAK_GREEN
                 };
-                self.progress_ring(r, glyph_x, cy, 6.0, view.progress(), tone, alpha);
+                self.progress_ring(
+                    r,
+                    RingSpec {
+                        x: glyph_x,
+                        y: cy,
+                        radius: 6.0,
+                        progress: view.progress(),
+                        tone,
+                        alpha,
+                    },
+                );
                 Some(view.clock())
             }
             PodKind::Agent => {
@@ -2142,15 +2329,17 @@ impl Painter {
                 let levels = self.wave_levels(state, now.is_playing);
                 self.wave(
                     r,
-                    shape.right - 11.0 - wave_w * 0.5,
-                    cy,
-                    shape.height() * 0.42,
-                    3.0,
-                    &levels,
-                    theme::fade(
-                        cfg.notch.accent,
-                        alpha * if now.is_playing { 1.0 } else { 0.6 },
-                    ),
+                    WaveSpec {
+                        cx: shape.right - 11.0 - wave_w * 0.5,
+                        cy,
+                        max_h: shape.height() * 0.42,
+                        bar_w: 3.0,
+                        levels: &levels,
+                        color: theme::fade(
+                            cfg.notch.accent,
+                            alpha * if now.is_playing { 1.0 } else { 0.6 },
+                        ),
+                    },
                 );
                 None
             }
@@ -2171,17 +2360,15 @@ impl Painter {
         r.pop_clip_rect();
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn progress_ring(
-        &self,
-        r: &mut dyn Renderer2D,
-        x: f32,
-        y: f32,
-        radius: f32,
-        progress: f32,
-        tone: Rgba,
-        alpha: f32,
-    ) {
+    fn progress_ring(&self, r: &mut dyn Renderer2D, ring: RingSpec) {
+        let RingSpec {
+            x,
+            y,
+            radius,
+            progress,
+            tone,
+            alpha,
+        } = ring;
         self.ring(r, x, y, radius, 1.8, theme::fade(self.pal.rule, alpha));
         let sweep = progress.clamp(0.0, 1.0) * std::f32::consts::TAU;
         if sweep <= 0.01 {
@@ -2202,17 +2389,19 @@ impl Painter {
 
     // -- expanded carousel --------------------------------------------------
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_carousel(
         &mut self,
         r: &mut dyn Renderer2D,
         cfg: &AppConfig,
         state: &NotchState,
         inputs: &PaintInputs<'_>,
-        slides: &[SlideKind],
-        shape: NotchShape,
-        alpha: f32,
+        spec: CarouselSpec<'_>,
     ) {
+        let CarouselSpec {
+            slides,
+            shape,
+            alpha,
+        } = spec;
         let pos = state.carousel.value;
         let width = shape.width();
 
@@ -2236,7 +2425,17 @@ impl Painter {
                 ..shape
             };
 
-            self.paint_slide(r, cfg, state, inputs, *slide, panel, slide_alpha);
+            self.paint_slide(
+                r,
+                cfg,
+                state,
+                inputs,
+                FaceSlot {
+                    slide: *slide,
+                    shape: panel,
+                    alpha: slide_alpha,
+                },
+            );
         }
 
         if slides.len() > 1 {
@@ -2244,17 +2443,19 @@ impl Painter {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_slide(
         &mut self,
         r: &mut dyn Renderer2D,
         cfg: &AppConfig,
         state: &NotchState,
         inputs: &PaintInputs<'_>,
-        slide: SlideKind,
-        panel: NotchShape,
-        alpha: f32,
+        face: FaceSlot,
     ) {
+        let FaceSlot {
+            slide,
+            shape: panel,
+            alpha,
+        } = face;
         let rise = (1.0 - alpha) * 12.0;
         let raw = crate::notch::geom::slide_body(panel);
         let body = Rect {
@@ -2297,15 +2498,16 @@ impl Painter {
         };
         self.label(
             r,
-            family,
-            &heading,
-            theme::SIZE_LABEL,
-            FontWeight::Bold,
-            theme::TRACK_LABEL,
-            body.right - body.left,
-            body.left,
-            body.top + 2.0,
-            theme::fade(tone, alpha),
+            TextBlock {
+                family,
+                text: &heading,
+                size: theme::SIZE_LABEL,
+                weight: FontWeight::Bold,
+                max_w: body.right - body.left,
+                x: body.left,
+                y: body.top + 2.0,
+                color: theme::fade(tone, alpha),
+            },
         );
 
         let cx = (body.left + body.right) * 0.5;
@@ -2391,25 +2593,29 @@ impl Painter {
             };
             self.label(
                 r,
-                family,
-                head,
-                theme::SIZE_LABEL,
-                FontWeight::Bold,
-                theme::TRACK_LABEL,
-                width,
-                body.left,
-                body.top + 2.0,
-                theme::fade(self.pal.text_lo, alpha),
+                TextBlock {
+                    family,
+                    text: head,
+                    size: theme::SIZE_LABEL,
+                    weight: FontWeight::Bold,
+                    max_w: width,
+                    x: body.left,
+                    y: body.top + 2.0,
+                    color: theme::fade(self.pal.text_lo, alpha),
+                },
             );
             self.paragraph(
                 r,
-                family,
-                line,
-                theme::SIZE_BODY + 1.0,
-                width,
-                body.left,
-                body.top + 22.0,
-                theme::fade(self.pal.text_hi, alpha),
+                TextBlock {
+                    family,
+                    text: line,
+                    size: theme::SIZE_BODY + 1.0,
+                    weight: FontWeight::SemiBold,
+                    max_w: width,
+                    x: body.left,
+                    y: body.top + 22.0,
+                    color: theme::fade(self.pal.text_hi, alpha),
+                },
             );
             return;
         };
@@ -2425,28 +2631,30 @@ impl Painter {
         let tone = if live { BREAK_GREEN } else { cfg.notch.accent };
         self.label(
             r,
-            family,
-            &when,
-            theme::SIZE_LABEL,
-            FontWeight::Bold,
-            theme::TRACK_LABEL,
-            width,
-            body.left,
-            body.top + 2.0,
-            theme::fade(tone, alpha),
+            TextBlock {
+                family,
+                text: &when,
+                size: theme::SIZE_LABEL,
+                weight: FontWeight::Bold,
+                max_w: width,
+                x: body.left,
+                y: body.top + 2.0,
+                color: theme::fade(tone, alpha),
+            },
         );
 
         let title_h = self.label(
             r,
-            family,
-            &next.title,
-            theme::SIZE_LEAD + 2.0,
-            FontWeight::SemiBold,
-            0.0,
-            width,
-            body.left,
-            body.top + 20.0,
-            theme::fade(self.pal.text_hi, alpha),
+            TextBlock {
+                family,
+                text: &next.title,
+                size: theme::SIZE_LEAD + 2.0,
+                weight: FontWeight::SemiBold,
+                max_w: width,
+                x: body.left,
+                y: body.top + 20.0,
+                color: theme::fade(self.pal.text_hi, alpha),
+            },
         );
         let mut detail = event_time_range(next, cfg.notch.clock_24h, now, cfg.language);
         if !next.location.is_empty() {
@@ -2455,15 +2663,16 @@ impl Painter {
         let detail_y = body.top + 24.0 + title_h;
         self.label(
             r,
-            family,
-            &detail,
-            theme::SIZE_BODY - 1.0,
-            FontWeight::Medium,
-            0.0,
-            width,
-            body.left,
-            detail_y,
-            theme::fade(self.pal.text_mid, alpha),
+            TextBlock {
+                family,
+                text: &detail,
+                size: theme::SIZE_BODY - 1.0,
+                weight: FontWeight::Medium,
+                max_w: width,
+                x: body.left,
+                y: detail_y,
+                color: theme::fade(self.pal.text_mid, alpha),
+            },
         );
 
         // What comes after it.
@@ -2502,27 +2711,29 @@ impl Painter {
             let time_w = 118.0;
             self.label(
                 r,
-                GEIST_MONO,
-                &time,
-                theme::SIZE_BODY - 2.0,
-                FontWeight::Medium,
-                0.0,
-                time_w,
-                body.left,
-                y + 1.0,
-                theme::fade(self.pal.text_lo, alpha),
+                TextBlock {
+                    family: GEIST_MONO,
+                    text: &time,
+                    size: theme::SIZE_BODY - 2.0,
+                    weight: FontWeight::Medium,
+                    max_w: time_w,
+                    x: body.left,
+                    y: y + 1.0,
+                    color: theme::fade(self.pal.text_lo, alpha),
+                },
             );
             self.label(
                 r,
-                family,
-                &ev.title,
-                theme::SIZE_BODY - 1.0,
-                FontWeight::SemiBold,
-                0.0,
-                width - time_w,
-                body.left + time_w,
-                y,
-                theme::fade(self.pal.text_hi, alpha * 0.9),
+                TextBlock {
+                    family,
+                    text: &ev.title,
+                    size: theme::SIZE_BODY - 1.0,
+                    weight: FontWeight::SemiBold,
+                    max_w: width - time_w,
+                    x: body.left + time_w,
+                    y,
+                    color: theme::fade(self.pal.text_hi, alpha * 0.9),
+                },
             );
             y += 22.0;
         }
@@ -2541,15 +2752,16 @@ impl Painter {
         let states = inputs.toggles;
         self.label(
             r,
-            family,
-            s.toggles_heading,
-            theme::SIZE_LABEL,
-            FontWeight::Bold,
-            theme::TRACK_LABEL,
-            body.right - body.left,
-            body.left,
-            body.top + 2.0,
-            theme::fade(self.pal.text_lo, alpha),
+            TextBlock {
+                family,
+                text: s.toggles_heading,
+                size: theme::SIZE_LABEL,
+                weight: FontWeight::Bold,
+                max_w: body.right - body.left,
+                x: body.left,
+                y: body.top + 2.0,
+                color: theme::fade(self.pal.text_lo, alpha),
+            },
         );
 
         let tiles = crate::notch::geom::toggle_tiles(body);
@@ -2590,15 +2802,16 @@ impl Painter {
             let text_w = tile.right - tile.left - 20.0;
             self.label(
                 r,
-                family,
-                toggle.label_for(cfg.language),
-                theme::SIZE_BODY - 1.0,
-                FontWeight::SemiBold,
-                0.0,
-                text_w,
-                tile.left + 12.0,
-                text_y,
-                ink,
+                TextBlock {
+                    family,
+                    text: toggle.label_for(cfg.language),
+                    size: theme::SIZE_BODY - 1.0,
+                    weight: FontWeight::SemiBold,
+                    max_w: text_w,
+                    x: tile.left + 12.0,
+                    y: text_y,
+                    color: ink,
+                },
             );
             let word = match (toggle, state) {
                 (_, None) => s.toggle_unavailable,
@@ -2608,15 +2821,16 @@ impl Painter {
             };
             self.label(
                 r,
-                family,
-                word,
-                theme::SIZE_LABEL,
-                FontWeight::Medium,
-                0.0,
-                text_w,
-                tile.left + 12.0,
-                text_y + 17.0,
-                sub,
+                TextBlock {
+                    family,
+                    text: word,
+                    size: theme::SIZE_LABEL,
+                    weight: FontWeight::Medium,
+                    max_w: text_w,
+                    x: tile.left + 12.0,
+                    y: text_y + 17.0,
+                    color: sub,
+                },
             );
         }
     }
@@ -2650,15 +2864,16 @@ impl Painter {
 
         self.label(
             r,
-            family,
-            s.usage_title,
-            theme::SIZE_LABEL,
-            FontWeight::Bold,
-            theme::TRACK_LABEL,
-            (body.right - body.left - 120.0).max(60.0),
-            body.left,
-            body.top,
-            theme::fade(self.pal.text_lo, alpha * 0.9),
+            TextBlock {
+                family,
+                text: s.usage_title,
+                size: theme::SIZE_LABEL,
+                weight: FontWeight::Bold,
+                max_w: (body.right - body.left - 120.0).max(60.0),
+                x: body.left,
+                y: body.top,
+                color: theme::fade(self.pal.text_lo, alpha * 0.9),
+            },
         );
 
         let mut right_cursor = body.right;
@@ -2745,15 +2960,16 @@ impl Painter {
         if providers.is_empty() {
             self.label(
                 r,
-                family,
-                s.usage_no_data_title,
-                theme::SIZE_BODY,
-                FontWeight::SemiBold,
-                0.0,
-                body.right - body.left,
-                body.left,
-                body.top + 32.0,
-                theme::fade(self.pal.text_hi, alpha * 0.88),
+                TextBlock {
+                    family,
+                    text: s.usage_no_data_title,
+                    size: theme::SIZE_BODY,
+                    weight: FontWeight::SemiBold,
+                    max_w: body.right - body.left,
+                    x: body.left,
+                    y: body.top + 32.0,
+                    color: theme::fade(self.pal.text_hi, alpha * 0.88),
+                },
             );
             let hint_style = TextStyle {
                 family: Some(family.clone()),
@@ -2883,8 +3099,10 @@ impl Painter {
                 }
             }
 
-            let mut bars: Vec<(String, f32, Option<String>)> = Vec::with_capacity(2);
-            for w in provider.windows.iter().take(2) {
+            let inner_w = (card.right - card.left - 20.0).max(40.0);
+            let max_windows = if inner_w >= 340.0 { 3 } else { 2 };
+            let mut bars: Vec<(String, f32, Option<String>)> = Vec::with_capacity(max_windows);
+            for w in provider.windows.iter().take(max_windows) {
                 bars.push((
                     crate::notch::usage::localized_window_label(&w.label, cfg.language),
                     w.used_pct,
@@ -2904,10 +3122,9 @@ impl Painter {
             let bar_y = bar_bottom - 3.5;
             let metric_top = (bar_y - 12.5).max(hdr_y + 14.0);
             let inner_left = card.left + 10.0;
-            let inner_w = (card.right - card.left - 20.0).max(40.0);
             let col_gap = 10.0;
-            let col_w = if bars.len() == 2 {
-                (inner_w - col_gap) * 0.5
+            let col_w = if bars.len() > 1 {
+                (inner_w - col_gap * (bars.len() - 1) as f32) / bars.len() as f32
             } else {
                 inner_w
             };
@@ -3004,27 +3221,29 @@ impl Painter {
 
         self.label(
             r,
-            family,
-            s.stats_heading,
-            theme::SIZE_LABEL - 0.5,
-            FontWeight::Bold,
-            theme::TRACK_LABEL,
-            body_width * 0.55,
-            body.left,
-            body.top,
-            theme::fade(self.pal.text_lo, alpha),
+            TextBlock {
+                family,
+                text: s.stats_heading,
+                size: theme::SIZE_LABEL - 0.5,
+                weight: FontWeight::Bold,
+                max_w: body_width * 0.55,
+                x: body.left,
+                y: body.top,
+                color: theme::fade(self.pal.text_lo, alpha),
+            },
         );
         self.label(
             r,
-            family,
-            s.stats_subtitle,
-            if compact { 11.0 } else { 13.0 },
-            FontWeight::SemiBold,
-            0.0,
-            body_width * 0.62,
-            body.left,
-            body.top + 14.0,
-            theme::fade(self.pal.text_hi, alpha),
+            TextBlock {
+                family,
+                text: s.stats_subtitle,
+                size: if compact { 11.0 } else { 13.0 },
+                weight: FontWeight::SemiBold,
+                max_w: body_width * 0.62,
+                x: body.left,
+                y: body.top + 14.0,
+                color: theme::fade(self.pal.text_hi, alpha),
+            },
         );
 
         let live_x = (body.right - 62.0).max(body.left + body_width * 0.72);
@@ -3037,15 +3256,16 @@ impl Painter {
         );
         self.label(
             r,
-            family,
-            s.stats_live,
-            8.5,
-            FontWeight::Bold,
-            0.55,
-            52.0,
-            live_x + 8.0,
-            body.top + 2.0,
-            theme::fade(self.pal.text_lo, alpha),
+            TextBlock {
+                family,
+                text: s.stats_live,
+                size: 8.5,
+                weight: FontWeight::Bold,
+                max_w: 52.0,
+                x: live_x + 8.0,
+                y: body.top + 2.0,
+                color: theme::fade(self.pal.text_lo, alpha),
+            },
         );
 
         let metrics = [
@@ -3065,15 +3285,16 @@ impl Painter {
             let content_width = (column_width - inset * 2.0).max(1.0);
             self.label(
                 r,
-                family,
-                name,
-                theme::SIZE_LABEL - 1.0,
-                FontWeight::Bold,
-                theme::TRACK_LABEL * 0.75,
-                content_width,
-                left + inset,
-                metrics_top,
-                theme::fade(self.pal.text_lo, alpha),
+                TextBlock {
+                    family,
+                    text: name,
+                    size: theme::SIZE_LABEL - 1.0,
+                    weight: FontWeight::Bold,
+                    max_w: content_width,
+                    x: left + inset,
+                    y: metrics_top,
+                    color: theme::fade(self.pal.text_lo, alpha),
+                },
             );
 
             let value_text = value
@@ -3103,15 +3324,16 @@ impl Painter {
 
             self.label(
                 r,
-                family,
-                description,
-                if compact { 8.5 } else { 10.0 },
-                FontWeight::Medium,
-                0.0,
-                content_width,
-                left + inset,
-                metrics_top + if compact { 43.0 } else { 51.0 },
-                theme::fade(self.pal.text_mid, alpha),
+                TextBlock {
+                    family,
+                    text: description,
+                    size: if compact { 8.5 } else { 10.0 },
+                    weight: FontWeight::Medium,
+                    max_w: content_width,
+                    x: left + inset,
+                    y: metrics_top + if compact { 43.0 } else { 51.0 },
+                    color: theme::fade(self.pal.text_mid, alpha),
+                },
             );
 
             if let Some(pct) = value {
@@ -3179,15 +3401,16 @@ impl Painter {
         };
         self.label(
             r,
-            GEIST_MONO,
-            &footer,
-            if body_width < 390.0 { 8.2 } else { 9.2 },
-            FontWeight::Medium,
-            0.0,
-            body_width,
-            body.left,
-            footer_y,
-            theme::fade(self.pal.text_mid, alpha),
+            TextBlock {
+                family: GEIST_MONO,
+                text: &footer,
+                size: if body_width < 390.0 { 8.2 } else { 9.2 },
+                weight: FontWeight::Medium,
+                max_w: body_width,
+                x: body.left,
+                y: footer_y,
+                color: theme::fade(self.pal.text_mid, alpha),
+            },
         );
     }
 
@@ -3217,15 +3440,16 @@ impl Painter {
                 );
                 self.label(
                     r,
-                    family,
-                    s.notif_back,
-                    theme::SIZE_LABEL - 0.5,
-                    FontWeight::Bold,
-                    0.0,
-                    50.0,
-                    back_rect.left + 8.0,
-                    back_rect.top + 2.0,
-                    theme::fade(self.pal.text_hi, alpha),
+                    TextBlock {
+                        family,
+                        text: s.notif_back,
+                        size: theme::SIZE_LABEL - 0.5,
+                        weight: FontWeight::Bold,
+                        max_w: 50.0,
+                        x: back_rect.left + 8.0,
+                        y: back_rect.top + 2.0,
+                        color: theme::fade(self.pal.text_hi, alpha),
+                    },
                 );
 
                 let app_color = cfg.notch.notifications.get_app_color(&item.app);
@@ -3239,41 +3463,44 @@ impl Painter {
                 self.stroke_rrect(r, app_pill, 4.0, 1.0, theme::fade(app_color, alpha * 0.6));
                 self.label(
                     r,
-                    family,
-                    &item.app.to_uppercase(),
-                    theme::SIZE_LABEL - 2.0,
-                    FontWeight::Bold,
-                    0.5,
-                    78.0,
-                    app_pill.left + 6.0,
-                    app_pill.top + 1.0,
-                    theme::fade(app_color, alpha),
+                    TextBlock {
+                        family,
+                        text: &item.app.to_uppercase(),
+                        size: theme::SIZE_LABEL - 2.0,
+                        weight: FontWeight::Bold,
+                        max_w: 78.0,
+                        x: app_pill.left + 6.0,
+                        y: app_pill.top + 1.0,
+                        color: theme::fade(app_color, alpha),
+                    },
                 );
 
                 self.label(
                     r,
-                    family,
-                    &item.time_str,
-                    theme::SIZE_LABEL - 1.0,
-                    FontWeight::Medium,
-                    0.0,
-                    80.0,
-                    app_pill.right + 12.0,
-                    body.top + 1.0,
-                    theme::fade(self.pal.text_lo, alpha * 0.8),
+                    TextBlock {
+                        family,
+                        text: &item.time_str,
+                        size: theme::SIZE_LABEL - 1.0,
+                        weight: FontWeight::Medium,
+                        max_w: 80.0,
+                        x: app_pill.right + 12.0,
+                        y: body.top + 1.0,
+                        color: theme::fade(self.pal.text_lo, alpha * 0.8),
+                    },
                 );
 
                 self.label(
                     r,
-                    family,
-                    &item.title,
-                    theme::SIZE_LEAD - 1.0,
-                    FontWeight::Bold,
-                    0.0,
-                    body.right - body.left,
-                    body.left,
-                    body.top + 28.0,
-                    theme::fade(self.pal.text_hi, alpha),
+                    TextBlock {
+                        family,
+                        text: &item.title,
+                        size: theme::SIZE_LEAD - 1.0,
+                        weight: FontWeight::Bold,
+                        max_w: body.right - body.left,
+                        x: body.left,
+                        y: body.top + 28.0,
+                        color: theme::fade(self.pal.text_hi, alpha),
+                    },
                 );
 
                 let content_rect = Rect {
@@ -3329,15 +3556,16 @@ impl Painter {
                 );
                 self.label(
                     r,
-                    family,
-                    s.notif_dismiss,
-                    theme::SIZE_LABEL,
-                    FontWeight::Bold,
-                    0.0,
-                    60.0,
-                    dismiss_rect.left + 12.0,
-                    dismiss_rect.top + 3.0,
-                    theme::fade(app_color, alpha),
+                    TextBlock {
+                        family,
+                        text: s.notif_dismiss,
+                        size: theme::SIZE_LABEL,
+                        weight: FontWeight::Bold,
+                        max_w: 60.0,
+                        x: dismiss_rect.left + 12.0,
+                        y: dismiss_rect.top + 3.0,
+                        color: theme::fade(app_color, alpha),
+                    },
                 );
                 return;
             }
@@ -3361,30 +3589,32 @@ impl Painter {
 
         self.label(
             r,
-            family,
-            &heading,
-            theme::SIZE_LABEL,
-            FontWeight::Bold,
-            theme::TRACK_LABEL,
-            body.right - body.left - 100.0,
-            body.left + 14.0,
-            body.top + 1.0,
-            theme::fade([0.22, 0.74, 0.97, 1.0], alpha),
+            TextBlock {
+                family,
+                text: &heading,
+                size: theme::SIZE_LABEL,
+                weight: FontWeight::Bold,
+                max_w: body.right - body.left - 100.0,
+                x: body.left + 14.0,
+                y: body.top + 1.0,
+                color: theme::fade([0.22, 0.74, 0.97, 1.0], alpha),
+            },
         );
 
         if !store.items.is_empty() {
             let clr_rect = crate::notch::geom::notification_clear_button(body);
             self.label(
                 r,
-                family,
-                s.notif_clear,
-                theme::SIZE_LABEL - 0.5,
-                FontWeight::Bold,
-                0.2,
-                64.0,
-                clr_rect.left,
-                clr_rect.top + 2.0,
-                theme::fade(self.pal.text_lo, alpha * 0.9),
+                TextBlock {
+                    family,
+                    text: s.notif_clear,
+                    size: theme::SIZE_LABEL - 0.5,
+                    weight: FontWeight::Bold,
+                    max_w: 64.0,
+                    x: clr_rect.left,
+                    y: clr_rect.top + 2.0,
+                    color: theme::fade(self.pal.text_lo, alpha * 0.9),
+                },
             );
         }
 
@@ -3418,27 +3648,29 @@ impl Painter {
 
             self.label(
                 r,
-                family,
-                s.notif_empty_title,
-                theme::SIZE_LEAD - 2.0,
-                FontWeight::Bold,
-                0.0,
-                body.right - body.left,
-                cx - 45.0,
-                center_y + 4.0,
-                theme::fade(self.pal.text_hi, alpha),
+                TextBlock {
+                    family,
+                    text: s.notif_empty_title,
+                    size: theme::SIZE_LEAD - 2.0,
+                    weight: FontWeight::Bold,
+                    max_w: body.right - body.left,
+                    x: cx - 45.0,
+                    y: center_y + 4.0,
+                    color: theme::fade(self.pal.text_hi, alpha),
+                },
             );
             self.label(
                 r,
-                family,
-                s.notif_empty_hint,
-                theme::SIZE_LABEL,
-                FontWeight::Medium,
-                0.0,
-                body.right - body.left - 40.0,
-                body.left + 20.0,
-                center_y + 24.0,
-                theme::fade(self.pal.text_lo, alpha * 0.8),
+                TextBlock {
+                    family,
+                    text: s.notif_empty_hint,
+                    size: theme::SIZE_LABEL,
+                    weight: FontWeight::Medium,
+                    max_w: body.right - body.left - 40.0,
+                    x: body.left + 20.0,
+                    y: center_y + 24.0,
+                    color: theme::fade(self.pal.text_lo, alpha * 0.8),
+                },
             );
         } else {
             let max_items = crate::notch::geom::notification_row_count(body).min(store.items.len());
@@ -3468,56 +3700,60 @@ impl Painter {
 
                 self.label(
                     r,
-                    family,
-                    &item.app.to_uppercase(),
-                    theme::SIZE_LABEL - 2.0,
-                    FontWeight::Bold,
-                    0.5,
-                    70.0,
-                    pill_rect.left + 6.0,
-                    pill_rect.top + 1.0,
-                    theme::fade(app_color, alpha),
+                    TextBlock {
+                        family,
+                        text: &item.app.to_uppercase(),
+                        size: theme::SIZE_LABEL - 2.0,
+                        weight: FontWeight::Bold,
+                        max_w: 70.0,
+                        x: pill_rect.left + 6.0,
+                        y: pill_rect.top + 1.0,
+                        color: theme::fade(app_color, alpha),
+                    },
                 );
 
                 self.label(
                     r,
-                    GEIST_MONO,
-                    &item.time_str,
-                    9.0,
-                    FontWeight::Medium,
-                    0.0,
-                    64.0,
-                    item_rect.right - 64.0,
-                    item_rect.top + (item_h - 11.0) * 0.5,
-                    theme::fade(self.pal.text_lo, alpha * 0.7),
+                    TextBlock {
+                        family: GEIST_MONO,
+                        text: &item.time_str,
+                        size: 9.0,
+                        weight: FontWeight::Medium,
+                        max_w: 64.0,
+                        x: item_rect.right - 64.0,
+                        y: item_rect.top + (item_h - 11.0) * 0.5,
+                        color: theme::fade(self.pal.text_lo, alpha * 0.7),
+                    },
                 );
 
                 let text_left = item_rect.left + 90.0;
                 let text_width = (item_rect.right - text_left - 70.0).max(20.0);
                 self.label(
                     r,
-                    family,
-                    &item.title,
-                    theme::SIZE_LABEL,
-                    FontWeight::Bold,
-                    0.0,
-                    text_width,
-                    text_left,
-                    item_rect.top + 3.5,
-                    theme::fade(self.pal.text_hi, alpha),
+                    TextBlock {
+                        family,
+                        text: &item.title,
+                        size: theme::SIZE_LABEL,
+                        weight: FontWeight::Bold,
+                        max_w: text_width,
+                        x: text_left,
+                        y: item_rect.top + 3.5,
+                        color: theme::fade(self.pal.text_hi, alpha),
+                    },
                 );
 
                 self.label(
                     r,
-                    family,
-                    &item.body,
-                    9.5,
-                    FontWeight::Medium,
-                    0.0,
-                    text_width,
-                    text_left,
-                    item_rect.top + item_h - 12.0,
-                    theme::fade(self.pal.text_mid, alpha * 0.9),
+                    TextBlock {
+                        family,
+                        text: &item.body,
+                        size: 9.5,
+                        weight: FontWeight::Medium,
+                        max_w: text_width,
+                        x: text_left,
+                        y: item_rect.top + item_h - 12.0,
+                        color: theme::fade(self.pal.text_mid, alpha * 0.9),
+                    },
                 );
 
                 if !item.read {
@@ -3563,15 +3799,16 @@ impl Painter {
         );
         self.label(
             r,
-            family,
-            heading,
-            theme::SIZE_LABEL,
-            FontWeight::Bold,
-            theme::TRACK_LABEL,
-            left_w - 16.0,
-            body.left + 14.0,
-            body.top,
-            theme::fade(self.pal.text_lo, alpha),
+            TextBlock {
+                family,
+                text: heading,
+                size: theme::SIZE_LABEL,
+                weight: FontWeight::Bold,
+                max_w: left_w - 16.0,
+                x: body.left + 14.0,
+                y: body.top,
+                color: theme::fade(self.pal.text_lo, alpha),
+            },
         );
 
         let focus_y = body.top + 26.0;
@@ -3632,15 +3869,16 @@ impl Painter {
             };
             self.label(
                 r,
-                family,
-                hint,
-                theme::SIZE_LABEL - 1.0,
-                FontWeight::Bold,
-                theme::TRACK_LABEL,
-                left_w,
-                body.left,
-                body.bottom - 11.0,
-                theme::fade(self.pal.text_lo, hint_alpha * 0.85),
+                TextBlock {
+                    family,
+                    text: hint,
+                    size: theme::SIZE_LABEL - 1.0,
+                    weight: FontWeight::Bold,
+                    max_w: left_w,
+                    x: body.left,
+                    y: body.bottom - 11.0,
+                    color: theme::fade(self.pal.text_lo, hint_alpha * 0.85),
+                },
             );
         }
 
@@ -3659,15 +3897,16 @@ impl Painter {
 
         self.label(
             r,
-            family,
-            s.status_on_deck,
-            theme::SIZE_LABEL,
-            FontWeight::Bold,
-            theme::TRACK_LABEL,
-            rw - 30.0,
-            rx,
-            body.top,
-            theme::fade(self.pal.text_lo, alpha),
+            TextBlock {
+                family,
+                text: s.status_on_deck,
+                size: theme::SIZE_LABEL,
+                weight: FontWeight::Bold,
+                max_w: rw - 30.0,
+                x: rx,
+                y: body.top,
+                color: theme::fade(self.pal.text_lo, alpha),
+            },
         );
         if cfg.status.items.len() < layout::STATUS_MAX_ITEMS {
             self.chip_button(
@@ -3714,15 +3953,16 @@ impl Painter {
 
             self.label(
                 r,
-                family,
-                &item.text,
-                theme::SIZE_BODY,
-                FontWeight::Medium,
-                0.0,
-                rw - 18.0,
-                rx + 16.0,
-                y + 1.0,
-                color,
+                TextBlock {
+                    family,
+                    text: &item.text,
+                    size: theme::SIZE_BODY,
+                    weight: FontWeight::Medium,
+                    max_w: rw - 18.0,
+                    x: rx + 16.0,
+                    y: y + 1.0,
+                    color,
+                },
             );
         }
 
@@ -3736,15 +3976,16 @@ impl Painter {
             };
             self.label(
                 r,
-                family,
-                "+",
-                theme::SIZE_BODY + 2.0,
-                FontWeight::SemiBold,
-                0.0,
-                12.0,
-                rx,
-                cy - 9.0,
-                theme::fade(tone, alpha),
+                TextBlock {
+                    family,
+                    text: "+",
+                    size: theme::SIZE_BODY + 2.0,
+                    weight: FontWeight::SemiBold,
+                    max_w: 12.0,
+                    x: rx,
+                    y: cy - 9.0,
+                    color: theme::fade(tone, alpha),
+                },
             );
             let text = if adding {
                 state.edit_buffer.as_str()
@@ -3795,19 +4036,20 @@ impl Painter {
             let y = list.add.map(|r| r.top + 3.0).unwrap_or(body.bottom - 11.0);
             self.label(
                 r,
-                family,
-                &s.plus_more(list.overflow),
-                theme::SIZE_LABEL - 1.0,
-                FontWeight::Bold,
-                theme::TRACK_LABEL,
-                rw,
-                if list.add.is_some() {
-                    rx + 34.0
-                } else {
-                    rx + 16.0
+                TextBlock {
+                    family,
+                    text: &s.plus_more(list.overflow),
+                    size: theme::SIZE_LABEL - 1.0,
+                    weight: FontWeight::Bold,
+                    max_w: rw,
+                    x: if list.add.is_some() {
+                        rx + 34.0
+                    } else {
+                        rx + 16.0
+                    },
+                    y,
+                    color: theme::fade(self.pal.text_lo, alpha * 0.85),
                 },
-                y,
-                theme::fade(self.pal.text_lo, alpha * 0.85),
             );
         }
     }
@@ -3850,15 +4092,16 @@ impl Painter {
         if !cfg.notch.clock_24h {
             self.label(
                 r,
-                family,
-                s.meridiem(clock.hour24 < 12),
-                theme::SIZE_LABEL + 1.5,
-                FontWeight::Bold,
-                theme::TRACK_LABEL,
-                60.0,
-                body.left + time_w + 10.0,
-                time_top + time_h * 0.30,
-                theme::fade(cfg.notch.accent, alpha),
+                TextBlock {
+                    family,
+                    text: s.meridiem(clock.hour24 < 12),
+                    size: theme::SIZE_LABEL + 1.5,
+                    weight: FontWeight::Bold,
+                    max_w: 60.0,
+                    x: body.left + time_w + 10.0,
+                    y: time_top + time_h * 0.30,
+                    color: theme::fade(cfg.notch.accent, alpha),
+                },
             );
         }
 
@@ -3871,28 +4114,30 @@ impl Painter {
 
         self.label(
             r,
-            family,
-            weekday,
-            theme::SIZE_LABEL,
-            FontWeight::Bold,
-            theme::TRACK_LABEL,
-            rail_w,
-            rail_x,
-            body.top + 2.0,
-            theme::fade(self.pal.text_lo, alpha),
+            TextBlock {
+                family,
+                text: weekday,
+                size: theme::SIZE_LABEL,
+                weight: FontWeight::Bold,
+                max_w: rail_w,
+                x: rail_x,
+                y: body.top + 2.0,
+                color: theme::fade(self.pal.text_lo, alpha),
+            },
         );
 
         self.label(
             r,
-            family,
-            &format!("{} {}", month, clock.day),
-            theme::SIZE_LEAD + 4.0,
-            FontWeight::SemiBold,
-            0.0,
-            rail_w,
-            rail_x,
-            body.top + 20.0,
-            theme::fade(self.pal.text_hi, alpha),
+            TextBlock {
+                family,
+                text: &format!("{} {}", month, clock.day),
+                size: theme::SIZE_LEAD + 4.0,
+                weight: FontWeight::SemiBold,
+                max_w: rail_w,
+                x: rail_x,
+                y: body.top + 20.0,
+                color: theme::fade(self.pal.text_hi, alpha),
+            },
         );
 
         let frac = clock.day_fraction();
@@ -3915,15 +4160,16 @@ impl Painter {
 
         self.label(
             r,
-            family,
-            &s.day_gone((frac * 100.0).round() as i32),
-            theme::SIZE_LABEL - 1.0,
-            FontWeight::Bold,
-            theme::TRACK_LABEL,
-            rail_w,
-            rail_x,
-            bar_y + 10.0,
-            theme::fade(self.pal.text_lo, alpha * 0.9),
+            TextBlock {
+                family,
+                text: &s.day_gone((frac * 100.0).round() as i32),
+                size: theme::SIZE_LABEL - 1.0,
+                weight: FontWeight::Bold,
+                max_w: rail_w,
+                x: rail_x,
+                y: bar_y + 10.0,
+                color: theme::fade(self.pal.text_lo, alpha * 0.9),
+            },
         );
     }
 
@@ -3940,15 +4186,16 @@ impl Painter {
 
         self.label(
             r,
-            family,
-            s.marquee_heading,
-            theme::SIZE_LABEL,
-            FontWeight::Bold,
-            theme::TRACK_LABEL,
-            body.right - body.left,
-            body.left,
-            body.top,
-            theme::fade(self.pal.text_lo, alpha),
+            TextBlock {
+                family,
+                text: s.marquee_heading,
+                size: theme::SIZE_LABEL,
+                weight: FontWeight::Bold,
+                max_w: body.right - body.left,
+                x: body.left,
+                y: body.top,
+                color: theme::fade(self.pal.text_lo, alpha),
+            },
         );
 
         let strip = Rect {
@@ -3961,24 +4208,28 @@ impl Painter {
             r,
             cfg,
             state,
-            strip,
-            cfg.marquee.panel_font(theme::SIZE_LEAD + 4.0),
-            alpha,
-            cfg.notch.surface,
+            StripSpec {
+                rect: strip,
+                size: cfg.marquee.panel_font(theme::SIZE_LEAD + 4.0),
+                alpha,
+                fade_to: cfg.notch.surface,
+            },
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_marquee_strip(
         &mut self,
         r: &mut dyn Renderer2D,
         cfg: &AppConfig,
         state: &NotchState,
-        strip: Rect,
-        size: f32,
-        alpha: f32,
-        fade_to: Rgba,
+        spec: StripSpec,
     ) {
+        let StripSpec {
+            rect: strip,
+            size,
+            alpha,
+            fade_to,
+        } = spec;
         let family = &cfg.notch.font_family;
         let width = strip.right - strip.left;
         let height = strip.bottom - strip.top;
@@ -4071,7 +4322,6 @@ impl Painter {
         r.pop_clip_rect();
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn paint_wallpaper(
         &mut self,
         r: &mut dyn Renderer2D,
@@ -4098,27 +4348,29 @@ impl Painter {
             self.fill_rrect(r, art, radius, theme::fade(self.pal.well, alpha * 2.0));
             self.label(
                 r,
-                family,
-                s.wallpaper_empty_title,
-                theme::SIZE_LABEL,
-                FontWeight::Bold,
-                theme::TRACK_LABEL,
-                art.right - art.left - 32.0,
-                art.left + 18.0,
-                art.top + 16.0,
-                theme::fade(cfg.notch.accent, alpha),
+                TextBlock {
+                    family,
+                    text: s.wallpaper_empty_title,
+                    size: theme::SIZE_LABEL,
+                    weight: FontWeight::Bold,
+                    max_w: art.right - art.left - 32.0,
+                    x: art.left + 18.0,
+                    y: art.top + 16.0,
+                    color: theme::fade(cfg.notch.accent, alpha),
+                },
             );
             self.label(
                 r,
-                family,
-                s.wallpaper_empty_hint,
-                theme::SIZE_BODY,
-                FontWeight::Medium,
-                0.0,
-                art.right - art.left - 32.0,
-                art.left + 18.0,
-                art.top + 34.0,
-                theme::fade(self.pal.text_mid, alpha),
+                TextBlock {
+                    family,
+                    text: s.wallpaper_empty_hint,
+                    size: theme::SIZE_BODY,
+                    weight: FontWeight::Medium,
+                    max_w: art.right - art.left - 32.0,
+                    x: art.left + 18.0,
+                    y: art.top + 34.0,
+                    color: theme::fade(self.pal.text_mid, alpha),
+                },
             );
         }
 
@@ -4141,15 +4393,16 @@ impl Painter {
 
             self.label(
                 r,
-                family,
-                caption,
-                theme::SIZE_LEAD,
-                FontWeight::SemiBold,
-                0.0,
-                art.right - art.left - 36.0,
-                art.left + 18.0,
-                art.bottom - 34.0,
-                theme::fade(self.pal.text_hi, alpha),
+                TextBlock {
+                    family,
+                    text: caption,
+                    size: theme::SIZE_LEAD,
+                    weight: FontWeight::SemiBold,
+                    max_w: art.right - art.left - 36.0,
+                    x: art.left + 18.0,
+                    y: art.bottom - 34.0,
+                    color: theme::fade(self.pal.text_hi, alpha),
+                },
             );
         }
     }
@@ -4550,12 +4803,13 @@ fn one_line_clipboard(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Brand color accent for supported AI providers (`claude`, `codex`, `antigravity`).
+/// Brand color accent for supported AI providers (`claude`, `codex`, `antigravity`, `opencodego`).
 pub(super) fn usage_provider_color(id: &str, fallback: Rgba) -> Rgba {
     match id {
         "claude" => [0.85, 0.47, 0.34, 1.0],
         "codex" => [0.06, 0.64, 0.50, 1.0],
         "antigravity" => [0.39, 0.40, 0.95, 1.0],
+        "opencodego" | "opencode" => [0.22, 0.74, 0.97, 1.0],
         _ => fallback,
     }
 }
@@ -4710,14 +4964,16 @@ mod tests {
 
         painter.paint(
             &mut renderer,
-            460,
-            120,
-            1.0,
-            &cfg,
-            &state,
-            shape,
-            &scene,
-            &inputs,
+            PaintArgs {
+                width: 460,
+                height: 120,
+                scale: 1.0,
+                cfg: &cfg,
+                state: &state,
+                shape,
+                scene: &scene,
+                inputs: &inputs,
+            },
         );
         assert!(renderer.began);
         assert!(renderer.ended);

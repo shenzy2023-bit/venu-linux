@@ -169,9 +169,9 @@ impl SettingsApp {
         );
         ui.label(
             RichText::new(lang.pick(
-                "Closing the window hides it to the tray; Venu keeps running. Press Ctrl+F \
-                 anywhere to search the settings.",
-                "Pencereyi kapatmak tepsiye gizler; Venu arka planda \u{00e7}al\u{0131}\u{015f}maya devam eder. Ayarlarda arama yapmak i\u{00e7}in Ctrl+F tu\u{015f}una bas.",
+                "Closing Settings closes only this window; Venu keeps running in the background \
+                 and stays in the tray. Press Ctrl+W to close it, Ctrl+F to search the settings.",
+                "Ayarlar\u{0131} kapatmak yaln\u{0131}zca bu pencereyi kapat\u{0131}r; Venu arka planda \u{00e7}al\u{0131}\u{015f}maya ve tepside durmaya devam eder. Kapatmak i\u{00e7}in Ctrl+W, arama i\u{00e7}in Ctrl+F tu\u{015f}una bas.",
             ))
             .size(11.0)
             .color(theme::text_secondary()),

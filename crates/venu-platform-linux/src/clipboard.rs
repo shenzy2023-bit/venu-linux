@@ -43,13 +43,16 @@ impl LinuxClipboard {
 
 impl Clipboard for LinuxClipboard {
     fn read_text(&self) -> Option<String> {
-        if let Ok(text) = self.with_arboard(|cb| cb.get_text()) {
-            return sanitize_clipboard_text(text);
-        }
-        if wl_paste_is_private() {
-            return None;
-        }
-        wl_paste_text().and_then(sanitize_clipboard_text)
+        // The hint has to be checked before arboard too: a password manager
+        // marks its entry with `x-kde-passwordManagerHint`, and arboard hands
+        // that text straight back. Reading it into the clipboard history would
+        // park a secret in the notch.
+        read_text_guarded(wl_paste_is_private(), || {
+            if let Ok(text) = self.with_arboard(|cb| cb.get_text()) {
+                return sanitize_clipboard_text(text);
+            }
+            wl_paste_text().and_then(sanitize_clipboard_text)
+        })
     }
 
     fn write_text(&mut self, text: &str) -> Result<(), String> {
@@ -72,6 +75,15 @@ fn sanitize_clipboard_text(text: String) -> Option<String> {
         return None;
     }
     Some(text)
+}
+
+/// The read guard, kept separate so the ordering is provable: when the
+/// password-manager hint is up, no backend is asked for the text at all.
+fn read_text_guarded(private_hint: bool, read: impl FnOnce() -> Option<String>) -> Option<String> {
+    if private_hint {
+        return None;
+    }
+    read()
 }
 
 fn is_private_mime_list(mime_list: &str) -> bool {
@@ -185,6 +197,24 @@ mod tests {
         );
         let at_limit = "a".repeat(MAX_CLIPBOARD_BYTES);
         assert_eq!(sanitize_clipboard_text(at_limit.clone()), Some(at_limit));
+    }
+
+    #[test]
+    fn private_hint_blocks_both_clipboard_backends() {
+        // The password-manager hint wins over arboard: the reader must never
+        // run, so the secret is never captured.
+        let called = std::cell::Cell::new(false);
+        let private = read_text_guarded(true, || {
+            called.set(true);
+            Some("hunter2".to_owned())
+        });
+        assert_eq!(private, None);
+        assert!(!called.get(), "no backend may be read for a private entry");
+
+        // Without the hint the same reader is used, so the guard is the only
+        // reason a private entry is skipped.
+        let public = read_text_guarded(false, || Some("public text".to_owned()));
+        assert_eq!(public, Some("public text".to_owned()));
     }
 
     #[test]

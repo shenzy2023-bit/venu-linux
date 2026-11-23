@@ -814,6 +814,15 @@ impl SettingsApp {
         }
     }
 
+    /// Write the configuration back to disk when anything in it changed, so
+    /// closing the window never drops an edit. Safe to call more than once:
+    /// `save` is a plain rewrite of the same file.
+    fn save_if_dirty(&self) {
+        if self.dirty.load(Ordering::Acquire) {
+            self.config.read().save();
+        }
+    }
+
     /// Resize from any edge or corner: the window has no system frame, so
     /// it shows the resize cursor near an edge and hands a press there to
     /// Windows as a resize.
@@ -1376,7 +1385,7 @@ impl SettingsApp {
 
         let mut action = TitleAction::None;
         let controls = [
-            (Glyph::Close, c.hide_to_tray),
+            (Glyph::Close, c.close_settings),
             (Glyph::Minimize, c.minimise),
             (
                 Glyph::Pin,
@@ -1421,7 +1430,7 @@ impl SettingsApp {
 
             if response.clicked() {
                 action = match glyph {
-                    Glyph::Close => TitleAction::Hide,
+                    Glyph::Close => TitleAction::Close,
                     Glyph::Minimize => TitleAction::Minimize,
                     _ => {
                         *pinned = !*pinned;
@@ -1666,7 +1675,9 @@ enum TitleAction {
     None,
     ResetControls,
     ClickThroughOff,
-    Hide,
+    /// The close button: Settings runs in its own process, so this ends it
+    /// without touching the running notch.
+    Close,
     Minimize,
     /// The pin was toggled; the new state is already in the config.
     Pin,
@@ -1679,17 +1690,25 @@ impl eframe::App for SettingsApp {
         [0.0; 4]
     }
 
+    /// Last chance to write the config: by the time the window is gone, the
+    /// process is on its way out, so anything still dirty would be lost.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_if_dirty();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.blurred.is_none() {
             self.blurred = Some(glass::apply());
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            // Closing hides the settings window rather than exiting the process.
+            // Settings runs in its own process, so closing this window closes
+            // Settings and nothing else: the notch keeps running in the
+            // background. Hand back whatever has not been written yet and
+            // let the viewport go — cancelling the close would leave a
+            // process with no window alive on the Wayland session.
             venu_core::startup_log::record_event("settings_gui_close_request_processed");
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            self.on_screen = false;
+            self.save_if_dirty();
         }
 
         if SHOW_REQUESTED.swap(false, Ordering::SeqCst) {
@@ -1724,6 +1743,9 @@ impl eframe::App for SettingsApp {
         if !self.query.is_empty() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.query.clear();
             ctx.memory_mut(|m| m.surrender_focus(search_id));
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::W)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
         // -- transition --------------------------------------------------
@@ -1765,7 +1787,7 @@ impl eframe::App for SettingsApp {
                     ui.horizontal(|ui| {
                         ui.add_space(12.0);
                         ui.label(
-                            RichText::new("Jai Shree Krishna \u{1F64F}")
+                            RichText::new(lang.pick("Made by Efe", "Yap\u{0131}mc\u{0131}: Efe"))
                                 .size(11.5)
                                 .italics()
                                 .color(theme::text_secondary()),
@@ -1847,9 +1869,8 @@ impl eframe::App for SettingsApp {
                         cfg_guard.notch.click_through = false;
                         config_changed = true;
                     }
-                    TitleAction::Hide => {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                        self.on_screen = false;
+                    TitleAction::Close => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     TitleAction::Minimize => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));

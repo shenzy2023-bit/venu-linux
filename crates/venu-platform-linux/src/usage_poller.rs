@@ -1,26 +1,44 @@
 //! Background `codexbar` poller for multi-provider AI usage limits.
 //!
-//! Runs `codexbar usage --provider all --format json` on a configurable cadence
-//! with a strict 20-second timeout, never logs raw stdout/stderr (avoiding any
-//! account email leakage), retains prior data marked stale on errors, and
-//! degrades silently when `codexbar` is not installed.
+//! Polls each configured provider concurrently with a strict per-provider
+//! timeout, never logs raw stdout/stderr (avoiding any account email leakage),
+//! retains prior data marked stale on errors, and degrades silently when
+//! `codexbar` is not installed. Every provider result is written to the shared
+//! store the moment its worker finishes, so fast providers (`opencodego`)
+//! appear in the notch within a second even while slow ones (`antigravity`)
+//! are still running. The latest snapshot is also persisted to
+//! `$XDG_RUNTIME_DIR/venu/usage-snapshot.json` so the standalone Settings
+//! process can show live data.
 
-use std::io::{ErrorKind, Read};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use venu_core::config::UsageConfig;
 use venu_core::notch::usage::{
-    apply_codexbar_poll_result, mark_codexbar_poll_failed, parse_codexbar_json,
+    apply_codexbar_poll_result, apply_codexbar_provider_result, mark_codexbar_poll_failed,
+    mark_codexbar_provider_stale, parse_codexbar_json, provider_usage_store, UsageStore,
 };
 
-const POLL_TIMEOUT: Duration = Duration::from_secs(20);
+use crate::runtime_dir::{current_uid, ensure_private_parent_dir, resolve_runtime_path};
+
+/// Slow providers such as `antigravity` take ~20s; leave them room to finish.
+const PER_PROVIDER_TIMEOUT: Duration = Duration::from_secs(35);
 const POLL_WAIT_STEP: Duration = Duration::from_millis(25);
 const MAX_CODEXBAR_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+/// Retry cadence while `codexbar` is not installed, so installing it later
+/// works without restarting Venu.
+const CODEXBAR_RETRY_BACKOFF: Duration = Duration::from_secs(60);
+/// Snapshot path relative to the resolved runtime directory.
+const USAGE_SNAPSHOT_NAME: &str = "venu/usage-snapshot.json";
+const MAX_SNAPSHOT_BYTES: u64 = 4 * 1024 * 1024;
+
+static SNAPSHOT_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PollCommandResult {
@@ -95,6 +113,17 @@ impl UsagePoller {
         }
     }
 
+    /// Requests an immediate out-of-band poll (Settings "Refresh now" / IPC).
+    pub fn trigger_refresh(&self) {
+        let (lock, cv) = &*self.shared;
+        let Ok(mut state) = lock.lock() else {
+            return;
+        };
+        state.dirty = true;
+        state.codexbar_available = true;
+        cv.notify_all();
+    }
+
     /// Returns whether `codexbar` was found on `$PATH`.
     pub fn codexbar_available(&self) -> bool {
         self.shared
@@ -118,13 +147,102 @@ impl Drop for UsagePoller {
     }
 }
 
+/// Resolves the persisted usage snapshot path in the private runtime directory.
+pub fn usage_snapshot_path() -> PathBuf {
+    resolve_runtime_path(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        USAGE_SNAPSHOT_NAME,
+        current_uid(),
+    )
+}
+
+/// Loads the last persisted [`UsageStore`] snapshot, if one exists.
+///
+/// The standalone Settings process uses this to show live usage data written by
+/// the notch process.
+pub fn load_usage_snapshot() -> Option<UsageStore> {
+    load_usage_snapshot_from(&usage_snapshot_path())
+}
+
+fn load_usage_snapshot_from(path: &Path) -> Option<UsageStore> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SNAPSHOT_BYTES {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Persists the current global usage store snapshot atomically (`0o600`).
+pub fn persist_usage_snapshot() {
+    let snapshot = provider_usage_store().read().clone();
+    let _ = write_snapshot_to(&usage_snapshot_path(), &snapshot);
+}
+
+fn write_snapshot_to(path: &Path, store: &UsageStore) -> std::io::Result<()> {
+    ensure_private_parent_dir(path)?;
+    let json = serde_json::to_vec(store)
+        .map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))?;
+
+    let seq = SNAPSHOT_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(format!(".tmp-{}-{seq}", std::process::id()));
+    let tmp_path = path.with_file_name(tmp_name);
+
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(&json)?;
+        let _ = file.sync_all();
+    }
+    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Canonicalizes a configured provider id into the `codexbar --provider` id.
+fn canonical_cli_provider(raw: &str) -> Option<String> {
+    let id = raw.trim().to_ascii_lowercase();
+    if id.is_empty() || id.contains('@') {
+        return None;
+    }
+    if id == "opencode" {
+        Some("opencodego".to_string())
+    } else {
+        Some(id)
+    }
+}
+
+/// Deduplicated CLI provider list for one poll cycle (`opencode` -> `opencodego`).
+fn poll_targets(providers: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(providers.len());
+    for raw in providers {
+        let Some(id) = canonical_cli_provider(raw) else {
+            continue;
+        };
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 fn poller_loop(
     shared: Arc<(Mutex<PollerState>, Condvar)>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let (lock, cv) = &*shared;
     loop {
-        let (enabled, interval, providers, available) = {
+        let (interval, providers) = {
             let Ok(mut state) = lock.lock() else {
                 return;
             };
@@ -138,52 +256,90 @@ fn poller_loop(
                 return;
             }
             state.dirty = false;
-            (
-                state.enabled,
-                state.interval,
-                state.providers.clone(),
-                state.codexbar_available,
-            )
+            (state.interval, state.providers.clone())
         };
 
-        if !enabled || !available {
-            continue;
-        }
-
         let Some(bin_path) = resolve_codexbar_binary() else {
-            if let Ok(mut state) = lock.lock() {
-                state.codexbar_available = false;
+            // Never sleep forever: retry after a backoff so installing codexbar
+            // starts live polling without a Venu restart.
+            if !wait_missing_binary_backoff(lock, cv, interval) {
+                return;
             }
             continue;
         };
-        let bin_str = bin_path.to_string_lossy();
+        let bin_str = bin_path.to_string_lossy().to_string();
 
-        let outcome = poll_once_with(
-            &bin_str,
-            &[
-                "usage",
-                "--provider",
-                "all",
-                "--format",
-                "json",
-                "--json-only",
-            ],
-            &providers,
-            POLL_TIMEOUT,
-            now_epoch_secs(),
-        );
+        let targets = poll_targets(&providers);
+        let now_secs = now_epoch_secs();
+        let mut outcomes: Vec<PollOutcome> = Vec::with_capacity(targets.len().max(1));
 
-        match outcome {
-            PollOutcome::Updated | PollOutcome::Failed => {
+        if targets.is_empty() {
+            // No per-provider configuration: fall back to a single `all` poll.
+            let outcome = poll_once_with(
+                &bin_str,
+                &[
+                    "usage",
+                    "--provider",
+                    "all",
+                    "--format",
+                    "json",
+                    "--json-only",
+                ],
+                &providers,
+                PER_PROVIDER_TIMEOUT,
+                now_secs,
+            );
+            if outcome != PollOutcome::NotFound {
+                persist_usage_snapshot();
                 if let Some(wake_fn) = &wake {
                     wake_fn();
                 }
             }
-            PollOutcome::NotFound => {
-                if let Ok(mut state) = lock.lock() {
-                    state.codexbar_available = false;
+            outcomes.push(outcome);
+        } else {
+            // One worker per provider: each applies its own result and wakes the
+            // notch as soon as it finishes.
+            let results = thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(targets.len());
+                for provider_id in &targets {
+                    let bin = bin_str.clone();
+                    let wake_fn = wake.clone();
+                    handles.push(scope.spawn(move || {
+                        poll_and_apply_provider(&bin, provider_id, wake_fn.as_ref())
+                    }));
                 }
-                continue;
+                handles
+                    .into_iter()
+                    .map(|handle| handle.join().unwrap_or(PollOutcome::Failed))
+                    .collect::<Vec<PollOutcome>>()
+            });
+            outcomes.extend(results);
+        }
+
+        let attempted = outcomes
+            .iter()
+            .filter(|outcome| **outcome != PollOutcome::NotFound)
+            .count();
+        let updated = outcomes
+            .iter()
+            .filter(|outcome| **outcome == PollOutcome::Updated)
+            .count();
+
+        if attempted == 0 {
+            // The binary vanished between the PATH check and the spawn.
+            if !wait_missing_binary_backoff(lock, cv, interval) {
+                return;
+            }
+            continue;
+        }
+
+        if updated == 0 {
+            // Only when *every* configured provider failed does the whole store
+            // go stale; partial failures are marked per provider.
+            mark_codexbar_poll_failed(now_secs);
+            persist_usage_snapshot();
+            if let Some(wake_fn) = &wake {
+                wake_fn();
             }
         }
 
@@ -195,6 +351,108 @@ fn poller_loop(
         }
         if !state.dirty {
             let _ = cv.wait_timeout(state, interval);
+        }
+    }
+}
+
+/// Sleeps the missing-binary backoff while still honouring stop / config / refresh.
+///
+/// Returns `false` when the poller was stopped and the loop must exit.
+fn wait_missing_binary_backoff(
+    lock: &Mutex<PollerState>,
+    cv: &Condvar,
+    interval: Duration,
+) -> bool {
+    let backoff = interval.max(CODEXBAR_RETRY_BACKOFF);
+    let Ok(mut state) = lock.lock() else {
+        return false;
+    };
+    state.codexbar_available = false;
+    let deadline = Instant::now() + backoff;
+    loop {
+        if state.stop {
+            return false;
+        }
+        if state.dirty || !state.enabled {
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        state = match cv.wait_timeout(state, deadline - now) {
+            Ok((guard, _)) => guard,
+            Err(_) => return false,
+        };
+    }
+    if state.stop {
+        return false;
+    }
+    state.dirty = false;
+    state.codexbar_available = true;
+    true
+}
+
+/// Runs one provider poll and applies it to the store, persisting + waking on completion.
+fn poll_and_apply_provider(
+    bin: &str,
+    provider_id: &str,
+    wake: Option<&Arc<dyn Fn() + Send + Sync>>,
+) -> PollOutcome {
+    let outcome = poll_provider_with(bin, provider_id, PER_PROVIDER_TIMEOUT, now_epoch_secs());
+    if outcome != PollOutcome::NotFound {
+        persist_usage_snapshot();
+        if let Some(wake_fn) = wake {
+            wake_fn();
+        }
+    }
+    outcome
+}
+
+fn poll_provider_with(
+    bin: &str,
+    provider_id: &str,
+    timeout: Duration,
+    now_secs: u64,
+) -> PollOutcome {
+    let args = [
+        "usage",
+        "--provider",
+        provider_id,
+        "--format",
+        "json",
+        "--json-only",
+    ];
+    match run_codexbar_command(bin, &args, timeout) {
+        PollCommandResult::NotFound => PollOutcome::NotFound,
+        PollCommandResult::Failed => {
+            mark_codexbar_provider_stale(provider_id, now_secs);
+            PollOutcome::Failed
+        }
+        PollCommandResult::Ok(raw) | PollCommandResult::Partial(raw) => {
+            apply_provider_output(provider_id, &raw, now_secs)
+        }
+    }
+}
+
+/// Parses one provider's payload and applies it, staling only that provider on error.
+///
+/// A payload without any window for the requested provider (e.g. `codexbar`'s
+/// "not configured" error entry) counts as a per-provider failure, never as a
+/// healthy empty poll.
+fn apply_provider_output(provider_id: &str, raw: &str, now_secs: u64) -> PollOutcome {
+    let allowed = [provider_id.to_string()];
+    match parse_codexbar_json(raw, &allowed, now_secs) {
+        Ok(parsed) if !parsed.is_empty() => {
+            for provider in parsed {
+                apply_codexbar_provider_result(provider, now_secs);
+            }
+            PollOutcome::Updated
+        }
+        _ => {
+            // Never mark other providers stale: each worker owns one provider.
+            mark_codexbar_provider_stale(provider_id, now_secs);
+            PollOutcome::Failed
         }
     }
 }
@@ -467,5 +725,148 @@ mod tests {
                     .last_poll_ok
             );
         });
+    }
+
+    #[test]
+    fn poll_targets_normalizes_opencode_and_deduplicates() {
+        let targets = poll_targets(&[
+            "opencode".to_string(),
+            "opencodego".to_string(),
+            "Codex".to_string(),
+            "codex".to_string(),
+            " ".to_string(),
+            "user@example.com".to_string(),
+        ]);
+        assert_eq!(targets, vec!["opencodego", "codex"]);
+        assert!(poll_targets(&[]).is_empty());
+    }
+
+    #[test]
+    fn per_provider_failure_does_not_stale_other_healthy_providers() {
+        with_restored_usage_store(|| {
+            let now = 1_795_173_265;
+            let codex_json = r#"[{"provider":"codex","rateWindowLabels":{"primary":"Session"},"usage":{"loginMethod":"free","primary":{"usedPercent":19}}}]"#;
+            assert_eq!(
+                apply_provider_output("codex", codex_json, now),
+                PollOutcome::Updated
+            );
+
+            // A failing provider only touches itself.
+            assert_eq!(
+                apply_provider_output("claude", "not json", now + 5),
+                PollOutcome::Failed
+            );
+
+            // codexbar's "not configured" error entry counts as a failure, not
+            // as a healthy empty poll.
+            let error_json = r#"[{"provider":"claude","error":{"kind":"provider","message":"No available fetch strategy for claude."}}]"#;
+            assert_eq!(
+                apply_provider_output("claude", error_json, now + 6),
+                PollOutcome::Failed
+            );
+
+            let store = venu_core::notch::usage::provider_usage_store();
+            let snapshot = store.read();
+            let codex = snapshot
+                .providers
+                .iter()
+                .find(|p| p.id == "codex")
+                .expect("codex must stay in the store");
+            assert!(!codex.stale, "healthy provider must not go stale");
+            assert!(snapshot.last_poll_ok, "partial failures stay healthy");
+            assert!(
+                !snapshot.providers.iter().any(|p| p.id == "claude"),
+                "a failed provider with no prior data is simply absent"
+            );
+        });
+    }
+
+    #[test]
+    fn opencodego_worker_applies_three_windows_under_the_opencode_alias() {
+        with_restored_usage_store(|| {
+            let now = 1_795_173_265;
+            let fixture = r#"[{"provider":"opencodego","source":"local+cli","usage":{"updatedAt":"2026-11-20T11:14:25Z","primary":{"windowMinutes":300,"usedPercent":3,"resetsAt":"2026-11-20T15:52:46Z"},"secondary":{"windowMinutes":10080,"usedPercent":1,"resetsAt":"2026-11-27T11:14:25Z"},"tertiary":{"windowMinutes":43200,"usedPercent":0,"resetsAt":"2026-12-08T16:02:50Z"}},"rateWindowLabels":{"primary":"5-hour","secondary":"Weekly","tertiary":"Monthly"}}]"#;
+
+            // `opencode` in config still parses the `opencodego` payload.
+            assert_eq!(
+                apply_provider_output("opencode", fixture, now),
+                PollOutcome::Updated
+            );
+
+            let store = venu_core::notch::usage::provider_usage_store();
+            let snapshot = store.read();
+            let provider = snapshot
+                .providers
+                .iter()
+                .find(|p| p.id == "opencodego")
+                .expect("opencodego provider");
+            assert_eq!(provider.label, "OpenCode");
+            assert_eq!(provider.windows.len(), 3);
+            assert_eq!(provider.windows[0].label, "5-hour");
+            assert_eq!(provider.windows[2].label, "Monthly");
+        });
+    }
+
+    #[test]
+    fn snapshot_write_and_load_round_trip() {
+        let base = std::env::temp_dir().join(format!("venu-usage-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("venu").join("usage-snapshot.json");
+
+        assert_eq!(load_usage_snapshot_from(&path), None);
+
+        let store = UsageStore {
+            providers: vec![venu_core::notch::usage::ProviderUsage {
+                id: "opencodego".to_string(),
+                label: "OpenCode".to_string(),
+                plan: None,
+                context_used_pct: None,
+                cost_usd: None,
+                windows: vec![venu_core::notch::usage::RateWindow {
+                    label: "5-hour".to_string(),
+                    used_pct: 3.0,
+                    resets_at: None,
+                    resets_at_secs: None,
+                    window_minutes: Some(300),
+                }],
+                updated_at_secs: 1_795_173_265,
+                stale: false,
+            }],
+            last_poll_secs: 1_795_173_265,
+            last_poll_ok: true,
+        };
+        write_snapshot_to(&path, &store).unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "snapshot must stay private");
+        assert_eq!(load_usage_snapshot_from(&path), Some(store));
+
+        // No stray temp files are left behind.
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn trigger_refresh_marks_the_poller_dirty() {
+        let cfg = UsageConfig {
+            codexbar_enabled: false,
+            poll_interval_secs: 600,
+            providers: vec!["opencodego".to_string()],
+        };
+        let poller = UsagePoller::start(&cfg, None);
+        poller.trigger_refresh();
+        let (lock, _) = &*poller.shared;
+        let state = lock.lock().unwrap();
+        assert!(state.dirty);
+        assert!(state.codexbar_available);
+        drop(state);
+        drop(poller);
     }
 }

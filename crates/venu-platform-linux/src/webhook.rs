@@ -19,7 +19,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -39,6 +39,11 @@ const MAX_EVENT_QUEUE: usize = 128;
 const SOCKET_ACCEPT_POLL: Duration = Duration::from_millis(100);
 const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_REQUEST_DURATION: Duration = Duration::from_secs(5);
+/// A slow or stuck client must never stop other hooks from being delivered, so
+/// each accepted connection gets its own worker — but only up to this many at
+/// once. Beyond that, connections are refused instead of growing the thread
+/// count without bound.
+const MAX_CONCURRENT_CONNS: usize = 8;
 
 /// Returns the preferred Unix domain socket path for local CLI/agent hooks:
 /// `$XDG_RUNTIME_DIR/venu-agent.sock`, `$XDG_CACHE_HOME/venu/venu-agent.sock`,
@@ -359,6 +364,26 @@ fn bind_unix_listener(path: &Path) -> std::io::Result<UnixListener> {
     Ok(listener)
 }
 
+/// Decrements the live worker count when a connection handler finishes, even
+/// if the handler panics.
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Reserves one of the [`MAX_CONCURRENT_CONNS`] worker slots, or `None` when the
+/// server is already saturated.
+fn try_reserve_slot(active: &Arc<AtomicUsize>) -> Option<ActiveConnGuard> {
+    if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_CONNS {
+        active.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
+    Some(ActiveConnGuard(Arc::clone(active)))
+}
+
 fn accept_tcp_loop(
     listener: TcpListener,
     events: Arc<Mutex<Vec<WebhookEvent>>>,
@@ -366,13 +391,33 @@ fn accept_tcp_loop(
     auth_token: Arc<Option<String>>,
     stop: Arc<AtomicBool>,
 ) {
+    let active = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((mut stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-                handle_stream(stream, &events, &allowed_apps, auth_token.as_deref());
+                let Some(guard) = try_reserve_slot(&active) else {
+                    let reject = http_response(
+                        "503 Service Unavailable",
+                        r#"{"status":"error","message":"Too many concurrent connections"}"#,
+                    );
+                    let _ = stream.write_all(reject.as_bytes());
+                    continue;
+                };
+                let events = Arc::clone(&events);
+                let allowed_apps = Arc::clone(&allowed_apps);
+                let auth_token = Arc::clone(&auth_token);
+                let spawned = thread::Builder::new()
+                    .name("venu-webhook-tcp-conn".to_string())
+                    .spawn(move || {
+                        let _guard = guard;
+                        handle_stream(stream, &events, &allowed_apps, auth_token.as_deref());
+                    });
+                if let Err(err) = spawned {
+                    eprintln!("[venu-webhook] could not spawn TCP worker: {err}");
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(SOCKET_ACCEPT_POLL);
@@ -392,13 +437,31 @@ fn accept_unix_loop(
     auth_token: Arc<Option<String>>,
     stop: Arc<AtomicBool>,
 ) {
+    let active = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((mut stream, _)) => {
                 let _ = stream.set_nonblocking(false);
                 let _ = stream.set_read_timeout(Some(SOCKET_IO_TIMEOUT));
                 let _ = stream.set_write_timeout(Some(SOCKET_IO_TIMEOUT));
-                handle_unix_stream(stream, &events, &allowed_apps, auth_token.as_deref());
+                let Some(guard) = try_reserve_slot(&active) else {
+                    let _ = stream.write_all(
+                        b"{\"status\":\"error\",\"message\":\"Too many concurrent connections\"}\n",
+                    );
+                    continue;
+                };
+                let events = Arc::clone(&events);
+                let allowed_apps = Arc::clone(&allowed_apps);
+                let auth_token = Arc::clone(&auth_token);
+                let spawned = thread::Builder::new()
+                    .name("venu-webhook-unix-conn".to_string())
+                    .spawn(move || {
+                        let _guard = guard;
+                        handle_unix_stream(stream, &events, &allowed_apps, auth_token.as_deref());
+                    });
+                if let Err(err) = spawned {
+                    eprintln!("[venu-webhook] could not spawn Unix worker: {err}");
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(SOCKET_ACCEPT_POLL);
@@ -630,8 +693,9 @@ fn process_http_request(
 }
 
 fn is_app_allowed(allowed_apps: &Arc<RwLock<Vec<String>>>, app: &str) -> bool {
+    // Fail closed: a poisoned whitelist must never turn into "allow everything".
     let Ok(list) = allowed_apps.read() else {
-        return true;
+        return false;
     };
     list.is_empty() || list.iter().any(|a| a.eq_ignore_ascii_case(app))
 }
@@ -1334,6 +1398,68 @@ mod tests {
         }
 
         assert_eq!(server.drain_events().len(), 3);
+        server.stop();
+    }
+
+    // These tests deliberately never touch `provider_usage_store()`: the live
+    // store is shared with `usage_poller`, and webhook tests must stay
+    // deterministic without serializing against the poller's store lock.
+    #[test]
+    fn app_whitelist_fails_closed_when_the_lock_is_poisoned() {
+        let allowed_apps = Arc::new(RwLock::new(vec!["Claude".to_string()]));
+        let poisoned = Arc::clone(&allowed_apps);
+        let _ = thread::spawn(move || {
+            let _guard = poisoned.write().expect("fresh lock");
+            panic!("poison the allowed-apps lock");
+        })
+        .join();
+
+        assert!(allowed_apps.is_poisoned());
+        assert!(allowed_apps.read().is_err());
+        assert!(
+            !is_app_allowed(&allowed_apps, "Claude"),
+            "a poisoned whitelist must refuse every app"
+        );
+        assert!(!is_app_allowed(&allowed_apps, "System"));
+    }
+
+    #[test]
+    fn slow_client_on_one_connection_does_not_block_another() {
+        let mut server = WebhookServer::start(WebhookConfig {
+            port: 0,
+            unix_socket: None,
+            allowed_apps: Vec::new(),
+            auth_token: None,
+        })
+        .unwrap();
+        let port = server.port();
+
+        // Hold a half-sent request open; its worker parks in the read loop
+        // until the socket timeout.
+        let mut slow = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        slow.write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\n")
+            .unwrap();
+        slow.flush().unwrap();
+
+        // A complete request (Content-Length, so the reader finishes without
+        // waiting for EOF) must be answered while the slow client is stuck.
+        let body = r#"{"app":"Claude","title":"fast","body":"ok"}"#;
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let started = Instant::now();
+        let resp = send_http(port, &req);
+        let elapsed = started.elapsed();
+
+        assert!(resp.contains("200 OK"), "got: {resp}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "second client waited {elapsed:?} behind the slow one"
+        );
+
+        drop(slow);
         server.stop();
     }
 }

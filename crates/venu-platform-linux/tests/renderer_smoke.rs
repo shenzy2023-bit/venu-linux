@@ -291,7 +291,7 @@ fn measure_text_and_evict_image() {
 #[test]
 fn hidpi_scales_1_25_1_5_2_0_render_unclipped_notch() {
     use venu_core::config::{AppConfig, SlideKind};
-    use venu_core::notch::paint::{PaintInputs, Painter};
+    use venu_core::notch::paint::{PaintArgs, PaintInputs, Painter};
     use venu_core::notch::scene;
     use venu_core::notch::state::NotchState;
 
@@ -309,14 +309,16 @@ fn hidpi_scales_1_25_1_5_2_0_render_unclipped_notch() {
         let mut renderer = LinuxRenderer::new();
         Painter::new().paint(
             &mut renderer,
-            phys_w,
-            phys_h,
-            scale,
-            &cfg,
-            &state,
-            shape,
-            &scene,
-            &inputs,
+            PaintArgs {
+                width: phys_w,
+                height: phys_h,
+                scale,
+                cfg: &cfg,
+                state: &state,
+                shape,
+                scene: &scene,
+                inputs: &inputs,
+            },
         );
         assert_eq!(
             (renderer.pixmap().width(), renderer.pixmap().height()),

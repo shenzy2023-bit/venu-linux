@@ -1,7 +1,9 @@
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+#[cfg(target_os = "windows")]
 use std::io::{Read, Write};
+#[cfg(target_os = "windows")]
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -622,6 +624,12 @@ pub struct ActivityPayload {
     pub state: String,
 }
 
+/// Windows-only legacy local HTTP webhook listener.
+///
+/// Linux uses the authenticated `venu-platform-linux::webhook::WebhookServer`
+/// (Bearer/`X-Venu-Token` required on TCP), so none of the unauthenticated
+/// CORS-`*` TCP handling below is compiled there.
+#[cfg(target_os = "windows")]
 fn handle_webhook_client(
     mut stream: TcpStream,
     store: Arc<RwLock<NotificationCenter>>,
@@ -777,9 +785,11 @@ fn handle_webhook_client(
     let _ = stream.write_all(resp.as_bytes());
 }
 
+#[cfg(target_os = "windows")]
 static SERVER_ALLOWED_APPS: parking_lot::RwLock<Option<Arc<parking_lot::RwLock<Vec<String>>>>> =
     parking_lot::RwLock::new(None);
 
+#[cfg(target_os = "windows")]
 pub fn update_server_allowed_apps(apps: Vec<String>) {
     let read = SERVER_ALLOWED_APPS.read();
     if let Some(arc) = read.as_ref() {
@@ -788,6 +798,7 @@ pub fn update_server_allowed_apps(apps: Vec<String>) {
 }
 
 /// Spawn the zero-overhead local Webhook TCP server on a background thread.
+#[cfg(target_os = "windows")]
 pub fn start_webhook_server(port: u16, initial_allowed: Vec<String>) {
     let allowed_arc = Arc::new(parking_lot::RwLock::new(initial_allowed));
     *SERVER_ALLOWED_APPS.write() = Some(Arc::clone(&allowed_arc));

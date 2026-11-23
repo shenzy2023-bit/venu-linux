@@ -12,7 +12,13 @@ pub use notch::*;
 
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Monotonic suffix keeping sibling temp files unique within a process.
+static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(1);
 
 fn default_true() -> bool {
     true
@@ -125,33 +131,34 @@ impl AppConfig {
 
     pub fn load() -> Self {
         let path = Self::config_path();
-        if path.exists() {
-            if let Ok(content) = fs::read_to_string(&path) {
-                if let Ok(mut config) = serde_json::from_str::<AppConfig>(&content) {
-                    let fonts = config.migrate_font_defaults();
-                    let deck = config.notch.upgrade_deck();
-                    config.notch.clamp();
-                    if fonts || deck {
-                        config.save();
-                    }
-                    return config;
+        match read_existing_config(&path) {
+            Some(Ok(mut config)) => {
+                let fonts = config.migrate_font_defaults();
+                let deck = config.notch.upgrade_deck();
+                config.notch.clamp();
+                if fonts || deck {
+                    config.save();
                 }
+                return config;
             }
+            Some(Err(reason)) => {
+                // Never clobber a user config we failed to parse: keep it (and a
+                // recovery copy) on disk and run on defaults for this session.
+                return recover_defaults_for(&path, &reason);
+            }
+            None => {}
         }
 
         // Backward compatibility fallback: check legacy movingtext path if venu doesn't exist yet
         if let Some(mut legacy_path) = app_config_directory() {
             legacy_path.push("movingtext");
             legacy_path.push("config.json");
-            if legacy_path.exists() {
-                if let Ok(content) = fs::read_to_string(&legacy_path) {
-                    if let Ok(mut config) = serde_json::from_str::<AppConfig>(&content) {
-                        let _ = config.migrate_font_defaults();
-                        let _ = config.notch.upgrade_deck();
-                        config.save();
-                        return config;
-                    }
-                }
+            if let Some(Ok(mut config)) = read_existing_config(&legacy_path) {
+                let _ = config.migrate_font_defaults();
+                let _ = config.notch.upgrade_deck();
+                config.notch.clamp();
+                config.save();
+                return config;
             }
         }
 
@@ -163,9 +170,107 @@ impl AppConfig {
     pub fn save(&self) {
         let path = Self::config_path();
         if let Ok(content) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, content);
+            if let Err(err) = write_config_atomically(&path, &content) {
+                eprintln!("[venu-config] failed to write {}: {err}", path.display());
+            }
         }
     }
+}
+
+/// Reads `path`, returning `None` when it does not exist and `Err` when it
+/// exists but cannot be read or parsed.
+fn read_existing_config(path: &Path) -> Option<Result<AppConfig, String>> {
+    if !path.exists() {
+        return None;
+    }
+    let content = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) => return Some(Err(format!("could not read the file: {err}"))),
+    };
+    Some(serde_json::from_str::<AppConfig>(&content).map_err(|err| format!("invalid JSON: {err}")))
+}
+
+/// Returns defaults for a session whose config file is unreadable, keeping the
+/// original file (and a dated recovery copy) intact for the user to repair.
+fn recover_defaults_for(path: &Path, reason: &str) -> AppConfig {
+    eprintln!(
+        "[venu-config] could not load {} ({reason}); keeping the existing file and using defaults for this run",
+        path.display()
+    );
+    match backup_corrupt_config(path) {
+        Some(backup) => eprintln!(
+            "[venu-config] preserved a recovery copy at {}",
+            backup.display()
+        ),
+        None => eprintln!(
+            "[venu-config] could not write a recovery copy next to {}",
+            path.display()
+        ),
+    }
+    AppConfig::default()
+}
+
+/// Copies a corrupt config to `<name>.corrupt.<epoch>.bak`, refusing to
+/// overwrite an existing backup from the same second.
+fn backup_corrupt_config(path: &Path) -> Option<PathBuf> {
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut backup_os = path.as_os_str().to_os_string();
+    backup_os.push(format!(".corrupt.{epoch}.bak"));
+    let backup = PathBuf::from(backup_os);
+    if backup.exists() {
+        return Some(backup);
+    }
+    match fs::copy(path, &backup) {
+        Ok(_) => Some(backup),
+        Err(_) => None,
+    }
+}
+
+/// Writes `content` to `path` through a sibling temp file plus `fs::rename`, so
+/// a crash or a full disk can never leave a half-written `config.json`.
+fn write_config_atomically(path: &Path, content: &str) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+
+    for _ in 0..8 {
+        let unique = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!("{file_name}.tmp.{}.{unique}", std::process::id()));
+        let mut file = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        };
+
+        let result = file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&tmp_path, path));
+        if let Err(err) = result {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        return Ok(());
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("could not create a temp file next to {}", path.display()),
+    ))
 }
 
 fn is_legacy_default_font(family: &str, previous_default: &str) -> bool {
@@ -386,10 +491,65 @@ mod tests {
 
         // The Shelf appears once, and stays gone if removed afterwards.
         assert!(old.upgrade_deck());
-        assert_eq!(old.slides.last(), Some(&SlideKind::Shelf));
+        assert_eq!(old.deck_revision, NotchConfig::DECK_REVISION);
+        assert!(old.slides.contains(&SlideKind::Shelf));
+        assert!(old.slides.contains(&SlideKind::Usage));
         old.slides.retain(|s| *s != SlideKind::Shelf);
         assert!(!old.upgrade_deck());
         assert!(!old.slides.contains(&SlideKind::Shelf));
+    }
+
+    #[test]
+    fn deck_revision_two_adds_usage_slide_and_opencode_provider() {
+        assert_eq!(NotchConfig::DECK_REVISION, 2);
+
+        // A revision-1 config: Usage removed, no OpenCode provider.
+        let mut notch = NotchConfig {
+            slides: vec![SlideKind::Clock, SlideKind::Shelf],
+            deck_revision: 1,
+            ..NotchConfig::default()
+        };
+        notch.slides.retain(|s| *s != SlideKind::Usage);
+        notch
+            .usage
+            .providers
+            .retain(|p| !p.eq_ignore_ascii_case("opencodego"));
+
+        assert!(notch.upgrade_deck());
+        assert_eq!(notch.deck_revision, 2);
+        assert!(notch.slides.contains(&SlideKind::Usage));
+        assert!(notch.usage.providers.iter().any(|p| p == "opencodego"));
+        assert!(notch.slides.contains(&SlideKind::Shelf), "rev 1 is kept");
+
+        // Removing both afterwards is respected: upgrades run only once.
+        notch.slides.retain(|s| *s != SlideKind::Usage);
+        notch.usage.providers.retain(|p| p != "opencodego");
+        assert!(!notch.upgrade_deck());
+        assert!(!notch.slides.contains(&SlideKind::Usage));
+        assert!(!notch.usage.providers.iter().any(|p| p == "opencodego"));
+
+        // An `opencode` alias already present must not be duplicated.
+        let mut aliased = NotchConfig {
+            deck_revision: 1,
+            ..NotchConfig::default()
+        };
+        aliased
+            .usage
+            .providers
+            .retain(|p| p != "opencodego" && p != "opencode");
+        aliased.usage.providers.push("opencode".to_string());
+        assert!(aliased.upgrade_deck());
+        assert_eq!(
+            aliased
+                .usage
+                .providers
+                .iter()
+                .filter(
+                    |p| p.eq_ignore_ascii_case("opencode") || p.eq_ignore_ascii_case("opencodego")
+                )
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -502,7 +662,7 @@ mod tests {
         assert_eq!(decoded.notch.usage.poll_interval_secs, 60);
         assert_eq!(
             decoded.notch.usage.providers,
-            vec!["claude", "codex", "antigravity"]
+            vec!["claude", "codex", "antigravity", "opencodego"]
         );
 
         decoded.notch.usage.poll_interval_secs = 2;
@@ -529,5 +689,87 @@ mod tests {
         );
         let tr_cfg: AppConfig = serde_json::from_value(tr_value).unwrap();
         assert_eq!(tr_cfg.language, crate::i18n::Language::Tr);
+    }
+
+    fn scratch_config_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "venu-config-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn atomic_save_replaces_the_file_and_leaves_no_temp_leftovers() {
+        let base = scratch_config_dir("atomic");
+        let path = base.join("venu").join("config.json");
+
+        write_config_atomically(&path, r#"{"round":1}"#).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"round":1}"#);
+
+        write_config_atomically(&path, r#"{"round":2}"#).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), r#"{"round":2}"#);
+
+        let leftovers: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+
+        // A missing parent directory is created for fresh installs.
+        let nested = base.join("deep").join("venu").join("config.json");
+        write_config_atomically(&nested, "{}").unwrap();
+        assert_eq!(fs::read_to_string(&nested).unwrap(), "{}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn corrupt_config_is_preserved_and_backed_up_instead_of_clobbered() {
+        let base = scratch_config_dir("corrupt");
+        let path = base.join("venu").join("config.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let corrupt = "{ this is not valid json ";
+        fs::write(&path, corrupt).unwrap();
+
+        let reason = match read_existing_config(&path) {
+            Some(Err(reason)) => reason,
+            other => panic!("expected a parse error, got {other:?}"),
+        };
+        assert!(reason.contains("invalid JSON"), "reason: {reason}");
+
+        let recovered = recover_defaults_for(&path, &reason);
+        assert_eq!(recovered, AppConfig::default());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            corrupt,
+            "a corrupt config must never be overwritten"
+        );
+
+        let backups: Vec<PathBuf> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("config.json.corrupt.") && n.ends_with(".bak"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "expected exactly one recovery copy");
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), corrupt);
+
+        // A missing file simply reports "nothing to read".
+        assert!(read_existing_config(&base.join("missing.json")).is_none());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

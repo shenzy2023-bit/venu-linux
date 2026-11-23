@@ -8,7 +8,7 @@ Icon=venu
 Terminal=false
 Categories=Utility;
 StartupNotify=false
-X-KDE-Wayland-Interfaces=org_kde_kwin_blur_manager,zwlr_layer_shell_v1
+X-KDE-Wayland-Interfaces=ext_background_effect_v1,zwlr_layer_shell_v1
 Actions=Toggle;ClickThrough;Settings;
 
 [Desktop Action Toggle]

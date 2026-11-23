@@ -396,6 +396,16 @@ impl NotchState {
         self.expand.value > 0.5
     }
 
+    /// The collapse delay is running: the cursor has left an open panel and it
+    /// will close once the delay is up. The frame loop has to keep ticking, or
+    /// the hand-off to a closed panel would only happen on the next mouse move.
+    ///
+    /// A panel held open by a click, a pin or an edit is not waiting to
+    /// collapse, so it does not keep the loop awake.
+    pub fn collapse_pending(&self) -> bool {
+        self.left_at.is_some() && self.open_target && !self.sticky && !self.pinned && !self.editing
+    }
+
     /// The focus string to render: the live edit buffer while typing, the
     /// saved value otherwise.
     pub fn display_focus(&self, cfg: &AppConfig) -> String {

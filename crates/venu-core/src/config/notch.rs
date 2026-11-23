@@ -626,7 +626,7 @@ impl Default for NotchConfig {
 
 impl NotchConfig {
     /// Bump with each page that should appear once for existing users.
-    pub const DECK_REVISION: u32 = 1;
+    pub const DECK_REVISION: u32 = 2;
 
     /// Add pages introduced since this config was last saved. Returns whether
     /// anything changed.
@@ -637,6 +637,20 @@ impl NotchConfig {
         // Revision 1: the Shelf.
         if self.deck_revision < 1 && !self.slides.contains(&SlideKind::Shelf) {
             self.slides.push(SlideKind::Shelf);
+        }
+        // Revision 2: the AI Usage slide and its OpenCode provider.
+        if self.deck_revision < 2 {
+            if !self.slides.contains(&SlideKind::Usage) {
+                self.slides.push(SlideKind::Usage);
+            }
+            if !self
+                .usage
+                .providers
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case("opencodego") || p.eq_ignore_ascii_case("opencode"))
+            {
+                self.usage.providers.push("opencodego".to_string());
+            }
         }
         self.deck_revision = Self::DECK_REVISION;
         true

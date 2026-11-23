@@ -168,6 +168,13 @@ impl SettingsApp {
                     (Language::En, other) => other.label(),
                 }
             };
+            let modifier_tip = lang.pick(
+                "Not available on Wayland: the closed pill has no keyboard focus, so Ctrl, Alt \
+                 and Shift never arrive. Plain click, middle click and the side buttons work.",
+                "Wayland'de kullan\u{0131}lamaz: kapal\u{0131} kaps\u{00fc}l\u{00fc}n klavye \
+                 oda\u{011f}\u{0131} yoktur, bu y\u{00fc}zden Ctrl, Alt ve Shift gelmez. D\u{00fc}z \
+                 t\u{0131}klama, orta tu\u{015f} ve yan tu\u{015f}lar \u{00e7}al\u{0131}\u{015f}\u{0131}r.",
+            );
             Self::row_inline(
                 ui,
                 lang.pick("Click with", "T\u{0131}klama tu\u{015f}u"),
@@ -176,7 +183,19 @@ impl SettingsApp {
                         .selected_text(shown(trigger))
                         .show_ui(ui, |ui| {
                             for kind in MouseTrigger::ALL {
-                                if ui.selectable_label(trigger == kind, shown(kind)).clicked() {
+                                if kind.needs_modifiers() {
+                                    // Shown so a config carried over from
+                                    // Windows keeps its value visible, but it
+                                    // cannot select something that never fires.
+                                    ui.add_enabled(
+                                        false,
+                                        egui::SelectableLabel::new(trigger == kind, shown(kind)),
+                                    )
+                                    .on_disabled_hover_text(modifier_tip);
+                                } else if ui
+                                    .selectable_label(trigger == kind, shown(kind))
+                                    .clicked()
+                                {
                                     input.mouse_trigger = kind;
                                     *cx.changed = true;
                                 }
@@ -186,7 +205,17 @@ impl SettingsApp {
             );
             Self::note(
                 ui,
-                if trigger == MouseTrigger::Off {
+                if trigger.needs_modifiers() {
+                    lang.pick(
+                        "Ctrl, Alt and Shift clicks need the keys while the notch is closed, and \
+                         Wayland does not deliver them then, so a plain click still opens it here. \
+                         Pick Plain click, middle click or a side button instead.",
+                        "Ctrl, Alt ve Shift t\u{0131}klamalar\u{0131} \u{00e7}entik kapal\u{0131}yken bu \
+                         tu\u{015f}lara ihtiya\u{00e7} duyar ve Wayland onlar\u{0131} iletmez; bu y\u{00fc}zden \
+                         d\u{00fc}z t\u{0131}klama yine de a\u{00e7}ar. Yerine d\u{00fc}z t\u{0131}klama, \
+                         orta tu\u{015f} veya yan tu\u{015f} se\u{00e7}in.",
+                    )
+                } else if trigger == MouseTrigger::Off {
                     lang.pick(
                         "Any click on the pill opens it.",
                         "Kaps\u{00fc}le yap\u{0131}lan her t\u{0131}klama a\u{00e7}ar.",
@@ -205,37 +234,73 @@ impl SettingsApp {
     fn sec_closing(ui: &mut egui::Ui, cx: &mut PageCtx<'_>) {
         let lang = cx.cfg.language;
         Self::section_title(ui, lang.pick("CLOSE", "KAPATMA"));
+        let outside_label = lang.pick("Click outside", "D\u{0131}\u{015f}ar\u{0131} t\u{0131}kla");
+        // Wayland layer-shell surfaces are only ever told about input on their
+        // own surface, so a click on another application's window cannot be
+        // seen. The switch stays visible (and keeps its saved value for the
+        // Windows build) but cannot be turned on or relied on here.
+        let outside_tip = lang.pick(
+            "Not available on Wayland: a layer-shell overlay is never told about clicks on \
+             other applications' windows. Close with Esc or by leaving instead.",
+            "Wayland'de kullan\u{0131}lamaz: katman kabu\u{011f}\u{0131} kaplamas\u{0131}, di\u{011f}er \
+             uygulamalar\u{0131}n pencerelerine yap\u{0131}lan t\u{0131}klamalardan haberdar edilmez. \
+             Bunun yerine Esc ile veya imle\u{00e7} ayr\u{0131}l\u{0131}nca kapat\u{0131}n.",
+        );
         let input = &mut cx.cfg.notch.input;
-        Self::switches(
-            ui,
-            lang.pick("Close with", "Kapatma y\u{00f6}ntemi"),
-            &mut [
-                (
-                    lang.pick("Esc key", "Esc tu\u{015f}u"),
+        ui.label(
+            RichText::new(lang.pick("Close with", "Kapatma y\u{00f6}ntemi"))
+                .size(13.0)
+                .color(theme::text_primary()),
+        );
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(22.0, 10.0);
+            *cx.changed |= ui
+                .toggle(
                     &mut input.close_on_esc,
-                ),
-                (
-                    lang.pick("Click outside", "D\u{0131}\u{015f}ar\u{0131} t\u{0131}kla"),
-                    &mut input.close_on_outside_click,
-                ),
-                (
+                    lang.pick("Esc key", "Esc tu\u{015f}u"),
+                )
+                .changed();
+            *cx.changed |= ui
+                .toggle(
+                    &mut input.close_on_leave,
                     lang.pick(
                         "Cursor leaves",
                         "\u{0130}mle\u{00e7} ayr\u{0131}l\u{0131}nca",
                     ),
-                    &mut input.close_on_leave,
-                ),
-            ],
-            cx.changed,
+                )
+                .changed();
+            // Disabled, but still shows the saved value, and says why.
+            ui.add_enabled_ui(false, |ui| {
+                ui.toggle(&mut input.close_on_outside_click, outside_label)
+            })
+            .response
+            .on_disabled_hover_text(outside_tip);
+        });
+        ui.add_space(10.0);
+        Self::note(
+            ui,
+            lang.pick(
+                "Clicking outside cannot close the notch on Wayland, so Esc or leaving the notch \
+                 must stay on.",
+                "Wayland'de d\u{0131}\u{015f}ar\u{0131} t\u{0131}klama \u{00e7}enti\u{011f}i \
+                 kapatamaz; bu y\u{00fc}zden Esc veya imlecin ayr\u{0131}lmas\u{0131} a\u{00e7}\u{0131}k \
+                 kalmal\u{0131}d\u{0131}r.",
+            ),
         );
+        // Outside-click is the last resort Windows has; here it does nothing,
+        // so never leave it as the only switch that is on.
+        if !input.close_on_esc && !input.close_on_leave {
+            input.close_on_leave = true;
+            *cx.changed = true;
+        }
         input.clean();
         Self::note(
             ui,
             lang.pick(
-                "Any that are on close it. Esc is only taken while the notch is open, so it \
-                 reaches your other apps the rest of the time. At least one stays on, so the \
-                 notch can always be closed.",
-                "A\u{00e7}\u{0131}k olanlardan biriyle kapan\u{0131}r. Esc yaln\u{0131}zca \u{00e7}entik a\u{00e7}\u{0131}kken yakalan\u{0131}r. En az biri daima a\u{00e7}\u{0131}k kal\u{0131}r.",
+                "Esc is only taken while the notch is open, so it reaches your other apps the \
+                 rest of the time.",
+                "Esc yaln\u{0131}zca \u{00e7}entik a\u{00e7}\u{0131}kken yakalan\u{0131}r.",
             ),
         );
         if input.close_on_leave {

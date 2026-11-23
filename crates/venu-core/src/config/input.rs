@@ -95,6 +95,16 @@ impl MouseTrigger {
             MouseTrigger::ShiftClick => "Shift + click",
         }
     }
+
+    /// The trigger needs the modifier keys held while the interface is closed.
+    /// On Wayland a closed layer surface gets no keyboard focus, so those keys
+    /// never arrive and this can only be a click modifier, not a trigger.
+    pub fn needs_modifiers(self) -> bool {
+        matches!(
+            self,
+            MouseTrigger::CtrlClick | MouseTrigger::AltClick | MouseTrigger::ShiftClick
+        )
+    }
 }
 
 /// A global keyboard shortcut. `key` is a key name as egui spells it ("N",

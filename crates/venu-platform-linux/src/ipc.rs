@@ -28,6 +28,7 @@ pub enum ControlCommand {
     Toggle,
     ClickThrough,
     Settings,
+    RefreshUsage,
 }
 
 impl ControlCommand {
@@ -37,6 +38,7 @@ impl ControlCommand {
             "toggle" => Some(Self::Toggle),
             "click-through" => Some(Self::ClickThrough),
             "settings" => Some(Self::Settings),
+            "refresh-usage" => Some(Self::RefreshUsage),
             _ => None,
         }
     }
@@ -433,6 +435,19 @@ mod tests {
         assert!(matches!(err, ControlBindError::Io(_)), "got: {err:?}");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_refresh_usage_wire_command() {
+        assert_eq!(
+            ControlCommand::from_wire("refresh-usage"),
+            Some(ControlCommand::RefreshUsage)
+        );
+        assert_eq!(
+            ControlCommand::from_wire("  refresh-usage\n"),
+            Some(ControlCommand::RefreshUsage)
+        );
+        assert_eq!(ControlCommand::from_wire("refresh"), None);
     }
 
     #[test]

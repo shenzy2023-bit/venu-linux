@@ -5,6 +5,9 @@
 //! On non-KWin compositors or when the session bus is unavailable, it
 //! degrades gracefully and reports `false`.
 
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc, Arc, Mutex,
@@ -104,7 +107,14 @@ fn try_run_monitor(
 
     let pid = std::process::id();
     let plugin_name = format!("venu_fs_watch_{pid}");
-    let script_path = format!("/tmp/{plugin_name}.js");
+    let script_path = crate::runtime_dir::resolve_runtime_path(
+        std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
+        std::env::var_os("XDG_CACHE_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+        &format!("venu/{plugin_name}.js"),
+        crate::runtime_dir::current_uid(),
+    );
+    crate::runtime_dir::ensure_private_parent_dir(&script_path)?;
 
     let js = format!(
         "var watched = null;\n\
@@ -128,9 +138,16 @@ fn try_run_monitor(
          hookWindow(workspace.activeWindow);\n"
     );
 
-    if std::fs::write(&script_path, js).is_err() {
+    if write_private_script(&script_path, &js).is_err() {
         return Ok(());
     }
+
+    // From here on the file is removed on every exit path, including errors.
+    let mut cleanup = ScriptCleanup {
+        path: script_path.clone(),
+        plugin_name: plugin_name.clone(),
+        scripting: None,
+    };
 
     let scripting = zbus::blocking::Proxy::new(
         &conn,
@@ -138,6 +155,7 @@ fn try_run_monitor(
         "/Scripting",
         "org.kde.kwin.Scripting",
     )?;
+    cleanup.scripting = Some(scripting.clone());
 
     let _: bool = scripting.call("unloadScript", &(&plugin_name,))?;
     let script_id: i32 = scripting.call("loadScript", &(&script_path, &plugin_name))?;
@@ -166,7 +184,127 @@ fn try_run_monitor(
         }
     }
 
-    let _ = scripting.call::<_, _, bool>("unloadScript", &(&plugin_name,));
-    let _ = std::fs::remove_file(&script_path);
     Ok(())
+}
+
+/// Unloads the KWin script and deletes its file when the monitor stops, even
+/// when the setup above failed half-way through.
+struct ScriptCleanup<'a> {
+    path: PathBuf,
+    plugin_name: String,
+    scripting: Option<zbus::blocking::Proxy<'a>>,
+}
+
+impl Drop for ScriptCleanup<'_> {
+    fn drop(&mut self) {
+        if let Some(scripting) = &self.scripting {
+            let _ = scripting.call::<_, _, bool>("unloadScript", &(&self.plugin_name,));
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Writes `contents` to a fresh `0o600` regular file at `path`.
+///
+/// The parent must be a private `venu` directory. An existing symlink or a file
+/// owned by somebody else is refused instead of followed; an owned regular file
+/// is unlinked first and recreated with `O_CREAT | O_EXCL`, so a hostile
+/// pre-created path can never redirect the write.
+fn write_private_script(path: &Path, contents: &str) -> std::io::Result<()> {
+    crate::runtime_dir::ensure_private_parent_dir(path)?;
+
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to write {}: not a regular file", path.display()),
+            ));
+        }
+        if meta.uid() != crate::runtime_dir::current_uid() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to write {}: not owned by current user",
+                    path.display()
+                ),
+            ));
+        }
+        std::fs::remove_file(path)?;
+    }
+
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    if let Err(err) = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "venu-fs-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn private_script_is_written_0600_inside_a_0700_venu_dir() {
+        let base = scratch_dir("script");
+        let venu_dir = base.join("venu");
+        let path = venu_dir.join("venu_fs_watch_test.js");
+
+        write_private_script(&path, "var a = 1;").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "var a = 1;");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&venu_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // An owned regular file is replaced cleanly, never appended to.
+        write_private_script(&path, "var a = 2;").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "var a = 2;");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn private_script_refuses_to_follow_symlinks() {
+        let base = scratch_dir("symlink");
+        let venu_dir = base.join("venu");
+        std::fs::create_dir_all(&venu_dir).unwrap();
+        let victim = base.join("victim.js");
+        std::fs::write(&victim, "do not touch").unwrap();
+        let link = venu_dir.join("venu_fs_watch_test.js");
+        symlink(&victim, &link).unwrap();
+
+        let err = write_private_script(&link, "pwned").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "do not touch");
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
