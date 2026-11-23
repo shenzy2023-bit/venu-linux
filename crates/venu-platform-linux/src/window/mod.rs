@@ -52,6 +52,7 @@ use venu_core::notch::notify::{self, NotificationLevel, UsageSnapshot};
 use venu_core::notch::paint::{
     Motion, PaintArgs, PaintInputs, Painter, Scene, StatsView, ToggleStates,
 };
+use venu_core::notch::retract::{self, Fold};
 use venu_core::notch::scene::{self, TargetContext, HOVER_SLOP};
 use venu_core::notch::shelf;
 use venu_core::notch::state::NotchState;
@@ -65,7 +66,7 @@ use crate::audio::LinuxAudioControl;
 use crate::clipboard::{self, LinuxClipboard};
 use crate::edge_overlay::EdgeOverlayManager;
 use crate::flash::{flash_preview_signal_path, FlashSurface};
-use crate::fullscreen::FullscreenMonitor;
+use crate::fullscreen::{FullscreenMonitor, WindowReport};
 use crate::hotkeys::LinuxGlobalHotkeys;
 use crate::ipc::{ControlBindError, ControlCommand, ControlServer};
 use crate::media::LinuxMediaProvider;
@@ -160,6 +161,12 @@ fn gated_demand(locked: bool, demand: (bool, bool)) -> (bool, bool) {
 const SHADOW_SLACK: f32 = 48.0;
 /// Room around a pod, split segment or menu card for its own shadow.
 const SATELLITE_SLACK: f32 = 16.0;
+/// How far the folded tab's input region reaches past its visible edge. Enough
+/// to catch the cursor, small enough that a full-screen game keeps its clicks.
+const TAB_INPUT_SLOP: f32 = 3.0;
+/// How far the reveal halo reaches past the tab's own rect (`handle.height()/2
+/// + 8` radius in the painter, plus its soft edge).
+const BLOOM_REACH: f32 = 18.0;
 
 /// The freedesktop screen-lock interface, owned by kwin_wayland on Plasma 6:
 /// `org.freedesktop.ScreenSaver.ActiveChanged(bool)` on the session bus.
@@ -363,6 +370,8 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         pushed_demand: (false, false),
         session_lock,
         session_locked: false,
+        coverage: retract::Coverage::default(),
+        wake: Arc::clone(&ipc_wake),
         calendar_pods: CalendarPodCache::default(),
         stats_view: StatsView::default(),
         audio: LinuxAudioControl::new(),
@@ -396,6 +405,7 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         width: init_w,
         height: init_h,
         output_width: None,
+        surface_origin: (0, 0),
         scale: 1,
         start: Instant::now(),
         last_tick: Instant::now(),
@@ -528,8 +538,8 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
             .blocking_dispatch(&mut app)
             .map_err(|e| format!("Wayland dispatch failed: {e}"))?;
 
-        app.poll_fullscreen();
         app.poll_platform();
+        app.poll_fold();
 
         // A reloaded config can change which monitor or which side of it the
         // notch lives on. Handled here, where the queue handle is available.
@@ -626,6 +636,12 @@ pub struct LinuxAppLoop {
     pub(super) session_lock: SessionLock,
     /// Last lock state applied to the pollers, so a transition is handled once.
     pub(super) session_locked: bool,
+    /// Enter/release hysteresis for window coverage: a window has to stay near
+    /// before the notch folds and clearly leave before it unfolds.
+    pub(super) coverage: retract::Coverage,
+    /// Pokes the Wayland queue when the KWin watcher publishes a new window
+    /// set, so a window sliding under the notch folds it within a frame.
+    pub(super) wake: Arc<dyn Fn() + Send + Sync>,
     /// Cached "a meeting is on or starts soon" for pod visibility: refreshed by
     /// the slow poll, never by a frame.
     pub(super) calendar_pods: CalendarPodCache,
@@ -674,6 +690,13 @@ pub struct LinuxAppLoop {
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) output_width: Option<u32>,
+    /// Global logical origin of the layer surface, recomputed on every bind.
+    ///
+    /// Wayland does not report a surface's position, so this is derived from
+    /// the output's `logical_position` and the alignment in
+    /// `create_or_rebind_layer_surface`; the window-proximity test needs it to
+    /// turn the notch's surface-local shape into global coordinates.
+    pub(super) surface_origin: (i32, i32),
     pub(super) scale: i32,
     pub(super) start: Instant,
     pub(super) last_tick: Instant,
@@ -789,6 +812,22 @@ impl LinuxAppLoop {
         scene::current_shape(&self.cfg, &self.state, self.width as f32)
     }
 
+    /// The notch's visible rect in global logical compositor coordinates.
+    ///
+    /// `(left, top, right, bottom)`, shaped like the tuple
+    /// [`crate::fullscreen::WindowRect::overlaps`] compares against: the shape
+    /// is surface-local, so the surface's global origin is added here.
+    pub(super) fn notch_global_rect(&self) -> (f64, f64, f64, f64) {
+        let shape = self.current_shape();
+        let (origin_x, origin_y) = self.surface_origin;
+        (
+            f64::from(origin_x) + f64::from(shape.left),
+            f64::from(origin_y) + f64::from(shape.top),
+            f64::from(origin_x) + f64::from(shape.right),
+            f64::from(origin_y) + f64::from(shape.bottom),
+        )
+    }
+
     fn build_scene(&self, shape: &NotchShape) -> Scene {
         scene::build_scene(&self.cfg, &self.state, shape)
     }
@@ -821,24 +860,75 @@ impl LinuxAppLoop {
         }
     }
 
-    fn poll_fullscreen(&mut self) {
-        let is_fs = self
-            .fullscreen_monitor
-            .as_ref()
-            .is_some_and(FullscreenMonitor::is_fullscreen);
-        let should_suppress = is_fs && !self.cfg.notch.input.hover_in_fullscreen;
-        if should_suppress != self.suppressed_by_fullscreen {
-            self.suppressed_by_fullscreen = should_suppress;
-            if should_suppress {
-                self.state.close_now();
-                self.menu = None;
-            }
-            // Either way the surface's content is about to change wholesale:
-            // entering clears it, leaving redraws the notch from scratch.
-            self.force_full_damage = true;
-            self.last_damage_px = None;
+    /// Keep the fold decision current between frames.
+    ///
+    /// Every other source of change (windows moving, full-screen toggling)
+    /// arrives on a background thread, and a resting notch draws nothing, so
+    /// without this the fold would only start on the next unrelated repaint.
+    /// `hovered` is false here on purpose: this pass only decides whether a
+    /// frame is needed, and the frame re-decides with the real cursor.
+    fn poll_fold(&mut self) {
+        let decision = self.decide_fold(Instant::now(), false);
+        if self.coverage.is_settling() || decision.fold != self.state.fold {
             self.needs_redraw = true;
         }
+    }
+
+    /// Gather this frame's fold inputs.
+    ///
+    /// Full-screen state and window geometry come from the KWin watcher, the
+    /// coverage hysteresis absorbs windows being dragged around, and the rest
+    /// is already on this struct. Pure apart from `coverage` and the notify
+    /// store read, so the decision itself stays unit-tested in `venu-core`.
+    fn decide_fold(&mut self, now: Instant, on_target: bool) -> retract::Decision {
+        let (fullscreen, report) = match self.fullscreen_monitor.as_ref() {
+            Some(monitor) => (monitor.is_fullscreen(), monitor.windows()),
+            None => (false, WindowReport::default()),
+        };
+
+        // A script that cannot read frame geometry must not be read as "no
+        // window is near the notch": that would silently disable the feature.
+        let covered = if report.geometry_available {
+            let windows: Vec<(f64, f64, f64, f64)> = report
+                .windows
+                .iter()
+                .map(|w| (w.x, w.y, w.width, w.height))
+                .collect();
+            // `notch_global_rect` speaks (left, top, right, bottom) because
+            // that is what the geometry maths elsewhere wants; coverage works
+            // in (x, y, w, h).
+            let (left, top, right, bottom) = self.notch_global_rect();
+            self.coverage.sample(
+                now,
+                (left, top, right - left, bottom - top),
+                &windows,
+                &self.cfg.notch.retract,
+            )
+        } else {
+            self.coverage.reset();
+            false
+        };
+
+        let toast = notify::global_store().read().active_toast.is_some();
+        let engaged = self.state.pinned
+            || self.state.sticky
+            || self.state.editing
+            || self.state.badge_time > 0.0
+            || self.menu.as_ref().is_some_and(|menu| !menu.closing);
+
+        retract::decide(
+            &self.cfg.notch.retract,
+            retract::Signals {
+                fullscreen,
+                covered,
+                hovered: on_target,
+                engaged,
+                toast,
+                locked: self.session_locked,
+                expand: self.state.expand.value,
+                allow_hover_fullscreen: self.cfg.notch.input.hover_in_fullscreen,
+            },
+        )
     }
 
     fn poll_platform(&mut self) {
@@ -1360,6 +1450,9 @@ impl LinuxAppLoop {
             || self.state.toast_progress.velocity.abs() > 0.0
             || self.state.carousel.velocity.abs() > 0.0
             || self.state.peek.velocity.abs() > 0.0
+            || self.state.retract.velocity.abs() > 0.0
+            || self.state.wake.velocity.abs() > 0.0
+            || self.state.bloom > 0.0
             || self.state.hot_amount.velocity.abs() > 0.0
             || self.state.split[0].presence.velocity.abs() > 0.0
             || self.state.split[1].presence.velocity.abs() > 0.0
@@ -1433,7 +1526,11 @@ impl LinuxAppLoop {
         shelf::sync(&self.cfg.notch.shelf, shelf_in_deck, shelf_shown);
 
         let shape = self.current_shape();
-        let hit_shape = shape.inset(-HOVER_SLOP);
+        // Hit testing follows the *visual* silhouette: folded, only the tab is
+        // reachable, which is exactly what lets hover bring the notch back.
+        let hit_shape = retract::view(&self.cfg, &self.state, &shape)
+            .visual
+            .inset(-HOVER_SLOP);
         let scene = self.build_scene(&shape);
 
         let on_pill = self.cursor.is_some_and(|(x, y)| hit_shape.contains(x, y));
@@ -1450,11 +1547,15 @@ impl LinuxAppLoop {
             self.state.hover_blocked = false;
         }
 
+        let fold = self.decide_fold(now, on_target);
         let hover_ok = self.cfg.notch.input.open_with.hovers()
             && !menu_up
             && !self.state.hover_paused()
             && !self.state.hover_blocked
-            && !self.suppressed_by_fullscreen;
+            // Folded away, hover may only reveal the notch when the user
+            // allowed it over a full-screen app; otherwise the tab waits for a
+            // click. `Covered` always reveals.
+            && (!fold.fold.is_folded() || fold.hover_reveals);
 
         let collapse_delay = Duration::from_millis(self.cfg.notch.collapse_delay_ms as u64);
         let target_expand = step_hover(
@@ -1468,6 +1569,30 @@ impl LinuxAppLoop {
         );
 
         self.state.tick(&self.cfg, target_expand, dt);
+
+        // While the cursor is on the tab and hover is allowed to reveal, the
+        // fold releases as soon as the dwell has actually opened the panel:
+        // the tab swells first, then the silhouette blooms back as the panel
+        // grows. Releasing on mere hover would skip the wake and flicker.
+        let applied = if fold.fold.is_folded() && fold.hover_reveals && self.state.open_target {
+            Fold::None
+        } else {
+            fold.fold
+        };
+        self.state.set_fold(applied);
+        self.state
+            .retract_tick(&self.cfg, on_target && applied.is_folded(), dt);
+        let view = retract::view(&self.cfg, &self.state, &shape);
+
+        // Only the silent mode empties the surface once the fold has landed;
+        // otherwise the tab stays, and it stays clickable.
+        let hidden = fold.hidden && view.amount >= 0.995;
+        if hidden != self.suppressed_by_fullscreen {
+            self.suppressed_by_fullscreen = hidden;
+            self.force_full_damage = true;
+            self.last_damage_px = None;
+            self.needs_redraw = true;
+        }
 
         let resting = target_expand == 0.0
             && self.state.expand.value <= 0.02
@@ -1510,7 +1635,19 @@ impl LinuxAppLoop {
 
         let shape = self.current_shape();
         let scene = self.build_scene(&shape);
-        self.update_regions(qh, &shape, &scene);
+        // Folded, nothing but the tab exists to the input region or the blur:
+        // the pods and the menu are inside the squash, not on the desktop.
+        // The tab's own region is grown by a hair — a 6 px strip is otherwise
+        // a pixel hunt with a mouse — while staying far smaller than the old
+        // pill so full-screen content keeps its clicks.
+        let no_scene = Scene::default();
+        let folded = view.amount > 0.001;
+        let input_shape = if folded {
+            view.visual.inset(-TAB_INPUT_SLOP)
+        } else {
+            view.visual
+        };
+        self.update_regions(qh, &input_shape, if folded { &no_scene } else { &scene });
 
         let inputs = PaintInputs {
             media: if self.media_snapshot.has_session {
@@ -1608,8 +1745,19 @@ impl LinuxAppLoop {
             Rect::default()
         } else {
             let shape = self.current_shape();
-            let scene = self.build_scene(&shape);
-            frame_bounds(&shape, &scene, self.menu.as_ref().map(|menu| menu.rect))
+            let view = retract::view(&self.cfg, &self.state, &shape);
+            if view.amount > 0.001 {
+                // Mid-fold the frame is inside the squashed silhouette, and
+                // the only thing outside it is the reveal halo.
+                let halo = view.handle.height() * 0.5 + BLOOM_REACH;
+                union_bounds(
+                    frame_bounds(&view.visual, &Scene::default(), None),
+                    inflate_bounds(view.handle, halo),
+                )
+            } else {
+                let scene = self.build_scene(&shape);
+                frame_bounds(&shape, &scene, self.menu.as_ref().map(|menu| menu.rect))
+            }
         };
         let (damage, next_prev) = compute_frame_damage_px(
             bounds,

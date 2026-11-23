@@ -152,6 +152,14 @@ impl LinuxAppLoop {
     }
 
     pub(super) fn open_context_menu(&mut self, x: f32, y: f32) {
+        // Folded, the surface is a 6 px tab and the card would be swallowed by
+        // the same squash that swallows the panel. A right click there means
+        // "bring it back", so unfold and let the next click open the menu.
+        if self.state.fold.is_folded() {
+            self.state.open_sticky();
+            self.request_redraw();
+            return;
+        }
         let shelf_entry = self.shelf_entry_at(x, y);
         let open = self.state.is_open();
         let rows = menu_rows_for(MenuInputs {

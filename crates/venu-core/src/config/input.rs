@@ -167,8 +167,9 @@ pub struct InputConfig {
     /// How long the cursor has to rest on the pill before hover opens it.
     /// Moving across it on the way to something else never counts.
     pub hover_delay_ms: u32,
-    /// Let hover open the notch while a full-screen app, game or
-    /// presentation is in front. Off, it only opens by click or shortcut.
+    /// Let hover reveal the notch while it is folded away over a full-screen
+    /// app, game or presentation. Off, the folded notch stays out of sight and
+    /// only a click on its tab, a shortcut or the tray brings it back.
     pub hover_in_fullscreen: bool,
     /// `None` until the user picks one; see [`NotchConfig::scroll_pages`].
     pub scroll: Option<ScrollPages>,
@@ -196,7 +197,11 @@ impl Default for InputConfig {
         Self {
             open_with: OpenWith::Both,
             hover_delay_ms: 200,
-            hover_in_fullscreen: false,
+            // On by default: the notch folds into a tab on the screen edge
+            // instead of vanishing, and the tab has to answer the cursor or
+            // the only way back is a click. Users who want a silent screen
+            // still turn this off, which hides the tab completely.
+            hover_in_fullscreen: true,
             scroll: None,
             mouse_trigger: MouseTrigger::Off,
             close_on_esc: true,

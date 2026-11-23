@@ -22,6 +22,7 @@ All notable changes to the Linux port of Venu are documented in this file.
 - Calendar timezone offset comes from `localtime_r` instead of shelling out to `date`, so a missing `date`/PATH can no longer silently shift every event by hours.
 
 ### Added
+- Auto-retract: full-screen apps or a window within the configured distance now fold the notch into a small tab on the screen edge (144×8 px, accent seam) instead of yanking it off screen, animated unless motion is reduced. The whole frame is squashed towards the bezel by the new `Renderer2D::compose_squash`, the content fades out before the silhouette becomes a line, and hover (or a click, or the context menu) unfolds it. A notification opens the notch for the toast's duration. `input.hover_in_fullscreen` now defaults to on; configs that already store a value keep it, and `false` means the surface empties completely once folded. Live-verified: covered → tab, hover → open, pointer 26 px below the tab passes through, silent mode leaves no pixels, 0.283 % CPU idle while folded.
 - Shelf tile context menu: open, copy, show in folder, pin/unpin and clipboard clear, with the path resolved from the live snapshot.
 - Settings notification controls now go through the control socket (`notify-test`, `notify-clear`, `notify-status` with a 0600 status file), so "send a test" reaches the overlay and the D-Bus monitor shows a real status instead of a pretend toggle.
 - Global shortcuts: a "Bind…" button drives `org.freedesktop.portal.GlobalShortcuts.BindShortcuts` (interactive by design), Super/Meta keys are accepted through a Linux keysym model, and status rows report Active/InUse truthfully.
@@ -31,7 +32,7 @@ All notable changes to the Linux port of Venu are documented in this file.
 - Font tracking (letter spacing) and the ExtraBold weight are back: `TextStyle.tracking` is honoured by the renderer, `TRACK_LABEL` is used again on the uppercase captions, and 23 upstream ExtraBold headings render at 800.
 - Calendar pod visibility is cached and refreshed by the slow poll instead of sorting events on the paint thread; the session-lock watcher pauses stats/toggles/usage probes while the screen is locked.
 - Webhook settings show the token state (masked), a copy button and a working authenticated `curl` example; the server now starts even when notch notifications are off, so `/activity` and `/usage` keep working.
-- Golden coverage grew from 13 to 26 states: every slide, the split pill, satellite pods, a toast with glow, the Light/Frosted themes, the expanded clock, flash and edge marquee.
+- Golden coverage grew from 13 to 29 states: every slide, the split pill, satellite pods, a toast with glow, the Light/Frosted themes, the expanded clock, flash, edge marquee and three fold frames (tab, midpoint, reveal bloom).
 - `docs/port/live-qa.md`: the first live Plasma 6 Wayland session driven end-to-end by the agent (hover, wheel, right-click menu, notifications, toast click, pill transport, slide persistence).
 
 ## [v0.6.1-linux.1] - 2026-11-20

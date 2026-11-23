@@ -1,6 +1,7 @@
 //! Wayland layer-shell surface sizing, input/blur regions, and SCTK protocol handlers.
 
 use std::num::NonZeroU32;
+use std::sync::Arc;
 
 use smithay_client_toolkit::{
     compositor::CompositorHandler,
@@ -33,6 +34,7 @@ use venu_core::notch::theme;
 
 use crate::fullscreen::FullscreenMonitor;
 
+use super::helpers::{kde_motion_factor, surface_origin};
 use super::LinuxAppLoop;
 
 /// Minimum logical surface dimensions (wide enough for expanded panel + pods,
@@ -210,12 +212,52 @@ impl LinuxAppLoop {
         self.bound_output_name = target_name.clone();
         self.first_configure = true;
 
-        // Fullscreen has to be watched on the output the notch actually sits
-        // on, not the one it started on.
+        // Where the compositor will actually put this surface: the window
+        // proximity test compares KWin's global rectangles against it, and the
+        // origin is not reported by the protocol.
+        let output_pos = target.and_then(|o| o.position).unwrap_or((0, 0));
+        let output_size = target.and_then(|o| o.size).unwrap_or((
+            i32::try_from(self.width).unwrap_or(i32::MAX),
+            i32::try_from(self.height).unwrap_or(i32::MAX),
+        ));
+        self.surface_origin = surface_origin(
+            self.cfg.notch.align,
+            output_pos,
+            output_size,
+            (self.width, self.height),
+        );
+        // The proximity test reads this rect every frame; an inverted one would
+        // silently never match a window, so catch it while a rebind is cheap.
+        let (left, _, right, _) = self.notch_global_rect();
+        debug_assert!(
+            right >= left,
+            "global notch rect is inverted: {left}..{right}"
+        );
+
+        // A desktop that disables animations is worth exactly one line in the
+        // log: the fold will snap instead of moving, and that should not look
+        // like a bug. Read once per bind — never per frame.
+        let motion = kde_motion_factor();
+        self.state.motion_factor = motion;
+        if motion == 0.0 {
+            eprintln!("[venu-motion] the desktop disables animations; transitions will snap");
+        }
+
+        // Fullscreen and window geometry have to be watched on the output the
+        // notch actually sits on, not the one it started on. The watcher pokes
+        // this loop, so a window arriving under the notch folds it on the next
+        // frame instead of on the next idle wake-up.
         let monitor = target_name.unwrap_or_default();
         match self.fullscreen_monitor.as_mut() {
-            Some(handle) => handle.set_target_output(&monitor),
-            None => self.fullscreen_monitor = Some(FullscreenMonitor::start(monitor)),
+            Some(handle) => {
+                handle.set_target_output(&monitor);
+                handle.set_wake(Arc::clone(&self.wake));
+            }
+            None => {
+                let watcher = FullscreenMonitor::start(monitor);
+                watcher.set_wake(Arc::clone(&self.wake));
+                self.fullscreen_monitor = Some(watcher);
+            }
         }
 
         true

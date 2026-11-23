@@ -234,6 +234,16 @@ pub trait Renderer2D {
     fn pop_clip_path(&mut self);
     fn push_opacity(&mut self, alpha: f32);
     fn pop_opacity(&mut self);
+
+    /// Squash the finished frame towards `anchor` (logical px) by `scale`, with
+    /// `opacity`. Used by the fold animation; the default is a no-op.
+    ///
+    /// This is a *post*-composite: it runs once, after everything else has
+    /// been drawn, so the silhouette and its contents can never separate into
+    /// a stretched texture and a shape. Backends that cannot reach their
+    /// framebuffer at this stage simply fold instantly instead.
+    fn compose_squash(&mut self, _scale: (f32, f32), _anchor: Point, _opacity: f32) {}
+
     fn set_transform(&mut self, matrix: [f32; 6]);
     fn reset_transform(&mut self);
     fn measure_text(&mut self, text: &str, style: &TextStyle, max_width: f32) -> Size;

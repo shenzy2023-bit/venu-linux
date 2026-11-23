@@ -11,8 +11,8 @@ use super::{filedlg, theme, PageCtx, SettingsApp, ToggleExt};
 use crate::hotkeys::{self, BindOutcome};
 use std::sync::Mutex;
 use venu_core::config::{
-    AppConfig, ClipboardConfig, Hotkey, InputConfig, MouseTrigger, OpenWith, ScrollPages,
-    ShelfConfig, SlideKind,
+    AppConfig, ClipboardConfig, Hotkey, InputConfig, MouseTrigger, OpenWith, RetractConfig,
+    ScrollPages, ShelfConfig, SlideKind,
 };
 use venu_core::notch::keys::{self, HotkeyStatus};
 use venu_core::Language;
@@ -81,6 +81,8 @@ impl SettingsApp {
         ui.add_space(14.0);
 
         Self::sec_opening(ui, cx);
+        Self::divider(ui);
+        Self::sec_retract(ui, cx);
         Self::divider(ui);
         Self::sec_closing(ui, cx);
         Self::divider(ui);
@@ -181,8 +183,9 @@ impl SettingsApp {
                 .toggle(
                     &mut input.hover_in_fullscreen,
                     lang.pick(
-                        "Also open on hover over full-screen apps and games",
-                        "Tam ekran uygulamalar ve oyunlar \u{00fc}zerinde de a\u{00e7}",
+                        "Reveal on hover while folded over full-screen apps",
+                        "Tam ekran uygulamalarda katlanm\u{0131}\u{015f}ken \u{00fc}zerine \
+                         gelince a\u{00e7}",
                     ),
                 )
                 .changed();
@@ -264,6 +267,113 @@ impl SettingsApp {
                     )
                 },
             );
+        }
+    }
+
+    /// When the notch folds away, what counts as covering it, and the tab it
+    /// leaves on the screen edge. Wayland never reports the global cursor, so
+    /// the tab is the whole way back and its size is a real setting.
+    fn sec_retract(ui: &mut egui::Ui, cx: &mut PageCtx<'_>) {
+        let lang = cx.cfg.language;
+        Self::section_title(
+            ui,
+            lang.pick(
+                "AUTO-RETRACT",
+                "KEND\u{0130}N\u{0130} GER\u{0130} \u{00c7}EKME",
+            ),
+        );
+        let retract: &mut RetractConfig = &mut cx.cfg.notch.retract;
+        let mut edited = false;
+
+        edited |= ui
+            .toggle(
+                &mut retract.in_fullscreen,
+                lang.pick(
+                    "Retract for full-screen apps",
+                    "Tam ekran uygulamalarda geri \u{00e7}ekil",
+                ),
+            )
+            .changed();
+        ui.add_space(6.0);
+        edited |= ui
+            .toggle(
+                &mut retract.near_windows,
+                lang.pick(
+                    "Retract when a window comes near",
+                    "Pencere yakla\u{015f}\u{0131}nca geri \u{00e7}ekil",
+                ),
+            )
+            .changed();
+        ui.add_space(6.0);
+
+        // A distance means nothing while the near-window trigger is off, so the
+        // slider stays visible but inert instead of vanishing.
+        let near = retract.near_windows;
+        edited |= ui
+            .add_enabled_ui(near, |ui| {
+                Self::slider_line(
+                    ui,
+                    lang.pick("Distance", "Mesafe"),
+                    egui::Slider::new(&mut retract.margin_px, 0..=RetractConfig::MAX_MARGIN_PX)
+                        .suffix(" px"),
+                )
+            })
+            .inner;
+        ui.add_space(6.0);
+
+        edited |= ui
+            .toggle(
+                &mut retract.peek_on_toast,
+                lang.pick(
+                    "Show notifications while retracted",
+                    "Geri \u{00e7}ekilmi\u{015f}ken bildirimleri g\u{00f6}ster",
+                ),
+            )
+            .changed();
+        ui.add_space(6.0);
+        edited |= ui
+            .toggle(&mut retract.animate, lang.pick("Animate", "Animasyonlu"))
+            .changed();
+        ui.add_space(6.0);
+        edited |= ui
+            .toggle(
+                &mut retract.follow_system_motion,
+                lang.pick(
+                    "Follow the desktop's reduce-motion setting",
+                    "Masa\u{00fc}st\u{00fc}n\u{00fc}n hareket azaltma ayar\u{0131}na uy",
+                ),
+            )
+            .changed();
+        ui.add_space(10.0);
+
+        edited |= Self::slider_line(
+            ui,
+            lang.pick("Tab width", "Sekme geni\u{015f}li\u{011f}i"),
+            egui::Slider::new(
+                &mut retract.handle_width,
+                RetractConfig::MIN_HANDLE_WIDTH..=RetractConfig::MAX_HANDLE_WIDTH,
+            )
+            .suffix(" px"),
+        );
+        ui.add_space(6.0);
+        edited |= Self::slider_line(
+            ui,
+            lang.pick("Tab height", "Sekme y\u{00fc}ksekli\u{011f}i"),
+            egui::Slider::new(
+                &mut retract.handle_height,
+                RetractConfig::MIN_HANDLE_HEIGHT..=RetractConfig::MAX_HANDLE_HEIGHT,
+            )
+            .suffix(" px"),
+        );
+        ui.add_space(10.0);
+
+        Self::note(ui, retract_note(lang));
+
+        *cx.changed |= edited;
+        if edited {
+            // A config edited by hand can hold values the fold maths cannot
+            // draw with, and the sliders above are only one way in.
+            cx.cfg.notch.retract.clean();
         }
     }
 
@@ -1241,6 +1351,23 @@ impl SettingsApp {
     }
 }
 
+/// What a retracted notch is, in one line. Kept out of the egui code so the
+/// EN/TR pair can be checked without a UI context.
+fn retract_note(lang: Language) -> &'static str {
+    match lang {
+        Language::En => {
+            "Retracted, Venu waits as a small tab on the screen edge. Hover it (or click it) \
+             to bring the notch back; a notification opens it for as long as the toast lasts."
+        }
+        Language::Tr => {
+            "Geri \u{00e7}ekildi\u{011f}inde Venu ekran kenar\u{0131}nda k\u{00fc}\u{00e7}\u{00fc}k \
+             bir sekme olarak bekler. Geri getirmek i\u{00e7}in \u{00fc}zerine gel veya \
+             t\u{0131}kla; bildirim geldi\u{011f}inde bildirim s\u{00fc}resince \
+             a\u{00e7}\u{0131}l\u{0131}r."
+        }
+    }
+}
+
 /// The user's Screenshots folder, if it exists.
 fn screenshots_folder() -> Option<String> {
     let pictures = std::env::var_os("XDG_PICTURES_DIR")
@@ -1271,4 +1398,20 @@ fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
         mix(a.b(), b.b()),
         mix(a.a(), b.a()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The retraction note is the only place the tab is explained, so both
+    /// languages need real text and a translation must not be a copy.
+    #[test]
+    fn the_retract_note_exists_in_both_languages() {
+        let en = retract_note(Language::En);
+        let tr = retract_note(Language::Tr);
+        assert!(!en.trim().is_empty());
+        assert!(!tr.trim().is_empty());
+        assert_ne!(en, tr);
+    }
 }

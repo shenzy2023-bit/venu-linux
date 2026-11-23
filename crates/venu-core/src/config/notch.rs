@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BatteryAlertConfig, BorderEffectConfig, CalendarConfig, ClipboardConfig, InputConfig,
-    MediaConfig, NotificationConfig, ScrollPages, ShelfConfig, TimerConfig, UsageConfig,
+    MediaConfig, NotificationConfig, RetractConfig, ScrollPages, ShelfConfig, TimerConfig,
+    UsageConfig,
 };
 
 // ---------------------------------------------------------------------------
@@ -568,6 +569,10 @@ pub struct NotchConfig {
     /// Multi-provider AI usage polling configuration.
     #[serde(default)]
     pub usage: UsageConfig,
+    /// When the notch folds itself into a small tab on the screen edge, and
+    /// how big that tab is.
+    #[serde(default)]
+    pub retract: RetractConfig,
     /// Which one-time deck upgrades have run, so a page added in a release
     /// shows up for existing users once and stays removed if they remove it.
     #[serde(default)]
@@ -618,6 +623,7 @@ impl Default for NotchConfig {
             shelf: ShelfConfig::default(),
             clipboard: ClipboardConfig::default(),
             usage: UsageConfig::default(),
+            retract: RetractConfig::default(),
             deck_revision: NotchConfig::DECK_REVISION,
             slide_order: Vec::new(),
         }
@@ -780,6 +786,7 @@ impl NotchConfig {
     /// Clamps configurable notch sub-structures to valid bounds.
     pub fn clamp(&mut self) {
         self.usage.clamp();
+        self.retract.clean();
     }
 
     /// Make Stats the resting face without disturbing the carousel position.

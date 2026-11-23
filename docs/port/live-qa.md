@@ -74,3 +74,29 @@ The usage poller runs `codexbar` on its interval, which dominates the average.
 | R6 | Typography | Captions tracked, headings ExtraBold | Goldens encode the new metrics; live pill clock uses the 800 face | **PASS (golden-verified)** |
 
 Unavailable in this round: hotkey "Bind…" (portal consent dialog needs a human), session lock/unlock (needs the password), HiDPI/multi-monitor (single scale-1 output), and a Windows reference render.
+
+## Round 4 — 2026-11-23 (auto-retract tab)
+
+Driven with the virtual pointer/keyboard harness (`uinput_inject`) plus one-shot KWin scripts for window
+state; service was the release build of `da70269`+this feature, `hover_in_fullscreen = true`,
+`near_windows = true`, margin 16 px, tab 144×8 px.
+
+| # | Scenario | Expected | Observed | Verdict |
+|---|---|---|---|---|
+| A1 | A maximised editor covers the notch region | Fold to the tab | `fold=Covered amount=1.00`; the tab renders as a dark strip with an accent seam and a soft bloom | **PASS** |
+| A2 | Hover the 8 px tab | Unfold and open | `fold=None amount=0.00 expand=1.00`; the panel is fully open over the window | **PASS** |
+| A3 | Leave with the cursor | Close, then fold | Collapse after `collapse_delay_ms`, then `amount→1.00` | **PASS** |
+| A4 | Cursor 26 px below the tab (inside the old pill) | Nothing: the tab is the whole input region | Top-strip pixels identical to the folded frame (`AE 0`), no hover | **PASS** |
+| A5 | Right-click the folded tab | Reveal (not a menu squashed into the tab) | `amount=0.00 expand=1.00 menu=false` | **PASS** |
+| A6 | Full-screen image (KWin script set `fullScreen`) | `Fold::Fullscreen`, reveal on hover | `fold=Fullscreen fs=true`, hover → `expand=1.00`, leave → folded again | **PASS** |
+| A7 | Notification while folded | Open for the toast, then fold | Toast drawn at full size with the media pod; back to `amount=1.00` when it expired | **PASS** |
+| A8 | `venu --toggle` over the control socket while folded | Opens | `expand=1.00` while `covered=true` | **PASS** |
+| A9 | Silent mode (`hover_in_fullscreen=false`, full screen) | Fold, then empty the surface entirely | `hidden=true`, tab gone, no frames while idle | **PASS** |
+| A10 | All windows minimised | Unfold back to the resting pill | `amount=0.00`, split pill drawn normally | **PASS** |
+| A11 | Idle 60 s while folded | Low CPU | `0.283 %` CPU, `89.7 MB` RSS, 43 threads | **PASS** |
+| A12 | Settings → Kontroller | EN/TR section with working controls | `KENDİNİ GERİ ÇEKME` with both triggers, distance 16 px, peek, animate, reduce-motion, tab 144×8 sliders and the explanatory note | **PASS** |
+
+Notes: the animation itself is verified deterministically (three goldens at fold 0.15/0.5/1.0 plus the
+renderer's half-squash test); frame-by-frame capture needs a screen recorder, which this session does not
+have. A red "Music" strip seen at the top of the screen during testing was **not** Venu: it stayed on
+screen with `venu.service` stopped.

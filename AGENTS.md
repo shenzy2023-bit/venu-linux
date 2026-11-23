@@ -32,7 +32,7 @@ target/release/venu --smoke-secs 5     # headless-ish smoke run, exits by itself
 ./packaging/linux/install.sh --dry-run # then without flag; --enable-service for systemd
 ```
 
-Expected baseline: all **385 tests** pass (`core 167`, `linux 173`, `golden 26`, `renderer 7`, `e2e 6`, `CLI 6`; with `--no-default-features`: `linux 105`).
+Expected baseline: all **417 tests** pass (`core 186`, `linux 183`, `golden 29`, `renderer 7`, `e2e 6`, `CLI 6`; with `--no-default-features`: `linux 105`).
 Root `Cargo.toml` enables `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`).
 
 CLI: `venu`, `--settings`, `--toggle`, `--click-through`, `--output <name>`,
@@ -66,4 +66,10 @@ CLI: `venu`, `--settings`, `--toggle`, `--click-through`, `--output <name>`,
 - `MouseTrigger`: `CtrlClick`/`AltClick`/`ShiftClick` while the notch is closed are constrained on Wayland because closed surfaces use `KeyboardInteractivity::None` and do not receive `wl_keyboard.modifiers`; `MiddleClick`, `BackButton`, and `ForwardButton` arrive over `wl_pointer`.
 - `golden_renders` compares rendered PNGs pixel-for-pixel using `PaintInputs.clock_override` and fixed notification timestamps; test runs do NOT overwrite `docs/port/spikes/golden/*.png` unless `UPDATE_GOLDEN=1` is set.
 - Packaging uses `packaging/linux/venu.spec` + `packaging/linux/venu.png` and does not depend on `venu-src/` (`git archive` + `rpmspec -P packaging/linux/venu.spec`).
+- Auto-retract: a covering or nearby window (KWin `frameGeometry` report) or a full-screen app folds the
+  notch into a tab (`notch/retract.rs`), composited by `Renderer2D::compose_squash`; `poll_fold` runs on every
+  dispatch so a resting notch still notices a window arriving. The KWin script must keep filtering Venu's own
+  layer surface by `resourceClass` — KWin lists it as a normal window, and without the filter the notch folds
+  for itself forever. `input.hover_in_fullscreen` now defaults to on (hover reveals the folded tab); off means
+  "silent screen": the surface empties completely.
 - Local `graphify` extraction outputs live in `graphify-out/` (gitignored).

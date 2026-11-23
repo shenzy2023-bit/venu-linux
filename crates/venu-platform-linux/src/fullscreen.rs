@@ -22,6 +22,14 @@ use zbus::{blocking::connection, interface};
 /// not expose its output (`window.output` is missing on older Plasma versions).
 const ANY_OUTPUT: &str = "*";
 
+/// Minimum gap between Wayland-loop wake-ups caused by KWin reports.
+const WAKE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Pokes the Wayland event queue so the frame loop runs right after a report.
+type WakeFn = Arc<dyn Fn() + Send + Sync>;
+/// Filled once the window loop exists; the monitor may start before that.
+type WakeSlot = Arc<Mutex<Option<WakeFn>>>;
+
 /// How long the KWin script may stay silent after `run` before the watcher is
 /// reported as unavailable — a script that fails to execute still lets
 /// `loadScript`/`run` succeed, so the first report is the only real proof.
@@ -107,14 +115,130 @@ impl Status {
     }
 }
 
+/// A window's frame in the compositor's global logical coordinates.
+///
+/// KWin and the notch's surface origin both talk logical pixels, so fractional
+/// scaling never enters the comparison: no scale factor is applied here.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl WindowRect {
+    /// True when this rect, grown by `margin`, overlaps `(left, top, right, bottom)`.
+    pub fn overlaps(&self, notch: (f64, f64, f64, f64), margin: f64) -> bool {
+        // A negative margin would invert the growth and answer the opposite
+        // question; a non-finite one would make every comparison false. Treat
+        // both as "no margin" rather than papering over a caller bug with a
+        // silent always-on or always-off result.
+        let margin = if margin.is_finite() {
+            margin.max(0.0)
+        } else {
+            0.0
+        };
+        let left = self.x - margin;
+        let top = self.y - margin;
+        let right = self.x + self.width + margin;
+        let bottom = self.y + self.height + margin;
+        // Strict comparisons: a window that merely touches the notch's edge is
+        // beside it, not over it.
+        left < notch.2 && right > notch.0 && top < notch.3 && bottom > notch.1
+    }
+}
+
+/// The window set KWin last published, plus whether it could measure windows.
+///
+/// `geometry_available = false` means the script could not read
+/// `frameGeometry`/`clientGeometry` on this Plasma version: callers must then
+/// fall back to plain fullscreen detection instead of believing the (empty)
+/// list as "nothing is near the notch".
+#[derive(Debug, Clone, Default)]
+pub struct WindowReport {
+    pub geometry_available: bool,
+    pub windows: Vec<WindowRect>,
+}
+
+/// Parses the line-based payload produced by the KWin script.
+///
+/// Deliberately total: a script version mismatch has to degrade to "fewer
+/// windows", never to a panic or a wrong rectangle, so malformed lines are
+/// dropped and unknown lines are ignored. A missing `END` is tolerated for the
+/// same reason — the receiver keeps the last complete report it can parse.
+pub fn parse_window_report(payload: &str) -> WindowReport {
+    let mut report = WindowReport {
+        // Optimistic: scripts from before window geometry existed send neither
+        // `GEO` nor `WIN`, and must not be read as "geometry is broken".
+        geometry_available: true,
+        windows: Vec::new(),
+    };
+    for line in payload.lines() {
+        let mut fields = line.split('\t');
+        match fields.next() {
+            Some("GEO") => {
+                // Anything but an explicit `ok` is a degradation, so a future
+                // script can report its own reason without a Rust change.
+                if fields.next() != Some("ok") {
+                    report.geometry_available = false;
+                }
+            }
+            Some("WIN") => {
+                // WIN, output, x, y, w, h — six fields. The output is accepted
+                // and discarded: the rectangle is already global, and dropping
+                // a window that sits on another output but overlaps this one
+                // would be the wrong call, not a safe one.
+                let parsed = fields.next().and_then(|_output| {
+                    let mut nums = [0.0f64; 4];
+                    for slot in nums.iter_mut() {
+                        *slot = fields.next()?.trim().parse::<f64>().ok()?;
+                    }
+                    Some(nums)
+                });
+                let Some([x, y, width, height]) = parsed else {
+                    continue;
+                };
+                let sane = [x, y, width, height].iter().all(|value| value.is_finite())
+                    && width >= 0.0
+                    && height >= 0.0;
+                if sane {
+                    report.windows.push(WindowRect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    report
+}
+
+/// One message from the KWin probe.
+///
+/// Both interface members share a channel so the receiver sees the script's
+/// state in the order it was published: a fullscreen report and a window report
+/// from the same `report()` call can never arrive out of order.
+enum ProbeMsg {
+    Fullscreen(bool, String),
+    Windows(String),
+}
+
 struct ProbeReceiver {
-    tx: mpsc::Sender<(bool, String)>,
+    tx: mpsc::Sender<ProbeMsg>,
 }
 
 #[interface(name = "org.venu.FsProbe")]
 impl ProbeReceiver {
     fn report(&self, fullscreen: bool, outputs: String) {
-        let _ = self.tx.send((fullscreen, outputs));
+        let _ = self.tx.send(ProbeMsg::Fullscreen(fullscreen, outputs));
+    }
+
+    fn report_windows(&self, payload: String) {
+        let _ = self.tx.send(ProbeMsg::Windows(payload));
     }
 }
 
@@ -124,6 +248,11 @@ pub struct FullscreenMonitor {
     target_output: Arc<Mutex<String>>,
     stop: Arc<AtomicBool>,
     status: Arc<Status>,
+    windows: Arc<Mutex<WindowReport>>,
+    /// Poked whenever KWin publishes a new window set. The Wayland loop is
+    /// otherwise woken about once a second, which would make the notch fold a
+    /// whole second after a window slid under it.
+    wake: WakeSlot,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -134,16 +263,22 @@ impl FullscreenMonitor {
         let target_output = Arc::new(Mutex::new(target_output));
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Status::default());
+        let windows = Arc::new(Mutex::new(WindowReport::default()));
+        let wake = Arc::new(Mutex::new(None));
 
         let active_bg = Arc::clone(&active);
         let target_bg = Arc::clone(&target_output);
         let stop_bg = Arc::clone(&stop);
         let status_bg = Arc::clone(&status);
+        let windows_bg = Arc::clone(&windows);
+        let wake_bg = Arc::clone(&wake);
 
         let handle = thread::Builder::new()
             .name("venu-kwin-fs".to_string())
             .spawn(move || {
-                run_monitor(active_bg, target_bg, stop_bg, status_bg);
+                run_monitor(
+                    active_bg, target_bg, stop_bg, status_bg, windows_bg, wake_bg,
+                );
             })
             .ok();
 
@@ -152,13 +287,37 @@ impl FullscreenMonitor {
             target_output,
             stop,
             status,
+            windows,
+            wake,
             handle,
+        }
+    }
+
+    /// Wake the Wayland loop when a new window set arrives.
+    pub fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut slot) = self.wake.lock() {
+            *slot = Some(wake);
         }
     }
 
     /// Returns `true` if a fullscreen window is on the target output.
     pub fn is_fullscreen(&self) -> bool {
         self.active.load(Ordering::Relaxed)
+    }
+
+    /// Latest window report; empty when the watcher is unavailable.
+    ///
+    /// The empty report matters: a monitor that never ran must not look like a
+    /// desktop with no windows near the notch, or the notch would retract for
+    /// windows it cannot even see.
+    pub fn windows(&self) -> WindowReport {
+        if !self.status.available() {
+            return WindowReport::default();
+        }
+        self.windows
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
     }
 
     /// Update the target output name (empty string matches any output).
@@ -220,8 +379,17 @@ fn run_monitor(
     target_output: Arc<Mutex<String>>,
     stop: Arc<AtomicBool>,
     status: Arc<Status>,
+    windows: Arc<Mutex<WindowReport>>,
+    wake: WakeSlot,
 ) {
-    match try_run_monitor(active, target_output, stop, Arc::clone(&status)) {
+    match try_run_monitor(
+        active,
+        target_output,
+        stop,
+        Arc::clone(&status),
+        windows,
+        wake,
+    ) {
         Ok(()) => {
             // A setup or watchdog failure already stored a precise reason; only
             // a plain shutdown needs the generic one.
@@ -238,6 +406,8 @@ fn try_run_monitor(
     target_output: Arc<Mutex<String>>,
     stop: Arc<AtomicBool>,
     status: Arc<Status>,
+    windows: Arc<Mutex<WindowReport>>,
+    wake: WakeSlot,
 ) -> zbus::Result<()> {
     let (tx, rx) = mpsc::channel();
     let conn = connection::Builder::session()?
@@ -296,13 +466,37 @@ fn try_run_monitor(
     let mut last_state: Option<(bool, String)> = None;
     let mut reported = false;
     let started = Instant::now();
+    // Dragging a window emits a geometry change per frame; one wake per frame
+    // is plenty for the fold, and two D-Bus calls plus two queue pokes per
+    // millisecond would only make the drag jittery.
+    let mut last_wake = Instant::now() - WAKE_INTERVAL;
     while !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(250)) {
-            Ok((fs, outputs)) => {
+            Ok(ProbeMsg::Fullscreen(fs, outputs)) => {
                 reported = true;
                 last_state = Some((fs, outputs));
                 if !status.available() {
                     status.mark_available();
+                }
+            }
+            Ok(ProbeMsg::Windows(payload)) => {
+                // Any message proves the script is alive, exactly like a
+                // fullscreen report does; this one carries the window set.
+                reported = true;
+                let parsed = parse_window_report(&payload);
+                if let Ok(mut guard) = windows.lock() {
+                    *guard = parsed;
+                }
+                if !status.available() {
+                    status.mark_available();
+                }
+                if last_wake.elapsed() >= WAKE_INTERVAL {
+                    last_wake = Instant::now();
+                    if let Ok(slot) = wake.lock() {
+                        if let Some(wake) = slot.as_ref() {
+                            wake();
+                        }
+                    }
                 }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -323,13 +517,16 @@ fn try_run_monitor(
     Ok(())
 }
 
-/// Builds the KWin script that publishes fullscreen state to our D-Bus probe.
+/// Builds the KWin script that publishes fullscreen state and window frames to
+/// our D-Bus probe.
 ///
 /// Every window in `workspace.windowList()` is tracked, not just
 /// `workspace.activeWindow`: a fullscreen app on the notch's monitor keeps
 /// running unfocused next to a focused window on another monitor, and watching
 /// only the active window missed it. `windowAdded` hooks late windows so their
-/// `fullScreenChanged`/`minimizedChanged` signals keep the state fresh.
+/// `fullScreenChanged`/`minimizedChanged` signals keep the state fresh, and the
+/// frame-geometry signals keep the proximity report fresh while a window is
+/// dragged or resized.
 fn build_watch_script(unique: &str) -> String {
     const TEMPLATE: &str = r#"
 var UID = "@UID@";
@@ -360,16 +557,72 @@ function collectFullscreen() {
     return { fullscreen: fullscreen, outputs: outputs };
 }
 
+// Venu's own layer surface is a plain window to KWin (app id "venu-notch",
+// resourceClass "venu" on Plasma 6), and it by definition sits on the notch:
+// reporting it would make the notch retract for itself, permanently.
+function isVenuWindow(w) {
+    var names = [];
+    try { names = [w.resourceClass, w.resourceName, w.desktopFileName]; } catch (e) { return false; }
+    for (var i = 0; i < names.length; i++) {
+        var n = String(names[i] ? names[i] : "");
+        if (n === "venu" || n === "venu-notch") return true;
+    }
+    return false;
+}
+
+// One line per normal window, in the compositor's global logical coordinates
+// (the same space as the notch's computed surface origin), so the Rust side
+// only has to compare rectangles. Docks, panels and the desktop are not what
+// the user means by "a window came near the notch".
+function collectWindowsPayload() {
+    var windows = workspace.windowList();
+    var lines = [];
+    var geometryOk = true;
+    for (var i = 0; i < windows.length; i++) {
+        var w = windows[i];
+        if (!w) continue;
+        if (w.deleted) continue;
+        if (w.minimized) continue;
+        if (w.dock) continue;
+        if (w.desktopWindow) continue;
+        if (w.normalWindow === false) continue;
+        if (isVenuWindow(w)) continue;
+        var g = null;
+        try { g = w.frameGeometry; } catch (e) { g = null; }
+        if (!g) {
+            try { g = w.clientGeometry; } catch (e) { g = null; }
+        }
+        if (!g) {
+            // This Plasma does not expose geometry: say so once and let the
+            // Rust side fall back to fullscreen-only instead of believing an
+            // empty list means "nothing is close".
+            geometryOk = false;
+            continue;
+        }
+        lines.push("WIN\t" + outputName(w) + "\t" + Math.round(g.x) + "\t" +
+                   Math.round(g.y) + "\t" + Math.round(g.width) + "\t" +
+                   Math.round(g.height));
+    }
+    var body = lines.join("\n");
+    return "GEO\t" + (geometryOk ? "ok" : "unavailable") + "\n" + body +
+           (body ? "\n" : "") + "END\n";
+}
+
 function report() {
     var state = collectFullscreen();
     callDBus(UID, PROBE_PATH, PROBE_IFACE, "Report",
              state.fullscreen, state.outputs.join("\n"));
+    callDBus(UID, PROBE_PATH, PROBE_IFACE, "ReportWindows", collectWindowsPayload());
 }
 
 function hookWindow(w) {
     if (!w) return;
     try { w.fullScreenChanged.connect(report); } catch (e) {}
     try { w.minimizedChanged.connect(report); } catch (e) {}
+    // Dragging or resizing a window moves it in and out of the notch's
+    // neighbourhood; these signals carry arguments, so adapt them to report().
+    try { w.frameGeometryChanged.connect(function () { report(); }); } catch (e) {}
+    try { w.outputChanged.connect(function () { report(); }); } catch (e) {}
 }
 
 function hookAllWindows() {
@@ -531,6 +784,185 @@ mod tests {
         assert!(!js.contains("workspace.activeWindow)"), "{js}");
         assert!(js.contains("\":1.42\""), "bus name is injected: {js}");
         assert!(!js.contains("@UID@"), "placeholder must be replaced: {js}");
+    }
+
+    // The dock/panel filtering happens in the script, because only KWin knows
+    // what a dock is; the parser then sees normal windows only. This test
+    // covers both halves of that contract.
+    #[test]
+    fn the_window_report_lists_normal_windows_and_skips_docks() {
+        let js = build_watch_script(":1.7");
+        for needle in [
+            "w.dock",
+            "w.desktopWindow",
+            "w.deleted",
+            "w.normalWindow === false",
+            // Verified live on Plasma 6: KWin lists Venu's own layer surface
+            // (resourceClass "venu") as a normal window at the notch's exact
+            // rect, so a report without this filter would retract the notch for
+            // itself.
+            "isVenuWindow(w)",
+            "\"venu-notch\"",
+        ] {
+            assert!(
+                js.contains(needle),
+                "the script must skip {needle} before reporting: {js}"
+            );
+        }
+
+        let payload = "GEO\tok\n\
+                       WIN\tHDMI-A-1\t100\t50\t800\t600\n\
+                       WIN\t*\t-20\t0\t40\t30\n\
+                       END\n";
+        let report = parse_window_report(payload);
+        assert!(report.geometry_available);
+        assert_eq!(
+            report.windows,
+            vec![
+                WindowRect {
+                    x: 100.0,
+                    y: 50.0,
+                    width: 800.0,
+                    height: 600.0,
+                },
+                WindowRect {
+                    x: -20.0,
+                    y: 0.0,
+                    width: 40.0,
+                    height: 30.0,
+                },
+            ],
+            "one rect per WIN line, in payload order"
+        );
+    }
+
+    #[test]
+    fn a_malformed_window_line_is_dropped_not_fatal() {
+        let payload = "GEO\tok\n\
+                       WIN\tHDMI-A-1\n\
+                       WIN\t*\tabc\t0\t10\t10\n\
+                       WIN\t*\t1\t2\t-5\t10\n\
+                       WIN\t*\t1\t2\t10\tinf\n\
+                       WIN\t*\t1\t2\t10\tNaN\n\
+                       this line is not part of the protocol\n\
+                       \n\
+                       WIN\t*\t5\t6\t7\t8\t9\n\
+                       END\n";
+        let report = parse_window_report(payload);
+
+        // The extra trailing field is tolerated: the first four numbers are the
+        // rectangle, and the script is free to add columns later.
+        assert_eq!(
+            report.windows,
+            vec![WindowRect {
+                x: 5.0,
+                y: 6.0,
+                width: 7.0,
+                height: 8.0,
+            }],
+            "only the well-formed, finite, positive-size rect survives"
+        );
+    }
+
+    #[test]
+    fn missing_geometry_is_reported_as_unavailable() {
+        let report = parse_window_report("GEO\tunavailable\nWIN\t*\t0\t0\t10\t10\nEND\n");
+        assert!(
+            !report.geometry_available,
+            "a script without geometry must be distinguishable from an empty desktop"
+        );
+
+        // A script from before window reports existed sends nothing at all; it
+        // must not be read as "geometry is broken".
+        let empty = parse_window_report("");
+        assert!(empty.geometry_available);
+        assert!(empty.windows.is_empty());
+
+        // The default for an unavailable monitor is the empty report.
+        assert!(!WindowReport::default().geometry_available);
+    }
+
+    #[test]
+    fn a_window_rect_overlaps_the_notch_only_inside_the_margin() {
+        let notch = (100.0, 0.0, 200.0, 40.0);
+
+        let inside = WindowRect {
+            x: 150.0,
+            y: 10.0,
+            width: 20.0,
+            height: 20.0,
+        };
+        assert!(
+            inside.overlaps(notch, 0.0),
+            "a window on the notch covers it"
+        );
+
+        let below = WindowRect {
+            x: 120.0,
+            y: 60.0,
+            width: 40.0,
+            height: 40.0,
+        };
+        assert!(!below.overlaps(notch, 0.0));
+        assert!(
+            !below.overlaps(notch, 16.0),
+            "60 px below a 40 px-tall notch is beyond a 16 px margin"
+        );
+        assert!(
+            below.overlaps(notch, 32.0),
+            "the same window is inside a 32 px margin, so hysteresis can work"
+        );
+
+        let touching = WindowRect {
+            x: 200.0,
+            y: 0.0,
+            width: 40.0,
+            height: 40.0,
+        };
+        assert!(
+            !touching.overlaps(notch, 0.0),
+            "touching the edge is beside the notch, not over it"
+        );
+        assert!(touching.overlaps(notch, 1.0));
+
+        // Degenerate margins must not turn into "always covered".
+        assert!(!below.overlaps(notch, f64::NAN));
+        assert!(!below.overlaps(notch, -100.0));
+    }
+
+    #[test]
+    fn the_script_reports_windows_and_hooks_frame_geometry_changes() {
+        let js = build_watch_script(":1.9");
+
+        assert!(
+            js.contains("callDBus(UID, PROBE_PATH, PROBE_IFACE, \"ReportWindows\", collectWindowsPayload())"),
+            "the window payload must go out on the same probe interface: {js}"
+        );
+        assert!(js.contains("function collectWindowsPayload()"), "{js}");
+        assert!(js.contains("w.frameGeometry"), "{js}");
+        assert!(
+            js.contains("w.clientGeometry"),
+            "older Plasma fallback: {js}"
+        );
+        assert!(js.contains("\"GEO\\t\""), "{js}");
+        assert!(js.contains("\"WIN\\t\""), "{js}");
+        assert!(js.contains("\"END\\n\""), "{js}");
+        // Dragging and resizing must re-report, not just fullscreen changes.
+        assert!(
+            js.contains("w.frameGeometryChanged.connect(function () { report(); })"),
+            "{js}"
+        );
+        assert!(
+            js.contains("w.outputChanged.connect(function () { report(); })"),
+            "{js}"
+        );
+        assert!(
+            js.contains("workspace.windowActivated.connect(report)"),
+            "{js}"
+        );
+        // KWin's QJSEngine is ES5-ish: no arrows, no template literals.
+        assert!(!js.contains("=>"), "no arrow functions: {js}");
+        assert!(!js.contains('`'), "no template literals: {js}");
     }
 
     #[test]

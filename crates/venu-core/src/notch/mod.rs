@@ -15,6 +15,7 @@ pub mod menu;
 pub mod notify;
 pub mod paint;
 pub mod paint_panels;
+pub mod retract;
 pub mod scene;
 pub mod shelf;
 pub mod state;

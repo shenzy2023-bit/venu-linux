@@ -648,6 +648,64 @@ impl Renderer2D for LinuxRenderer {
         }
     }
 
+    fn compose_squash(&mut self, scale: (f32, f32), anchor: Point, opacity: f32) {
+        let (sx, sy) = scale;
+        let opacity = opacity.clamp(0.0, 1.0);
+        // At rest — and that is every frame outside a fold — nothing may touch
+        // the buffer, not even a copy: the identity case has to be free.
+        if sx == 1.0 && sy == 1.0 && opacity >= 1.0 {
+            return;
+        }
+        if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
+            return;
+        }
+        let (w, h) = (self.pixmap.width() as f32, self.pixmap.height() as f32);
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+
+        // The pattern's own transform maps source pixels to device pixels, so
+        // the anchor arrives in logical px and leaves scaled to the buffer.
+        let (ax, ay) = (anchor.x * self.scale, anchor.y * self.scale);
+        let src = self.pixmap.clone();
+        self.pixmap.fill(Color::TRANSPARENT);
+        if opacity <= 0.0 {
+            // Content fully faded: the cleared frame *is* the result.
+            return;
+        }
+
+        // Only the image of the source rectangle can receive anything. Pad
+        // spread would otherwise repeat the border row/column of the frame,
+        // smearing the silhouette into the margins during the overshoot.
+        let x0 = (ax + (0.0 - ax) * sx).min(ax + (w - ax) * sx).max(0.0);
+        let x1 = (ax + (0.0 - ax) * sx).max(ax + (w - ax) * sx).min(w);
+        let y0 = (ay + (0.0 - ay) * sy).min(ay + (h - ay) * sy).max(0.0);
+        let y1 = (ay + (0.0 - ay) * sy).max(ay + (h - ay) * sy).min(h);
+        let Some(rect) = SkiaRect::from_ltrb(x0, y0, x1, y1) else {
+            return;
+        };
+
+        let transform = Transform::from_translate(ax, ay)
+            .pre_scale(sx, sy)
+            .pre_translate(-ax, -ay);
+        let paint = Paint {
+            shader: Pattern::new(
+                src.as_ref(),
+                SpreadMode::Pad,
+                FilterQuality::Bilinear,
+                opacity,
+                transform,
+            ),
+            blend_mode: BlendMode::SourceOver,
+            // The destination rect is pixel-aligned and only the inside of it
+            // is sampled, so edge antialiasing would add cost for nothing.
+            anti_alias: false,
+            force_hq_pipeline: false,
+        };
+        self.pixmap
+            .fill_rect(rect, &paint, Transform::identity(), None);
+    }
+
     fn set_transform(&mut self, matrix: [f32; 6]) {
         self.user_transform = Transform::from_row(
             matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5],
@@ -1059,6 +1117,102 @@ mod tests {
             .filter(|px| px[3] > 0)
             .count();
         assert!(lit > 100, "expected rendered glyph coverage, got {lit}");
+    }
+
+    /// Alpha of one pixel in the current framebuffer.
+    fn alpha_at(renderer: &LinuxRenderer, x: u32, y: u32) -> u8 {
+        let idx = ((y * renderer.pixmap().width() + x) * 4 + 3) as usize;
+        renderer.pixmap().data()[idx]
+    }
+
+    #[test]
+    fn composing_by_identity_leaves_every_pixel_alone() {
+        let mut renderer = LinuxRenderer::new_hermetic();
+        renderer.begin_frame(64, 40, 1.0);
+        renderer.clear([0.0, 0.0, 0.0, 0.0]);
+        renderer.fill_rect(
+            Rect::new(8.0, 6.0, 40.0, 30.0),
+            &Brush::Solid([0.9, 0.4, 0.2, 1.0]),
+        );
+        renderer.fill_rounded_rect(
+            Rect::new(44.0, 2.0, 60.0, 24.0),
+            6.0,
+            &Brush::Solid([0.2, 0.8, 0.5, 0.5]),
+        );
+        let before = renderer.pixmap().data().to_vec();
+
+        // The resting frame calls this with an untouched scale: it has to be a
+        // true no-op, or every still frame would pay a copy and drift a pixel.
+        renderer.compose_squash((1.0, 1.0), Point::new(32.0, 0.0), 1.0);
+
+        assert_eq!(
+            renderer.pixmap().data(),
+            before.as_slice(),
+            "an identity squash must not touch the framebuffer"
+        );
+    }
+
+    #[test]
+    fn a_half_squash_keeps_the_top_row_fixed() {
+        let mut renderer = LinuxRenderer::new_hermetic();
+        renderer.begin_frame(64, 60, 1.0);
+        renderer.clear([0.0, 0.0, 0.0, 0.0]);
+        // One band on the anchor row, one twice as far down.
+        renderer.fill_rect(
+            Rect::new(0.0, 0.0, 64.0, 4.0),
+            &Brush::Solid([1.0, 1.0, 1.0, 1.0]),
+        );
+        renderer.fill_rect(
+            Rect::new(0.0, 40.0, 64.0, 44.0),
+            &Brush::Solid([1.0, 1.0, 1.0, 1.0]),
+        );
+
+        // Anchored at the top edge: the notch is pinned to the bezel, so the
+        // fold must pull everything *up* into that edge, not towards the middle.
+        renderer.compose_squash((1.0, 0.5), Point::new(32.0, 0.0), 1.0);
+
+        assert_eq!(
+            alpha_at(&renderer, 4, 0),
+            255,
+            "the anchor row must stay lit and in place"
+        );
+        assert_eq!(
+            alpha_at(&renderer, 4, 1),
+            255,
+            "rows 0..4 land on rows 0..2: the band halves in place"
+        );
+        assert_eq!(
+            alpha_at(&renderer, 4, 2),
+            0,
+            "past the halved band the row is dark again"
+        );
+        assert_eq!(
+            alpha_at(&renderer, 4, 3),
+            0,
+            "the top band is half as tall, not shifted down"
+        );
+        assert_eq!(
+            alpha_at(&renderer, 4, 20),
+            255,
+            "the lower band should have moved up to half its distance"
+        );
+        assert_eq!(
+            alpha_at(&renderer, 4, 21),
+            255,
+            "rows 40..44 land on rows 20..22"
+        );
+        assert_eq!(
+            alpha_at(&renderer, 4, 22),
+            0,
+            "nothing below the halved lower band"
+        );
+        assert_eq!(
+            alpha_at(&renderer, 4, 40),
+            0,
+            "the lower band must leave its original row behind"
+        );
+        // Nothing at the very top is halved in width either.
+        assert_eq!(alpha_at(&renderer, 63, 0), 255);
     }
 
     /// Horizontal extent of the pixels a run of text actually lit.

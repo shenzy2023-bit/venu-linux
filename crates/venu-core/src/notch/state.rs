@@ -9,9 +9,19 @@ use std::time::{Duration, Instant};
 use crate::config::{AppConfig, BorderEffect, BorderEffectConfig, SlideKind};
 use crate::notch::anim::{smoothstep, Spring};
 use crate::notch::layout::{self, PodKind, Press, Slot, Target};
+use crate::notch::retract::Fold;
 
 /// How long a confirmation badge stays up.
 const FLASH_SECONDS: f32 = 1.6;
+
+/// How long the one-shot reveal bloom lasts after the notch comes back.
+const BLOOM_SECONDS: f32 = 0.26;
+
+/// Spring constants for the fold and its reveal. Folding is damped just past
+/// critical so it lands without a wobble; revealing overshoots a hair, which
+/// is what makes the handle feel like it springs into a panel.
+const FOLD_SPRING: (f32, f32) = (170.0, 27.0);
+const REVEAL_SPRING: (f32, f32) = (240.0, 22.0);
 
 /// What the inline text field is editing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -145,6 +155,24 @@ pub struct NotchState {
     /// one the pill rests on: `(resting slide, slide opened onto)`. Collapsing
     /// puts the resting one back, unless the user scrolled elsewhere meanwhile.
     home: Option<(usize, usize)>,
+
+    /// 0 = fully drawn, 1 = folded into the edge tab. Driven by [`Fold`].
+    pub retract: Spring,
+    /// 0 = resting tab, 1 = the cursor is on it and it grew a little. Its own
+    /// spring, so the tab answers the cursor even while the fold sits still.
+    pub wake: Spring,
+    /// Why the notch is folded right now, or [`Fold::None`].
+    pub fold: Fold,
+    /// One-shot ring around the tab as the notch comes back, 1 -> 0 over
+    /// [`BLOOM_SECONDS`]. Never loops: a breathing tab would cost a repaint
+    /// every frame forever.
+    pub bloom: f32,
+    /// The desktop's reduce-motion setting as a multiplier; 0 means "no
+    /// motion please". Read by the window at launch and on config reload.
+    pub motion_factor: f32,
+    /// The fold target the springs were last retuned for, so a direction
+    /// change is noticed exactly once.
+    retract_target: f32,
 }
 
 impl NotchState {
@@ -201,7 +229,72 @@ impl NotchState {
             pods: [Slot::new(260.0, 24.0), Slot::new(260.0, 24.0)],
             text_segment_width: 0.0,
             home: None,
+            retract: Spring::new(0.0, FOLD_SPRING.0, FOLD_SPRING.1),
+            // Quicker and softer than the fold: it is a hint, not an event.
+            wake: Spring::new(0.0, 420.0, 32.0),
+            fold: Fold::None,
+            bloom: 0.0,
+            motion_factor: 1.0,
+            retract_target: 0.0,
         }
+    }
+
+    /// Hand the notch a fold decision. Purely a target: where the tab ends up
+    /// is [`Self::retract_tick`]'s job, and the caller keeps its own hover and
+    /// close rules intact — folding is not closing.
+    pub fn set_fold(&mut self, fold: Fold) {
+        self.fold = fold;
+    }
+
+    /// The desktop asked for reduced motion.
+    pub fn motion_reduced(&self) -> bool {
+        self.motion_factor <= 0.0
+    }
+
+    /// Step the fold, the tab's wake and the one-shot bloom.
+    ///
+    /// Called once per frame right after [`Self::tick`], by the window loop
+    /// rather than from `tick` itself: the fold depends on where windows are,
+    /// which is a platform question.
+    pub fn retract_tick(&mut self, cfg: &AppConfig, wake: bool, dt: f32) {
+        let rc = &cfg.notch.retract;
+        let target = if self.fold.is_folded() { 1.0 } else { 0.0 };
+
+        // Reduced motion, or the animation switched off: the tab is simply
+        // there, on the next frame. No squash, no bloom, nothing to track.
+        if !rc.animate || (rc.follow_system_motion && self.motion_reduced()) {
+            self.retract.set(target);
+            self.wake.set(0.0);
+            self.bloom = 0.0;
+            self.retract_target = target;
+            return;
+        }
+
+        if target != self.retract_target {
+            if target > self.retract_target {
+                self.retract.retune(FOLD_SPRING.0, FOLD_SPRING.1);
+            } else {
+                self.retract.retune(REVEAL_SPRING.0, REVEAL_SPRING.1);
+                // Coming back from a real fold, not from a cancelled one:
+                // anything shallower than half a fold was never a tab the
+                // bloom could radiate from.
+                if self.retract.value > 0.5 {
+                    self.bloom = 1.0;
+                }
+            }
+            self.retract_target = target;
+        }
+
+        self.retract.step(target, dt);
+        // The wake only exists while folded: a handle that is not on screen
+        // must not keep its spring warm.
+        let wake_target = if wake && self.fold.is_folded() {
+            1.0
+        } else {
+            0.0
+        };
+        self.wake.step(wake_target, dt);
+        self.bloom = (self.bloom - dt / BLOOM_SECONDS).max(0.0);
     }
 
     /// Current widths of the split pill's `[left, right]` segments, animated.
@@ -1085,5 +1178,77 @@ mod tests {
             state.hot_shown.is_none(),
             "the highlight has faded and let go"
         );
+    }
+
+    #[test]
+    fn folding_clears_the_open_state_without_blocking_hover() {
+        let cfg = AppConfig::default();
+        let mut state = NotchState::new(&cfg);
+        state.open_sticky();
+        state.expand.set(1.0);
+
+        state.set_fold(Fold::Fullscreen);
+        assert_eq!(state.fold, Fold::Fullscreen);
+        assert_eq!(state.retract_target, 0.0, "nothing moves until the tick");
+        state.retract_tick(&cfg, true, 1.0 / 60.0);
+        assert_eq!(state.retract_target, 1.0, "the fold is now the target");
+        assert!(state.retract.value > 0.0);
+
+        // Folding must not look like closing: `close_now` blocks hover until
+        // the cursor leaves, and a folded notch has to accept hover at once or
+        // the tab would be dead on arrival.
+        assert!(!state.hover_blocked);
+        assert!(!state.hover_paused());
+        assert!(state.sticky, "folding is not a close");
+
+        // Unfolding hands the tab back to hover, not to the click path.
+        state.set_fold(Fold::None);
+        state.retract_tick(&cfg, true, 1.0 / 60.0);
+        assert_eq!(state.retract_target, 0.0);
+        assert!(!state.hover_blocked);
+    }
+
+    #[test]
+    fn the_retract_spring_settles_and_stops_asking_for_frames() {
+        let cfg = AppConfig::default();
+        let shape = crate::notch::geom::NotchShape {
+            left: 0.0,
+            top: 0.0,
+            right: 188.0,
+            bottom: 34.0,
+            radius_top: 0.0,
+            radius_bottom: 17.0,
+            flare: 16.0,
+        };
+        let mut state = NotchState::new(&cfg);
+        state.set_fold(Fold::Fullscreen);
+
+        let mut frames = 0;
+        for _ in 0..120 {
+            state.retract_tick(&cfg, false, 1.0 / 60.0);
+            frames += 1;
+            // The spring snaps to its target once the rest is imperceptible,
+            // and that is the moment the loop may stop asking for frames.
+            if state.retract.value == 1.0 {
+                break;
+            }
+        }
+        assert!(frames < 60, "the fold settles inside a second: {frames}");
+        let view = crate::notch::retract::view(&cfg, &state, &shape);
+        assert_eq!(view.amount, 1.0);
+        assert!(!view.animating(), "an idle folded tab must not repaint");
+        assert!(!view.is_idle(), "the tab is still there");
+
+        // Unfolding runs its bloom once, then stops as well.
+        state.set_fold(Fold::None);
+        state.retract_tick(&cfg, false, 1.0 / 60.0);
+        assert!(state.bloom > 0.9, "the reveal blooms");
+        for _ in 0..120 {
+            state.retract_tick(&cfg, false, 1.0 / 60.0);
+        }
+        assert_eq!(state.bloom, 0.0);
+        let view = crate::notch::retract::view(&cfg, &state, &shape);
+        assert_eq!(view.amount, 0.0);
+        assert!(view.is_idle());
     }
 }

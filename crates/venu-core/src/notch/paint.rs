@@ -21,6 +21,7 @@ use crate::notch::geom::NotchShape;
 use crate::notch::layout::{self, PodKind, Rect};
 use crate::notch::menu::MenuView;
 use crate::notch::notify;
+use crate::notch::retract::RetractView;
 use crate::notch::shelf::Icon;
 use crate::notch::state::{Badge, NotchState};
 use crate::notch::theme::{self, Rgba};
@@ -840,6 +841,13 @@ impl Painter {
             return;
         }
 
+        // The fold is computed once, up front, from the springs: everything
+        // below draws the notch as if it were fully open, and the fold is
+        // applied to the finished frame at the very end. That is what keeps
+        // the silhouette and the content one image instead of two layers
+        // fading at different speeds.
+        let retract = crate::notch::retract::view(cfg, state, &shape);
+
         if self.wallpaper_evict_pending {
             r.evict_image(WALLPAPER_IMAGE_ID);
             self.wallpaper_evict_pending = false;
@@ -974,7 +982,143 @@ impl Painter {
             self.paint_menu(r, cfg, menu);
         }
 
+        // The fold closes over the frame last, so the menu, the badge and the
+        // pods are swallowed with the slab rather than staying behind. The tab
+        // is drawn *after* the squash on purpose: a 6 px strip that had been
+        // through a bilinear resample would read as a smudge, not an edge.
+        if retract.amount > 0.0 {
+            r.compose_squash(
+                (retract.scale_x, retract.scale_y),
+                retract.anchor,
+                retract.frame_alpha,
+            );
+        }
+        if retract.bloom > 0.004 {
+            self.paint_retract_bloom(r, cfg, &retract);
+        }
+        if retract.handle_alpha > 0.004 {
+            self.paint_retract_handle(r, cfg, state, inputs, &retract);
+        }
+
         r.end_frame();
+    }
+
+    /// The one-shot halo as the notch comes back: a soft accent ring where the
+    /// tab sits, so the panel reads as having opened *out of* the tab instead
+    /// of fading in over it.
+    fn paint_retract_bloom(&self, r: &mut dyn Renderer2D, cfg: &AppConfig, view: &RetractView) {
+        let alpha = 0.30 * view.bloom.clamp(0.0, 1.0);
+        if alpha <= 0.004 {
+            return;
+        }
+        let radius = view.handle.height() * 0.5 + 8.0;
+        let accent = theme::fade(cfg.notch.accent, alpha);
+        let clear = [accent[0], accent[1], accent[2], 0.0];
+        // A transparent core and edge with the accent in the middle of the
+        // ramp: a halo. Filling the disc would paint a coloured blob on top of
+        // the panel that is trying to emerge from it.
+        r.fill_ellipse(
+            view.anchor.x,
+            view.anchor.y,
+            radius,
+            radius,
+            &Brush::RadialGradient {
+                center: view.anchor,
+                radius,
+                stops: vec![(0.0, clear), (0.6, accent), (1.0, clear)],
+            },
+        );
+    }
+
+    /// The tab the notch folds into, left on the screen edge.
+    ///
+    /// It is the only thing on screen while folded, so it is drawn untexted
+    /// and un-iconed: a shape, one pixel of accent, and nothing to blur.
+    fn paint_retract_handle(
+        &self,
+        r: &mut dyn Renderer2D,
+        cfg: &AppConfig,
+        _state: &NotchState,
+        _inputs: &PaintInputs<'_>,
+        view: &RetractView,
+    ) {
+        let handle = view.handle;
+        let alpha = view.handle_alpha.clamp(0.0, 1.0);
+        let height = handle.height();
+        if alpha <= 0.004 || height <= 0.0 || handle.width() <= 0.0 {
+            return;
+        }
+
+        // Tucked under the screen edge only the bottom is rounded, because the
+        // top is the bezel itself; a notch floating below the edge keeps its
+        // capsule top so it still reads as a pill.
+        let radius_top = if cfg.notch.offset_y <= 0 {
+            0.0
+        } else {
+            height * 0.5
+        };
+        let tab = NotchShape {
+            left: handle.left,
+            top: handle.top,
+            right: handle.right,
+            bottom: handle.bottom,
+            radius_top,
+            radius_bottom: height * 0.5,
+            flare: 0.0,
+        };
+        let cmds = tab.to_path_cmds();
+        r.fill_path(
+            &cmds,
+            &Brush::Solid(theme::fade(cfg.notch.surface, alpha * 0.92)),
+        );
+
+        // The seam is what says "there is something here" without adding a
+        // border: one pixel of the theme accent along the bottom edge.
+        let seam = view.seam.clamp(0.0, 1.0) * alpha;
+        let inset = tab.radius_bottom.min(tab.width() * 0.5);
+        // A soft bloom under the seam and a shadow under the tab: on a dark
+        // title bar a 1 px line alone reads as an artefact of the wallpaper,
+        // and on a light one the tab would otherwise melt into the edge.
+        for step in 0..3 {
+            let spread = 0.6 + step as f32 * 0.9;
+            self.line(
+                r,
+                (handle.left + inset, handle.bottom + spread),
+                (handle.right - inset, handle.bottom + spread),
+                1.0,
+                theme::fade(cfg.notch.accent, seam * 0.10),
+            );
+        }
+        r.fill_rounded_rect(
+            Rect::new(
+                handle.left + inset * 0.5,
+                handle.bottom,
+                handle.right - inset * 0.5,
+                handle.bottom + 3.0,
+            ),
+            1.5,
+            &Brush::Solid(theme::fade([0.0, 0.0, 0.0, 1.0], alpha * 0.28)),
+        );
+        self.line(
+            r,
+            (handle.left + inset, handle.bottom - 0.5),
+            (handle.right - inset, handle.bottom - 0.5),
+            1.0,
+            theme::fade(cfg.notch.accent, seam),
+        );
+
+        // Mail that arrived while folded has no other way of announcing itself:
+        // without the dot the tab is indistinguishable from an idle one.
+        let unread = notify::global_store().read().unread_count() > 0;
+        if unread {
+            self.dot(
+                r,
+                handle.right - 10.0,
+                handle.top + height * 0.5,
+                1.5,
+                theme::fade(cfg.notch.accent, alpha * 0.8),
+            );
+        }
     }
 
     fn paint_border_effect(

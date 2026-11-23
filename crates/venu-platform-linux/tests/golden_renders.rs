@@ -1563,3 +1563,103 @@ fn golden_toast_glow() {
         (4, 4),
     );
 }
+
+// ---------------------------------------------------------------------------
+// Auto-retract. The fold is a post-composite of the finished frame, so the
+// goldens pin the springs instead of stepping them: a spring's value depends
+// on frame timing, and a golden must not.
+// ---------------------------------------------------------------------------
+
+/// A closed Clock slide folded by `amount`, with the reveal halo at `bloom`.
+fn paint_retract(amount: f32, bloom: f32) -> LinuxRenderer {
+    let cfg = expanded_cfg(SlideKind::Clock);
+    let mut state = NotchState::new(&cfg);
+    // The fold only ever starts once the panel has shut, so the fixture starts
+    // there too.
+    state.expand.set(0.0);
+    state.retract.set(amount);
+    state.bloom = bloom;
+
+    let shape = expanded_shape(EXPANDED_W as f32);
+    let scene = Scene::default();
+    let inputs = PaintInputs {
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
+    paint_notch(
+        (EXPANDED_W, EXPANDED_H),
+        &cfg,
+        &state,
+        shape,
+        &scene,
+        &inputs,
+    )
+}
+
+/// The tab draws an unread dot from the process-wide notification store, and
+/// the collapsed face behind the fold reads its toast. Both are pinned to
+/// "nothing" so these goldens cannot depend on which test ran first.
+fn with_empty_notifications() -> std::sync::MutexGuard<'static, ()> {
+    let guard = NOTIFY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let store = notify::global_store();
+    let mut center = store.write();
+    center.items.clear();
+    center.active_toast = None;
+    drop(center);
+    guard
+}
+
+#[test]
+fn golden_retract_handle() {
+    let _guard = with_empty_notifications();
+
+    let renderer = paint_retract(1.0, 0.0);
+
+    // Fully folded: the content is gone (the squash zeroes the frame alpha) and
+    // the tab is all that is left, sitting on the screen edge at the notch's
+    // centre.
+    save_and_assert_golden(
+        &renderer,
+        "golden_retract_handle.png",
+        EXPANDED_W,
+        EXPANDED_H,
+        (EXPANDED_W / 2, 3),
+        (4, 4),
+    );
+}
+
+#[test]
+fn golden_retract_midpoint() {
+    let _guard = with_empty_notifications();
+
+    let renderer = paint_retract(0.5, 0.0);
+
+    // Halfway: the silhouette is roughly a third of its height, the content is
+    // still faintly there, and the tab has not appeared yet.
+    save_and_assert_golden(
+        &renderer,
+        "golden_retract_midpoint.png",
+        EXPANDED_W,
+        EXPANDED_H,
+        (EXPANDED_W / 2, 17),
+        (4, 4),
+    );
+}
+
+#[test]
+fn golden_retract_reveal_bloom() {
+    let _guard = with_empty_notifications();
+
+    let renderer = paint_retract(0.15, 1.0);
+
+    // Early in the reveal: the panel is almost at full size and the one-shot
+    // halo is at its brightest, so the ring is visible around the silhouette.
+    save_and_assert_golden(
+        &renderer,
+        "golden_retract_reveal_bloom.png",
+        EXPANDED_W,
+        EXPANDED_H,
+        (EXPANDED_W / 2, 110),
+        (4, 4),
+    );
+}
