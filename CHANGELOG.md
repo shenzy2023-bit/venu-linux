@@ -16,6 +16,7 @@ All notable changes to the Linux port of Venu are documented in this file.
 - The resting slide is written back to `config.json` after a quiet beat, as the config documentation promised.
 - `pactl` is queried with `LC_ALL=C`, so a Turkish locale can no longer make the mute switch read `None`.
 - The hover peek growth is back to the Windows value (10 px, was drifts to 6 px).
+- Runtime settings (click-through, tray reset) are written back after the same 700 ms quiet beat as the resting slide, instead of only on a clean exit.
 - GPU stats fall back to DRM sysfs (`gpu_busy_percent`) when NVML is unavailable, so AMD machines are no longer blank.
 - Autostart is written only by the platform module; the Settings page used to emit an unquoted `Exec=` line without `--startup`, which broke paths containing spaces.
 - Calendar timezone offset comes from `localtime_r` instead of shelling out to `date`, so a missing `date`/PATH can no longer silently shift every event by hours.

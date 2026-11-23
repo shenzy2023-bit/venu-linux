@@ -388,6 +388,7 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         last_usage_repaint: Instant::now() - USAGE_REPAINT_INTERVAL,
         battery_watch: BatteryWatch::new(),
         config_save_due: None,
+        config_dirty: false,
 
         exit: false,
         first_configure: true,
@@ -546,6 +547,9 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         // through the deck produces one save.
         if app.state.active != app.cfg.notch.active_slide {
             app.cfg.notch.active_slide = app.state.active;
+            app.config_dirty = true;
+        }
+        if app.config_dirty && app.config_save_due.is_none() {
             app.config_save_due = Some(Instant::now());
         }
         if app
@@ -553,6 +557,7 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
             .is_some_and(|due| due.elapsed() >= Duration::from_millis(700))
         {
             app.cfg.save();
+            app.config_dirty = false;
             app.config_save_due = None;
         }
 
@@ -659,6 +664,9 @@ pub struct LinuxAppLoop {
     /// When the resting slide last changed, so the new face is written back to
     /// the config after a short quiet period instead of on every scroll.
     pub(super) config_save_due: Option<Instant>,
+    /// Set whenever the runtime mutates `cfg` (click-through, tray reset, …)
+    /// so the write-back below covers more than the resting slide.
+    pub(super) config_dirty: bool,
 
     pub(super) exit: bool,
     pub(super) first_configure: bool,
@@ -927,6 +935,7 @@ impl LinuxAppLoop {
                 ControlCommand::ClickThrough => {
                     self.cfg.notch.click_through = !self.cfg.notch.click_through;
                     self.state.dirty = true;
+                    self.config_dirty = true;
                     self.state.flash_click_through();
                     self.tray.set_click_through(self.cfg.notch.click_through);
                     changed = true;
@@ -978,6 +987,7 @@ impl LinuxAppLoop {
                 1 => {
                     self.cfg.notch.click_through = !self.cfg.notch.click_through;
                     self.state.dirty = true;
+                    self.config_dirty = true;
                     self.state.flash_click_through();
                 }
                 2 => {
@@ -1009,6 +1019,7 @@ impl LinuxAppLoop {
                 TrayAction::ToggleClickThrough => {
                     self.cfg.notch.click_through = !self.cfg.notch.click_through;
                     self.state.dirty = true;
+                    self.config_dirty = true;
                     self.state.flash_click_through();
                     self.tray.set_click_through(self.cfg.notch.click_through);
                     changed = true;

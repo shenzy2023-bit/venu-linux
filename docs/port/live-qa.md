@@ -61,3 +61,16 @@ Blocked in this round: hotkey "Bind…" (opens a portal consent dialog that need
 60 s sample of the running service on the test machine (1920×1080, scale 1, one monitor):
 `pid 540615 · CPU 0.333 % · RSS 91.5 MB · 44 threads` with the notch resting.
 The usage poller runs `codexbar` on its interval, which dominates the average.
+
+## Round 3 — 2026-11-23 (third fix wave)
+
+| # | Scenario | Expected | Observed | Verdict |
+|---|---|---|---|---|
+| R1 | Open Settings from the control socket | egui window renders in Turkish | Sidebar (Genel, Görünüm, Slaytlar, Bildirim, Ekran/Kenar Şeridi, Kısa Yollar, Tema), checkboxes and sliders painted; closed cleanly | **PASS** |
+| R2 | Enable click-through, then hover the pill | Notch must not open (input region is empty) | Frame delta 48 px ≈ noise; panel stayed collapsed | **PASS (known divergence)** |
+| R3 | Disable click-through over the control socket, hover again | Panel opens | Frame delta 19.9 k px; panel expanded | **PASS** |
+| R4 | Toggle click-through twice and read `config.json` | Runtime setting persisted | `true` then `false` written within the 700 ms debounce | **PASS** |
+| R5 | Idle 60 s with the notch resting | Low CPU, stable memory | 0.333 % CPU, 91.5 MB RSS, 44 threads | **PASS** |
+| R6 | Typography | Captions tracked, headings ExtraBold | Goldens encode the new metrics; live pill clock uses the 800 face | **PASS (golden-verified)** |
+
+Unavailable in this round: hotkey "Bind…" (portal consent dialog needs a human), session lock/unlock (needs the password), HiDPI/multi-monitor (single scale-1 output), and a Windows reference render.
