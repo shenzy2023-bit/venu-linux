@@ -106,6 +106,7 @@ fn smoke_render_notch_and_save_png() {
         align: TextAlign::Left,
         valign: TextVAlign::Center,
         wrap: false,
+        tracking: 0.0,
     };
     r.draw_text(
         "Venu Linux Renderer — Plus Jakarta Sans with ellipsis truncation check",

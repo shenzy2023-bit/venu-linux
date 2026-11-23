@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use ::notify::{self as fs_notify, RecursiveMode, Watcher};
@@ -89,6 +90,68 @@ const SLOW_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How often the visible AI Usage slide repaints so reset countdowns stay fresh.
 const USAGE_REPAINT_INTERVAL: Duration = Duration::from_secs(15);
 
+/// The cached "a meeting is on now or starts soon" answer the resting pill's
+/// pod visibility needs.
+///
+/// `calendar::upcoming` filters, sorts and clones up to 32 events out of the
+/// shared calendar store, and the resting pill asks for the answer on every
+/// frame it draws. The answer only changes when the calendar is refetched or
+/// the clock crosses a meeting boundary, so it is computed once per slow poll
+/// (see [`LinuxAppLoop::refresh_slow_poll`], the existing one-second cadence)
+/// and the paint path reads the cached bit. Pod visibility is therefore at most
+/// one slow poll behind the calendar, and a new lead-minutes setting lands in
+/// the same slow poll that reloaded the config.
+#[derive(Debug, Default)]
+pub(super) struct CalendarPodCache {
+    lead_mins: u32,
+    upcoming: bool,
+    /// How many times the answer was recomputed. Test hook: a frame must never
+    /// move this.
+    #[cfg(test)]
+    computes: u32,
+}
+
+impl CalendarPodCache {
+    /// Recomputes the answer from the calendar store, which is the one place
+    /// allowed to touch it.
+    ///
+    /// Returns whether the value the pill draws changed.
+    pub(super) fn refresh(&mut self, lead_mins: u32) -> bool {
+        let upcoming = crate::calendar_bridge::has_upcoming_meeting(lead_mins);
+        self.set(lead_mins, upcoming)
+    }
+
+    /// Stores a freshly computed answer.
+    pub(super) fn set(&mut self, lead_mins: u32, upcoming: bool) -> bool {
+        #[cfg(test)]
+        {
+            self.computes += 1;
+        }
+        let changed = self.lead_mins != lead_mins || self.upcoming != upcoming;
+        self.lead_mins = lead_mins;
+        self.upcoming = upcoming;
+        changed
+    }
+
+    /// The cached answer. Pure: safe to call once per frame.
+    pub(super) fn upcoming(&self) -> bool {
+        self.upcoming
+    }
+}
+
+/// What the system poller should probe, given the face on screen and whether
+/// the session is locked.
+///
+/// A locked session shows nothing, so no probe is worth its cost; unlocking
+/// restores whatever the visible face asked for, not "everything".
+fn gated_demand(locked: bool, demand: (bool, bool)) -> (bool, bool) {
+    if locked {
+        (false, false)
+    } else {
+        demand
+    }
+}
+
 /// Room the painter needs around the notch's own shape, in logical pixels, for
 /// the drop shadow, the top flares and the animated border glow. The shadow's
 /// outermost ring reaches `34 * 1.25` logical pixels below the slab
@@ -97,6 +160,12 @@ const USAGE_REPAINT_INTERVAL: Duration = Duration::from_secs(15);
 const SHADOW_SLACK: f32 = 48.0;
 /// Room around a pod, split segment or menu card for its own shadow.
 const SATELLITE_SLACK: f32 = 16.0;
+
+/// The freedesktop screen-lock interface, owned by kwin_wayland on Plasma 6:
+/// `org.freedesktop.ScreenSaver.ActiveChanged(bool)` on the session bus.
+const SCREENSAVER_BUS: &str = "org.freedesktop.ScreenSaver";
+const SCREENSAVER_PATH: &str = "/org/freedesktop/ScreenSaver";
+const SCREENSAVER_INTERFACE: &str = "org.freedesktop.ScreenSaver";
 
 /// A rect in buffer pixels, as `damage_buffer` and the pool take it:
 /// `(x, y, width, height)`.
@@ -156,7 +225,11 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         }
     };
 
-    let webhook = if cfg.notch.notifications.enabled {
+    // The webhook feeds three independent things: notification toasts, agent
+    // activity pods and the `/usage` bridge. Gating the whole server on
+    // `notifications.enabled` silently killed the latter two when a user turned
+    // notch toasts off.
+    let webhook = {
         if let Some(dir) = smoke_dir.path() {
             match WebhookServer::start(WebhookConfig {
                 port: 0,
@@ -195,8 +268,6 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
                 }
             }
         }
-    } else {
-        None
     };
 
     let compositor =
@@ -247,10 +318,15 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
     let config_mtime = std::fs::metadata(&config_path)
         .and_then(|m| m.modified())
         .ok();
+    // Watched before the pollers start so a session that boots locked never
+    // spawns a `codexbar` it cannot show.
+    let session_lock = SessionLock::watch(Some(ipc_wake.clone()));
     let usage_poller = if options.smoke_secs.is_none() {
         // Live and always active: the poller runs continuously whether the
         // notch is open or resting, so pills and snapshot data never go stale.
-        Some(UsagePoller::start(&cfg.notch.usage, Some(ipc_wake.clone())))
+        let poller = UsagePoller::start(&cfg.notch.usage, Some(ipc_wake.clone()));
+        poller.set_paused(session_lock.is_locked());
+        Some(poller)
     } else {
         None
     };
@@ -284,6 +360,10 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         system_poller,
         last_system_rev: 0,
         system_demand: (false, false),
+        pushed_demand: (false, false),
+        session_lock,
+        session_locked: false,
+        calendar_pods: CalendarPodCache::default(),
         stats_view: StatsView::default(),
         audio: LinuxAudioControl::new(),
         wave_meter: WaveMeter::default(),
@@ -437,6 +517,10 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
     }
 
     app.refresh_slow_poll();
+    // A session that starts locked must not leave the pollers probing: apply
+    // the state the watcher already read before the first frame.
+    let locked = app.session_lock.is_locked();
+    app.apply_session_lock(locked);
 
     loop {
         event_queue
@@ -527,8 +611,19 @@ pub struct LinuxAppLoop {
     /// `toggle_states`.
     pub(super) last_system_rev: u64,
     /// `(want_stats, want_toggles)`: which blocking probes the current face
-    /// draws, pushed to the poller only when it changes.
+    /// draws. Pushed to the poller through [`gated_demand`], so the value here
+    /// stays the face's own wish and is restored when the session unlocks.
     pub(super) system_demand: (bool, bool),
+    /// The demand last handed to the poller (`system_demand` after the lock
+    /// gate), so an unchanged push is skipped.
+    pub(super) pushed_demand: (bool, bool),
+    /// Whether the desktop session is locked, watched over D-Bus.
+    pub(super) session_lock: SessionLock,
+    /// Last lock state applied to the pollers, so a transition is handled once.
+    pub(super) session_locked: bool,
+    /// Cached "a meeting is on or starts soon" for pod visibility: refreshed by
+    /// the slow poll, never by a frame.
+    pub(super) calendar_pods: CalendarPodCache,
     pub(super) stats_view: StatsView,
     pub(super) audio: LinuxAudioControl,
     /// Envelope follower and sway clock for the live music wave; fed on the
@@ -954,9 +1049,14 @@ impl LinuxAppLoop {
         // Tell the poller which faces are on screen (it drops to the idle
         // cadence and skips the probes nothing draws), then pick up whatever it
         // has published since the last frame.
-        let demand = self.system_demand();
-        if demand != self.system_demand {
-            self.system_demand = demand;
+        self.system_demand = self.face_demand();
+        let locked = self.session_lock.is_locked();
+        if self.apply_session_lock(locked) {
+            changed = true;
+        }
+        let demand = gated_demand(locked, self.system_demand);
+        if demand != self.pushed_demand {
+            self.pushed_demand = demand;
             self.system_poller.set_demand(demand.0, demand.1);
         }
         if self.apply_system_snapshot() {
@@ -1094,11 +1194,26 @@ impl LinuxAppLoop {
             }
         }
 
-        if self.refresh_wallpaper_and_accent() {
+        // The wallpaper preview and the adaptive accent merge read Plasma's
+        // config and decode an image; a locked session shows none of it, so the
+        // whole pass waits for the unlock and picks up whatever changed then.
+        if !self.session_locked && self.refresh_wallpaper_and_accent() {
             changed = true;
         }
 
         if self.refresh_clipboard() {
+            changed = true;
+        }
+
+        // The calendar pod's answer is derived from a sorted, cloned event
+        // list, so it is refreshed here on the one-second cadence rather than
+        // on every frame the resting pill draws. A config reload above has
+        // already applied a new `calendar_lead_mins`, so this picks it up in
+        // the same pass.
+        if self
+            .calendar_pods
+            .refresh(self.cfg.notch.pods.calendar_lead_mins)
+        {
             changed = true;
         }
 
@@ -1112,7 +1227,10 @@ impl LinuxAppLoop {
     /// only worth running while its slide is on screen: the open panel, the
     /// resting pill, or one of the split-pill segments. Everything else rides
     /// the idle cadence and only keeps the battery reading fresh.
-    fn system_demand(&self) -> (bool, bool) {
+    ///
+    /// This is the face's wish, before the session-lock gate
+    /// ([`gated_demand`]); it is kept so unlocking can restore exactly it.
+    fn face_demand(&self) -> (bool, bool) {
         let slides = self.cfg.notch.effective_slides();
         let faces = [
             slides.get(self.state.active).copied(),
@@ -1125,6 +1243,36 @@ impl LinuxAppLoop {
             .flatten()
             .any(|kind| *kind == SlideKind::Controls);
         (want_stats, want_toggles)
+    }
+
+    /// Applies a lock-state transition to the background pollers.
+    ///
+    /// Locked, nothing is on screen: the system poller gets no demand (it keeps
+    /// only the battery reading, which the idle cadence already covers) and the
+    /// usage poller stops spawning `codexbar`. Unlocking pushes the demand the
+    /// visible face asks for and asks both for one immediate sample, so the
+    /// notch comes back with live numbers instead of the ones from before the
+    /// lock screen.
+    ///
+    /// Returns whether the pollers were told anything new.
+    fn apply_session_lock(&mut self, locked: bool) -> bool {
+        if locked == self.session_locked {
+            return false;
+        }
+        self.session_locked = locked;
+        if let Some(poller) = &self.usage_poller {
+            poller.set_paused(locked);
+            if !locked {
+                poller.trigger_refresh();
+            }
+        }
+        let demand = gated_demand(locked, self.system_demand);
+        self.pushed_demand = demand;
+        self.system_poller.set_demand(demand.0, demand.1);
+        if !locked {
+            self.system_poller.request_full_sample();
+        }
+        true
     }
 
     /// Merges the poller's latest snapshot into the paint inputs.
@@ -1323,9 +1471,9 @@ impl LinuxAppLoop {
             let live = PodCandidates {
                 agent: notify::has_activity(),
                 timer: timer::view(&self.cfg.notch.timer).running,
-                calendar: crate::calendar_bridge::has_upcoming_meeting(
-                    self.cfg.notch.pods.calendar_lead_mins,
-                ),
+                // Cached by the slow poll: deriving it here filtered and
+                // cloned the whole upcoming-event list once per frame.
+                calendar: self.calendar_pods.upcoming(),
                 media: self.media_snapshot.has_session && !self.media_snapshot.title.is_empty(),
             };
             layout::wanted_pods(&self.cfg.notch.pods, live, &on_pill)
@@ -1493,6 +1641,123 @@ impl Drop for LinuxAppLoop {
                 let _ = child.kill();
             }
             let _ = child.wait();
+        }
+    }
+}
+
+/// Whether the desktop session is locked, from
+/// `org.freedesktop.ScreenSaver.ActiveChanged` on the session bus (kwin_wayland
+/// owns that name on Plasma 6).
+///
+/// A locked session is the one case where nothing Venu draws can be looked at:
+/// the notch is behind the lock screen, so UPower/NVML/`wpctl`/`codexbar` work
+/// serves nobody. The watcher keeps one signal subscription on its own thread
+/// and publishes a single atomic the frame loop reads; the connection lives on
+/// that thread for the life of the process (the iterator owns it), so the
+/// subscription never silently dies with a dropped handle.
+pub(super) struct SessionLock {
+    locked: Arc<AtomicBool>,
+}
+
+impl SessionLock {
+    /// Not watching anything: no session bus, or no ScreenSaver interface on
+    /// it. An unknown lock state is treated as unlocked, which is the state the
+    /// notch was always in.
+    pub(super) fn unlocked() -> Self {
+        Self {
+            locked: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Starts watching the session-lock signal, calling `wake` on every
+    /// transition so the frame loop notices a lock or unlock without polling.
+    pub(super) fn watch(wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        let this = Self::unlocked();
+        let locked = Arc::clone(&this.locked);
+        let spawned = thread::Builder::new()
+            .name("venu-session-lock".to_string())
+            .spawn(move || watch_session_lock(locked, wake));
+        if let Err(err) = spawned {
+            eprintln!("[venu-lock] failed to spawn the session-lock watcher: {err}");
+            return Self::unlocked();
+        }
+        this
+    }
+
+    /// Whether the session is locked right now. Cheap enough for every frame.
+    pub(super) fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::Acquire)
+    }
+}
+
+/// Subscribes to `ActiveChanged`, reads the current state, then publishes every
+/// later transition.
+///
+/// Anything that goes wrong here is logged once and leaves the flag at
+/// "unlocked": a missing interface must never freeze the notch's probes.
+fn watch_session_lock(locked: Arc<AtomicBool>, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+    let conn = match zbus::blocking::Connection::session() {
+        Ok(conn) => conn,
+        Err(err) => {
+            eprintln!(
+                "[venu-lock] session D-Bus unavailable ({err}); assuming the session is unlocked"
+            );
+            return;
+        }
+    };
+
+    // The current state first: Venu may start while the screen is already
+    // locked, and no `ActiveChanged` would arrive until the user unlocks.
+    match conn.call_method(
+        Some(SCREENSAVER_BUS),
+        SCREENSAVER_PATH,
+        Some(SCREENSAVER_INTERFACE),
+        "GetActive",
+        &(),
+    ) {
+        Ok(reply) => match reply.body().deserialize::<bool>() {
+            Ok(active) => locked.store(active, Ordering::Release),
+            Err(err) => eprintln!("[venu-lock] odd GetActive reply ({err}); assuming unlocked"),
+        },
+        Err(err) => {
+            eprintln!(
+                "[venu-lock] {SCREENSAVER_INTERFACE} unavailable ({err}); assuming the session is unlocked"
+            );
+            return;
+        }
+    }
+
+    let rule = match zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface(SCREENSAVER_INTERFACE)
+        .and_then(|builder| builder.member("ActiveChanged"))
+    {
+        Ok(builder) => builder.build(),
+        Err(err) => {
+            eprintln!("[venu-lock] bad match rule ({err}); session lock not followed");
+            return;
+        }
+    };
+    let iterator = match zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(4)) {
+        Ok(iterator) => iterator,
+        Err(err) => {
+            eprintln!("[venu-lock] could not subscribe to ActiveChanged ({err})");
+            return;
+        }
+    };
+
+    for message in iterator {
+        let Ok(message) = message else {
+            break;
+        };
+        let Ok(active) = message.body().deserialize::<bool>() else {
+            continue;
+        };
+        if locked.swap(active, Ordering::AcqRel) == active {
+            continue;
+        }
+        if let Some(wake) = &wake {
+            wake();
         }
     }
 }
@@ -2076,5 +2341,74 @@ mod tests {
         assert_eq!(plain.top, 0.0);
         assert!((plain.right - (shape.right + SHADOW_SLACK)).abs() < 0.01);
         assert!((plain.bottom - (shape.bottom + SHADOW_SLACK)).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_calendar_pod_answer_is_computed_by_the_slow_poll_only() {
+        let mut cache = CalendarPodCache::default();
+        assert!(!cache.upcoming(), "no poll yet: no meeting");
+        assert_eq!(cache.computes, 0);
+
+        // A meeting is on: the slow poll stores the answer.
+        assert!(cache.set(15, true));
+        assert!(cache.upcoming());
+        assert_eq!(cache.computes, 1);
+
+        // A hundred resting frames read the same bit and never touch the
+        // calendar store again.
+        for _ in 0..100 {
+            assert!(cache.upcoming());
+        }
+        assert_eq!(
+            cache.computes, 1,
+            "drawing a frame must not recompute the pod answer"
+        );
+
+        // The meeting ends: the next slow poll is what notices.
+        assert!(cache.set(15, false));
+        assert!(!cache.upcoming());
+        assert_eq!(cache.computes, 2);
+
+        // A poll that recomputes the same answer still counts as a recompute,
+        // but is not a change worth a repaint.
+        assert!(!cache.set(15, false));
+        assert_eq!(cache.computes, 3);
+        assert!(!cache.upcoming());
+
+        // A new lead time is a change even when the bit is the same: the next
+        // meeting may fall in or out of the window.
+        assert!(cache.set(30, false));
+        assert!(!cache.upcoming());
+    }
+
+    #[test]
+    fn a_real_calendar_refresh_computes_once_and_is_cached() {
+        let mut cache = CalendarPodCache::default();
+        cache.refresh(15);
+        assert_eq!(cache.computes, 1);
+        let answer = cache.upcoming();
+        assert_eq!(cache.upcoming(), answer);
+        assert_eq!(cache.computes, 1);
+    }
+
+    #[test]
+    fn a_locked_session_silences_the_probes_and_unlocking_restores_the_demand() {
+        // Stats and Controls on screen: both probes are wanted.
+        let face = (true, true);
+        assert_eq!(gated_demand(false, face), face);
+        assert_eq!(
+            gated_demand(true, face),
+            (false, false),
+            "a locked session shows nothing, so nothing is probed"
+        );
+
+        // Unlocking restores exactly what the face asked for, never "all of
+        // them": a Stats-only face stays Stats-only.
+        let face = (true, false);
+        assert_eq!(gated_demand(true, face), (false, false));
+        assert_eq!(gated_demand(false, face), face);
+
+        // Unlocked with nothing visible stays nothing.
+        assert_eq!(gated_demand(false, (false, false)), (false, false));
     }
 }

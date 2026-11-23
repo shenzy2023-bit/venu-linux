@@ -40,3 +40,18 @@ This is the first run where the agent drove the running overlay itself rather th
 | Drag-ignore | Would require driving another application's window drag |
 | Multi-monitor / HiDPI | Machine has one 1920×1080 output at scale 1 |
 | Screen lock, suspend, GPU vendor coverage | Not exercised in this run |
+
+## Round 2 — 2026-11-23 (after the first fix wave)
+
+| # | Scenario | Expected | Observed | Verdict |
+|---|---|---|---|---|
+| N1 | `notify-test` over the control socket while the notch rests | A "Venu" test toast | "VENU — Bu bir test bildirimi…" appeared; `notify-clear` removed it and `notify-status` reported `monitor_connected=true, item_count=0` | **PASS** |
+| N2 | Unlisted app notification (Thunderbird) | Toast (no allow-list filtering) | Toast appeared | **PASS** |
+| N3 | Shelf tile right-click | Tile menu with open/copy/reveal/pin | Menu showed Varsayılan uygulamayla aç / Kopyala / Klasörde göster / Kaldır + global rows | **PASS** |
+| N4 | Dark mode tile | Scheme flips and flips back | BreezeDark → BreezeLight → BreezeDark; no `kdialog` after the systemd `~/.config` fix | **PASS** |
+| N5 | Audio wave | Moves with sound, rests when paused | Frame delta 6.1 px unmuted, 2.3 px muted, 0 px paused | **PASS** |
+| N6 | Clipboard slide + `wl-copy` | The copied string appears; watch child stops when disabled | String listed under "PANO · 1"; `wl-paste --watch` gone after disabling | **PASS** |
+| N7 | Fullscreen video playing | Notch suppressed, returns afterwards | Notch hidden while the video was fullscreen and expanded again when it closed | **PASS** |
+| N8 | Tray | Exactly one StatusNotifierItem | One `org.kde.StatusNotifierItem-<pid>-1`; the duplicate from the platform bundle is gone | **PASS** |
+
+Blocked in this round: hotkey "Bind…" (opens a portal consent dialog that needs a human), session lock/unlock (needs the user's password), HiDPI (single scale-1 output).

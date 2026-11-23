@@ -300,6 +300,7 @@ impl LinuxRenderer {
             FontWeight::Medium => Weight::MEDIUM,
             FontWeight::SemiBold => Weight::SEMIBOLD,
             FontWeight::Bold => Weight::BOLD,
+            FontWeight::ExtraBold => Weight::EXTRA_BOLD,
         };
 
         let attrs = Attrs::new()
@@ -319,7 +320,14 @@ impl LinuxRenderer {
 
         let display_text =
             if style.ellipsis && !style.wrap && max_width.is_finite() && max_width > 0.0 {
-                self.truncate_with_ellipsis(text, font_size, line_height, attrs, max_width)
+                self.truncate_with_ellipsis(
+                    text,
+                    font_size,
+                    line_height,
+                    attrs,
+                    max_width,
+                    style.tracking,
+                )
             } else {
                 text.to_string()
             };
@@ -344,8 +352,9 @@ impl LinuxRenderer {
         line_height: f32,
         attrs: Attrs<'_>,
         max_width: f32,
+        tracking: f32,
     ) -> String {
-        let full_w = self.measure_unwrapped_width(text, font_size, line_height, attrs);
+        let full_w = self.measure_unwrapped_width(text, font_size, line_height, attrs, tracking);
         if full_w <= max_width {
             return text.to_string();
         }
@@ -364,7 +373,8 @@ impl LinuxRenderer {
                 chars[mid].0
             };
             let candidate = format!("{}{}", &text[..end_byte], ellipsis);
-            let w = self.measure_unwrapped_width(&candidate, font_size, line_height, attrs);
+            let w =
+                self.measure_unwrapped_width(&candidate, font_size, line_height, attrs, tracking);
             if w <= max_width {
                 best = candidate;
                 lo = mid + 1;
@@ -384,6 +394,7 @@ impl LinuxRenderer {
         font_size: f32,
         line_height: f32,
         attrs: Attrs<'_>,
+        tracking: f32,
     ) -> f32 {
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_size, line_height));
         buffer.set_size(&mut self.font_system, None, None);
@@ -392,8 +403,32 @@ impl LinuxRenderer {
         buffer.shape_until_scroll(&mut self.font_system, false);
         buffer
             .layout_runs()
-            .map(|r| r.line_w)
+            .map(|r| r.line_w + tracking_advance(tracking, r.glyphs.len()))
             .fold(0.0f32, f32::max)
+    }
+}
+
+/// How much wider `tracking` makes a run of `count` glyphs, in logical px.
+///
+/// The gap trails each glyph except the last, so a run grows by
+/// `(count - 1) * tracking` — the same growth DirectWrite's character
+/// spacing produces for the uppercase captions the Windows painter tracks.
+fn tracking_advance(tracking: f32, count: usize) -> f32 {
+    if tracking <= 0.0 || count == 0 {
+        return 0.0;
+    }
+    (count.saturating_sub(1)) as f32 * tracking
+}
+
+/// Leftward shift (device px) that keeps a tracked run visually aligned.
+///
+/// cosmic-text has already placed the run by its untracked width, so a
+/// centred or right-aligned run would drift by half or all of the growth.
+fn tracking_alignment_shift(align: TextAlign, advance: f32) -> f32 {
+    match align {
+        TextAlign::Left => 0.0,
+        TextAlign::Center => -advance * 0.5,
+        TextAlign::Right => -advance,
     }
 }
 
@@ -628,7 +663,7 @@ impl Renderer2D for LinuxRenderer {
         let mut width = 0.0f32;
         let mut line_count = 0usize;
         for run in buffer.layout_runs() {
-            width = width.max(run.line_w);
+            width = width.max(run.line_w + tracking_advance(style.tracking, run.glyphs.len()));
             line_count += 1;
         }
         let line_height = buffer.metrics().line_height;
@@ -672,8 +707,17 @@ impl Renderer2D for LinuxRenderer {
         let ca = color[3].clamp(0.0, 1.0);
 
         for run in buffer.layout_runs() {
-            for glyph in run.glyphs.iter() {
-                let physical = glyph.physical((origin_x, origin_y), self.scale);
+            // Tracking is per run and restarts on every line: DirectWrite's
+            // character spacing widens each run by `(n - 1) * tracking`, and
+            // the run is nudged back so centred/right text stays put.
+            let advance = tracking_advance(style.tracking, run.glyphs.len());
+            let shift = tracking_alignment_shift(style.align, advance) * self.scale;
+            let step = style.tracking.max(0.0) * self.scale;
+            for (index, glyph) in run.glyphs.iter().enumerate() {
+                let physical = glyph.physical(
+                    (origin_x + shift + index as f32 * step, origin_y),
+                    self.scale,
+                );
                 let Some(image) = self
                     .swash_cache
                     .get_image(&mut self.font_system, physical.cache_key)
@@ -1015,5 +1059,89 @@ mod tests {
             .filter(|px| px[3] > 0)
             .count();
         assert!(lit > 100, "expected rendered glyph coverage, got {lit}");
+    }
+
+    /// Horizontal extent of the pixels a run of text actually lit.
+    fn lit_extent(renderer: &LinuxRenderer) -> (i32, i32, usize) {
+        let width = renderer.pixmap().width() as i32;
+        let mut min_x = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut lit = 0usize;
+        for (index, px) in renderer
+            .pixmap()
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            if px[3] == 0 {
+                continue;
+            }
+            lit += 1;
+            let x = index as i32 % width;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+        }
+        (min_x, max_x, lit)
+    }
+
+    #[test]
+    fn tracking_widens_measured_text_by_one_gap_per_glyph() {
+        let mut renderer = LinuxRenderer::new_hermetic();
+        let base = TextStyle {
+            family: Some("Geist".to_string()),
+            size: 11.0,
+            weight: FontWeight::ExtraBold,
+            ..Default::default()
+        };
+        let tracked = TextStyle {
+            tracking: 1.7,
+            ..base.clone()
+        };
+        let text = "CONTEXT WINDOW";
+
+        let plain = renderer.measure_text(text, &base, 2000.0).width;
+        let spaced = renderer.measure_text(text, &tracked, 2000.0).width;
+        let expected = (text.chars().count() - 1) as f32 * 1.7;
+        assert!(
+            (spaced - plain - expected).abs() < 1.0,
+            "tracked {spaced} vs untracked {plain}: expected +{expected}"
+        );
+    }
+
+    #[test]
+    fn tracked_text_draws_wider_inside_a_clip_rect() {
+        let text = "ON DECK";
+        let rect = Rect::new(0.0, 0.0, 300.0, 24.0);
+        let base = TextStyle {
+            family: Some("Geist".to_string()),
+            size: 11.0,
+            weight: FontWeight::ExtraBold,
+            ..Default::default()
+        };
+        let tracked = TextStyle {
+            tracking: 1.7,
+            ..base.clone()
+        };
+
+        let draw = |style: &TextStyle| {
+            let mut renderer = LinuxRenderer::new_hermetic();
+            renderer.begin_frame(320, 32, 1.0);
+            renderer.clear([0.0, 0.0, 0.0, 0.0]);
+            renderer.push_clip_rect(Rect::new(0.0, 0.0, 310.0, 30.0));
+            renderer.draw_text(text, style, rect, [1.0, 1.0, 1.0, 1.0]);
+            renderer.pop_clip_rect();
+            renderer.end_frame();
+            lit_extent(&renderer)
+        };
+
+        let (_, plain_right, plain_lit) = draw(&base);
+        let (_, spaced_right, spaced_lit) = draw(&tracked);
+        assert!(plain_lit > 50 && spaced_lit > 50, "glyphs went missing");
+        assert!(
+            spaced_right - plain_right >= 6,
+            "tracked run should reach {spaced_right}, untracked reached {plain_right}"
+        );
     }
 }

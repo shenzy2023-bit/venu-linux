@@ -59,6 +59,9 @@ enum PollOutcome {
 struct PollerState {
     stop: bool,
     enabled: bool,
+    /// The desktop session is locked: nothing is on screen and nothing may be
+    /// spent on it, so no `codexbar` child is spawned until it unlocks.
+    paused: bool,
     interval: Duration,
     providers: Vec<String>,
     dirty: bool,
@@ -78,6 +81,7 @@ impl UsagePoller {
             Mutex::new(PollerState {
                 stop: false,
                 enabled: cfg.codexbar_enabled,
+                paused: false,
                 interval: Duration::from_secs(cfg.safe_poll_interval_secs()),
                 providers: cfg.providers.clone(),
                 dirty: true,
@@ -122,6 +126,35 @@ impl UsagePoller {
         state.dirty = true;
         state.codexbar_available = true;
         cv.notify_all();
+    }
+
+    /// Pauses polling while the desktop session is locked, and resumes it.
+    ///
+    /// A locked session shows no usage face, and `codexbar` is a fresh process
+    /// per provider per poll, so there is nothing worth spending on it. A
+    /// resume marks the state dirty: the notch wants current numbers the moment
+    /// the lock screen goes away, not one interval later.
+    pub fn set_paused(&self, paused: bool) {
+        let (lock, cv) = &*self.shared;
+        let Ok(mut state) = lock.lock() else {
+            return;
+        };
+        if state.paused == paused {
+            return;
+        }
+        state.paused = paused;
+        if !paused {
+            state.dirty = true;
+            // The pause can have hidden a missing-binary backoff whose flag
+            // would otherwise keep the gate shut now: re-check `$PATH`.
+            state.codexbar_available = true;
+        }
+        cv.notify_all();
+    }
+
+    /// Whether polling is currently paused for a locked session.
+    pub fn is_paused(&self) -> bool {
+        self.shared.0.lock().map(|s| s.paused).unwrap_or(false)
     }
 
     /// Returns whether `codexbar` was found on `$PATH`.
@@ -236,6 +269,12 @@ fn poll_targets(providers: &[String]) -> Vec<String> {
     out
 }
 
+/// Whether the loop may poll right now: configured, `codexbar` present, and the
+/// desktop session not locked.
+fn polling_allowed(state: &PollerState) -> bool {
+    state.enabled && state.codexbar_available && !state.paused
+}
+
 fn poller_loop(
     shared: Arc<(Mutex<PollerState>, Condvar)>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -246,7 +285,7 @@ fn poller_loop(
             let Ok(mut state) = lock.lock() else {
                 return;
             };
-            while !state.stop && (!state.enabled || !state.codexbar_available) {
+            while !state.stop && !polling_allowed(&state) {
                 state = match cv.wait(state) {
                     Ok(g) => g,
                     Err(_) => return,
@@ -349,6 +388,18 @@ fn poller_loop(
         if state.stop {
             return;
         }
+        if state.paused {
+            // Locked: no cadence to keep, just wait for the resume (or a
+            // shutdown) instead of spinning through the interval.
+            let Ok(mut state) = cv.wait_while(state, |state| !state.stop && state.paused) else {
+                return;
+            };
+            if state.stop {
+                return;
+            }
+            state.dirty = true;
+            continue;
+        }
         if !state.dirty {
             let _ = cv.wait_timeout(state, interval);
         }
@@ -373,7 +424,9 @@ fn wait_missing_binary_backoff(
         if state.stop {
             return false;
         }
-        if state.dirty || !state.enabled {
+        // A lock screen during the backoff ends the wait: the top of the loop
+        // parks on the pause instead of lingering here.
+        if state.dirty || !state.enabled || state.paused {
             break;
         }
         let now = Instant::now();
@@ -389,7 +442,11 @@ fn wait_missing_binary_backoff(
         return false;
     }
     state.dirty = false;
-    state.codexbar_available = true;
+    // A pause leaves the availability question open: the top of the loop
+    // re-checks `$PATH` once the session unlocks.
+    if !state.paused {
+        state.codexbar_available = true;
+    }
     true
 }
 
@@ -867,6 +924,51 @@ mod tests {
         assert!(state.dirty);
         assert!(state.codexbar_available);
         drop(state);
+        drop(poller);
+    }
+
+    #[test]
+    fn a_locked_session_holds_the_poll_gate_until_it_resumes() {
+        let unlocked = PollerState {
+            stop: false,
+            enabled: true,
+            paused: false,
+            interval: Duration::from_secs(600),
+            providers: vec!["opencodego".to_string()],
+            dirty: false,
+            codexbar_available: true,
+        };
+        assert!(polling_allowed(&unlocked));
+
+        // Locked: nothing the pause does not stop, whatever else says go.
+        assert!(
+            !polling_allowed(&PollerState {
+                paused: true,
+                ..unlocked.clone()
+            }),
+            "a locked session must not spawn codexbar"
+        );
+        // The old gates keep their meaning.
+        assert!(!polling_allowed(&PollerState {
+            enabled: false,
+            ..unlocked.clone()
+        }));
+        assert!(!polling_allowed(&PollerState {
+            codexbar_available: false,
+            ..unlocked.clone()
+        }));
+
+        // The handle flips exactly the flag the gate reads, both ways.
+        let cfg = UsageConfig {
+            codexbar_enabled: false,
+            poll_interval_secs: 600,
+            providers: vec!["opencodego".to_string()],
+        };
+        let poller = UsagePoller::start(&cfg, None);
+        poller.set_paused(true);
+        assert!(poller.is_paused());
+        poller.set_paused(false);
+        assert!(!poller.is_paused());
         drop(poller);
     }
 }

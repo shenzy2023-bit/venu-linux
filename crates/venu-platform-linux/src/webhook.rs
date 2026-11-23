@@ -136,6 +136,36 @@ pub fn ensure_default_webhook_token() -> std::io::Result<String> {
     ensure_webhook_token_at(&default_webhook_token_path())
 }
 
+/// Reads an existing token without creating one.
+///
+/// Settings uses this for its token preview and its Copy token button.
+/// [`ensure_webhook_token_at`] would mint a secret before the server is up and
+/// would hide the "server not started yet" state the page has to report.
+pub fn read_webhook_token_at(path: &Path) -> std::io::Result<String> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "webhook token path must be a regular file",
+        ));
+    }
+    if meta.uid() != current_uid() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "webhook token file is owned by another user",
+        ));
+    }
+    let contents = std::fs::read_to_string(path)?;
+    let token = contents.trim();
+    if token.len() < 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "webhook token file does not contain a valid token",
+        ));
+    }
+    Ok(token.to_string())
+}
+
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
     for i in 0..a.len().max(b.len()) {
@@ -1285,6 +1315,24 @@ mod tests {
         let regenerated = ensure_webhook_token_at(&path).unwrap();
         assert_eq!(regenerated.len(), 64);
         assert_ne!(regenerated, "short-bad");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_webhook_token_never_mints_a_token_for_the_settings_page() {
+        let base = std::env::temp_dir().join(format!("venu-token-read-{}", std::process::id()));
+        let path = base.join(WEBHOOK_TOKEN_NAME);
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(read_webhook_token_at(&path).is_err());
+        assert!(!path.exists(), "reading must not create a token file");
+
+        let token = ensure_webhook_token_at(&path).unwrap();
+        assert_eq!(read_webhook_token_at(&path).unwrap(), token);
+
+        std::fs::write(&path, "not-a-token").unwrap();
+        assert!(read_webhook_token_at(&path).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
     }

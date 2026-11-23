@@ -64,6 +64,9 @@ struct PollerState {
     want_toggles: bool,
     /// Sample now instead of waiting out the cadence.
     dirty: bool,
+    /// Sample every probe this cycle even if no face asks for it: the
+    /// session-lock wake-up, where nothing was visible for a while.
+    force: bool,
     snapshot: SystemSnapshot,
 }
 
@@ -143,6 +146,7 @@ impl SystemPoller {
                 want_stats: false,
                 want_toggles: false,
                 dirty: true,
+                force: false,
                 snapshot: SystemSnapshot::default(),
             }),
             Condvar::new(),
@@ -191,6 +195,22 @@ impl SystemPoller {
         let Ok(mut state) = lock.lock() else {
             return;
         };
+        state.dirty = true;
+        cv.notify_all();
+    }
+
+    /// Asks for one sample of *every* probe, whatever face is visible.
+    ///
+    /// The demand flags exist so nothing is sampled that nobody draws. When the
+    /// session unlocks, the faces that were hidden behind the lock screen come
+    /// back and their numbers must not be the ones from before it, so this asks
+    /// for one full pass regardless of the current demand.
+    pub fn request_full_sample(&self) {
+        let (lock, cv) = &*self.shared;
+        let Ok(mut state) = lock.lock() else {
+            return;
+        };
+        state.force = true;
         state.dirty = true;
         cv.notify_all();
     }
@@ -245,14 +265,14 @@ fn poller_loop(
     let mut first = true;
 
     loop {
-        let (want_stats, want_toggles) = {
+        let (want_stats, want_toggles, force) = {
             let Ok(state) = lock.lock() else {
                 return;
             };
             if state.stop {
                 return;
             }
-            (state.want_stats, state.want_toggles)
+            (state.want_stats, state.want_toggles, state.force)
         };
 
         // Battery first: it is the one reading worth having even with nothing
@@ -262,7 +282,7 @@ fn poller_loop(
             return;
         }
 
-        let stats = if want_stats || first {
+        let stats = if want_stats || first || force {
             let view = probes.stats_view();
             if stop_requested(lock) {
                 return;
@@ -272,7 +292,7 @@ fn poller_loop(
             None
         };
 
-        let toggles = if want_toggles {
+        let toggles = if want_toggles || force {
             let probed = probes.toggles();
             if stop_requested(lock) {
                 return;
@@ -289,6 +309,11 @@ fn poller_loop(
             };
             if state.stop {
                 return;
+            }
+            // Only consume the request we actually served: one raised while
+            // this cycle was probing belongs to the next one.
+            if force {
+                state.force = false;
             }
             let mut snapshot = state.snapshot.clone();
             let mut changed = snapshot.power_state != Some(power);
@@ -531,6 +556,39 @@ mod tests {
             started.elapsed()
         );
         assert!(poller.snapshot().stats_view.is_some());
+        drop(poller);
+    }
+
+    #[test]
+    fn a_full_sample_probes_everything_once_whatever_the_demand_is() {
+        let calls = Arc::new(ProbeCalls::default());
+        let poller = fake_poller(&calls);
+        assert!(wait_until(|| poller.revision() >= 1));
+        thread::sleep(Duration::from_millis(30));
+
+        // Nothing on screen: the switches have not been probed at all.
+        let toggles_before = calls.toggles.load(Ordering::SeqCst);
+        let stats_before = calls.stats.load(Ordering::SeqCst);
+        assert_eq!(toggles_before, 0);
+
+        // The session unlocked: one full pass, demand or not.
+        poller.request_full_sample();
+        assert!(
+            wait_until(|| calls.toggles.load(Ordering::SeqCst) > toggles_before),
+            "the unlock sample must reach the switches"
+        );
+        assert!(calls.stats.load(Ordering::SeqCst) > stats_before);
+        assert_eq!(poller.snapshot().mic, Some(true));
+
+        // One-shot: the next cycle is back on the (empty) demand, or an idle
+        // notch would pay for three subprocesses every ten seconds.
+        let toggles_after = calls.toggles.load(Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            calls.toggles.load(Ordering::SeqCst),
+            toggles_after,
+            "the full sample must not repeat"
+        );
         drop(poller);
     }
 

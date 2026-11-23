@@ -513,6 +513,7 @@ impl SettingsApp {
 
     fn sec_notif_integration(ui: &mut egui::Ui, cfg: &mut AppConfig, _changed: &mut bool) {
         let lang = cfg.language;
+        let port = cfg.notch.notifications.webhook_port;
         Self::section_title(
             ui,
             lang.pick(
@@ -529,27 +530,101 @@ impl SettingsApp {
             .size(11.0)
             .color(theme::text_secondary()),
         );
+        ui.add_space(6.0);
+        // The old example here had no Authorization header, so every
+        // copy-pasted request came back 401 with nothing on screen saying why.
+        ui.label(
+            RichText::new(lang.pick(
+                "Every request carries the local token, which Venu writes to the file below on \
+                 first start (mode 0600, readable only by you). /activity and /usage take the same \
+                 Authorization header. Turning notch notifications off no longer stops this \
+                 server; only closing Venu does.",
+                "\u{0130}stekler, Venu'nun ilk a\u{00e7}\u{0131}l\u{0131}\u{015f}ta a\u{015f}a\u{011f}\u{0131} dosyaya yazd\u{0131}\u{011f}\u{0131} token'\u{0131} ta\u{015f}\u{0131}r (0600, yaln\u{0131}z siz okursunuz). /activity ve /usage ayn\u{0131} Authorization ba\u{015f}l\u{0131}\u{011f}\u{0131}n\u{0131} kullan\u{0131}r. \u{00c7}entik bildirimlerini kapatmak bu sunucuyu art\u{0131}k durdurmaz; yaln\u{0131}zca Venu'yu kapatmak durdurur.",
+            ))
+            .size(11.0)
+            .color(theme::text_tertiary()),
+        );
+        ui.add_space(12.0);
+
+        Self::section_title(ui, lang.pick("LOCAL WEBHOOK", "YEREL WEBHOOK"));
+        let base = format!("http://127.0.0.1:{port}");
+        let socket = crate::webhook::default_unix_socket_path();
+        let token_path = crate::webhook::default_webhook_token_path();
+        Frame::none()
+            .fill(Color32::from_black_alpha(70))
+            .rounding(Rounding::same(8.0))
+            .inner_margin(Margin::same(10.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                Self::webhook_value(
+                    ui,
+                    lang.pick("Base URL", "Temel adres"),
+                    &base,
+                    theme::text_primary(),
+                );
+                Self::webhook_value(
+                    ui,
+                    lang.pick("Unix socket", "Unix soketi"),
+                    &socket.display().to_string(),
+                    theme::text_primary(),
+                );
+                Self::webhook_value(
+                    ui,
+                    lang.pick("Token file", "Token dosyas\u{0131}"),
+                    &token_path.display().to_string(),
+                    theme::text_primary(),
+                );
+                match Self::cached_token_state(ui) {
+                    TokenState::Present { masked } => Self::webhook_value(
+                        ui,
+                        lang.pick("Token", "Token"),
+                        &masked,
+                        theme::text_primary(),
+                    ),
+                    TokenState::Missing => Self::webhook_value(
+                        ui,
+                        lang.pick("Token", "Token"),
+                        lang.pick(
+                            "Not created yet \u{2014} it appears when Venu's local server starts.",
+                            "Hen\u{00fc}z olu\u{015f}turulmad\u{0131} \u{2014} Venu'nun yerel sunucusu ba\u{015f}lay\u{0131}nca gelir.",
+                        ),
+                        CAUTION,
+                    ),
+                }
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(lang.pick("Copy token", "Token'\u{0131} kopyala"))
+                        .on_hover_text(lang.pick(
+                            "Copy the whole token to the clipboard. It is never shown here.",
+                            "Token'\u{0131}n tamam\u{0131}n\u{0131} panoya kopyalar. Burada hi\u{00e7} g\u{00f6}sterilmez.",
+                        ))
+                        .clicked()
+                    {
+                        Self::copy_token(ui, lang);
+                    }
+                    if ui
+                        .button(lang.pick("Copy example", "\u{00d6}rne\u{011f}i kopyala"))
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(webhook_example(port));
+                    }
+                });
+                if let Some((failed, note)) =
+                    ui.data_mut(|d| d.get_temp::<(bool, String)>(Self::webhook_note_id()))
+                {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(note).size(11.0).color(if failed {
+                        CAUTION
+                    } else {
+                        theme::text_tertiary()
+                    }));
+                }
+            });
         ui.add_space(10.0);
 
-        let url = format!(
-            "http://127.0.0.1:{}/notify",
-            cfg.notch.notifications.webhook_port
-        );
-        Self::row_inline(ui, lang.pick("Address", "Adres"), |ui| {
-            if ui.small_button(lang.pick("Copy", "Kopyala")).clicked() {
-                ui.ctx().copy_text(url.clone());
-            }
-            ui.label(
-                RichText::new(&url)
-                    .font(egui::FontId::monospace(11.5))
-                    .color(theme::text_primary()),
-            );
-        });
-
-        let example = format!(
-            "curl -X POST {url} -H \"Content-Type: application/json\" \
-             -d '{{\"app\":\"Build\",\"title\":\"Done\",\"body\":\"All tests passed\"}}'"
-        );
+        let example = webhook_example(port);
+        Self::section_title(ui, lang.pick("EXAMPLE", "\u{00d6}RNEK"));
         Frame::none()
             .fill(Color32::from_black_alpha(70))
             .rounding(Rounding::same(8.0))
@@ -562,18 +637,20 @@ impl SettingsApp {
                             .font(egui::FontId::monospace(10.5))
                             .color(theme::text_secondary()),
                     )
-                    .wrap(),
+                    .wrap()
+                    .selectable(true),
                 );
             });
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui
-                .small_button(lang.pick("Copy example", "\u{00d6}rne\u{011f}i kopyala"))
-                .clicked()
-            {
-                ui.ctx().copy_text(example.clone());
-            }
-        });
+        ui.label(
+            RichText::new(lang.pick(
+                "Paste it into any shell on this PC. It reads the token from the file, so the \
+                 secret never ends up inside a script or a chat message.",
+                "Bu bilgisayardaki herhangi bir kabu\u{011f}a yap\u{0131}\u{015f}t\u{0131}r\u{0131}n. Token'\u{0131} dosyadan okur; gizli de\u{011f}er bir beti\u{011f}e veya sohbete yaz\u{0131}lmaz.",
+            ))
+            .size(11.0)
+            .color(theme::text_tertiary()),
+        );
 
         Self::divider(ui);
         Self::section_title(ui, lang.pick("TRY IT", "DENE"));
@@ -602,6 +679,128 @@ impl SettingsApp {
             }));
         }
     }
+
+    /// One labelled, selectable value inside the local webhook block. Selectable
+    /// rather than a plain label so the path or URL can be copied by hand.
+    fn webhook_value(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
+        ui.label(
+            RichText::new(label)
+                .size(10.5)
+                .color(theme::text_tertiary()),
+        );
+        ui.add_space(2.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(value)
+                    .font(egui::FontId::monospace(10.5))
+                    .color(color),
+            )
+            .wrap()
+            .selectable(true),
+        );
+        ui.add_space(8.0);
+    }
+
+    /// Reads the token file and puts it on the clipboard, reporting either
+    /// outcome inline. The token is read here, handed to the clipboard and
+    /// dropped: it is never stored in UI state, shown, or logged.
+    fn copy_token(ui: &mut egui::Ui, lang: Language) {
+        use venu_core::platform::Clipboard as _;
+        let note = match crate::webhook::read_webhook_token_at(
+            &crate::webhook::default_webhook_token_path(),
+        ) {
+            Ok(token) => match crate::clipboard::LinuxClipboard::new().write_text(&token) {
+                Ok(()) => (
+                    false,
+                    lang.pick("Token copied to the clipboard.", "Token panoya kopyaland\u{0131}.")
+                        .to_owned(),
+                ),
+                Err(err) => (
+                    true,
+                    format!(
+                        "{} {err}",
+                        lang.pick("Could not copy the token:", "Token kopyalanamad\u{0131}:")
+                    ),
+                ),
+            },
+            Err(_) => (
+                true,
+                lang.pick(
+                    "No token file yet \u{2014} start Venu, then try again.",
+                    "Hen\u{00fc}z token dosyas\u{0131} yok \u{2014} Venu'yu ba\u{015f}lat\u{0131}p tekrar deneyin.",
+                )
+                .to_owned(),
+            ),
+        };
+        ui.data_mut(|d| d.insert_temp(Self::webhook_note_id(), note));
+    }
+
+    /// Where the webhook block leaves its last reply.
+    fn webhook_note_id() -> egui::Id {
+        egui::Id::new("webhook_copy_note")
+    }
+
+    /// Reads the token file at most once a second and keeps only the masked
+    /// preview, so the file is not re-read on every frame and the secret never
+    /// sits in UI state.
+    fn cached_token_state(ui: &mut egui::Ui) -> TokenState {
+        let id = egui::Id::new("webhook_token_state");
+        let now = ui.input(|i| i.time);
+        if let Some((at, state)) = ui.data(|d| d.get_temp::<(f64, TokenState)>(id)) {
+            if now - at < 1.0 {
+                return state;
+            }
+        }
+        let contents =
+            crate::webhook::read_webhook_token_at(&crate::webhook::default_webhook_token_path())
+                .ok();
+        let state = TokenState::from_contents(contents.as_deref());
+        ui.data_mut(|d| d.insert_temp(id, (now, state.clone())));
+        state
+    }
+}
+
+/// Characters kept at each end of a token when Settings shows a preview.
+const TOKEN_PREVIEW_EDGE: usize = 4;
+
+/// What the Settings page knows about the webhook token file. It never holds
+/// the whole token: only the preview leaves [`TokenState::from_contents`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TokenState {
+    Present { masked: String },
+    Missing,
+}
+
+impl TokenState {
+    fn from_contents(contents: Option<&str>) -> Self {
+        match contents.map(str::trim).filter(|token| !token.is_empty()) {
+            Some(token) => Self::Present {
+                masked: mask_token(token),
+            },
+            None => Self::Missing,
+        }
+    }
+}
+
+/// The first and last four characters joined by an ellipsis: enough to tell two
+/// tokens apart, never enough to use one. A token too short to leave anything
+/// hidden is masked completely.
+fn mask_token(token: &str) -> String {
+    let chars: Vec<char> = token.trim().chars().collect();
+    if chars.len() <= TOKEN_PREVIEW_EDGE * 2 {
+        return "\u{2022}".repeat(chars.len().max(1));
+    }
+    let head: String = chars[..TOKEN_PREVIEW_EDGE].iter().collect();
+    let tail: String = chars[chars.len() - TOKEN_PREVIEW_EDGE..].iter().collect();
+    format!("{head}\u{2026}{tail}")
+}
+
+/// The copy-paste example for `port`. It reads the token from the file instead
+/// of embedding it, which is what makes it safe to paste into a script.
+fn webhook_example(port: u16) -> String {
+    format!(
+        "TOKEN=$(cat \"$XDG_RUNTIME_DIR/venu-webhook.token\"); curl -H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: application/json' -d '{{\"title\":\"Build done\",\"body\":\"ok\"}}' http://127.0.0.1:{port}/"
+    )
 }
 
 #[cfg(test)]
@@ -625,6 +824,54 @@ mod tests {
         assert_eq!(
             ControlCommand::from_wire(NotifyAction::Clear.command()),
             Some(ControlCommand::NotifyClear)
+        );
+    }
+
+    /// The preview is the only thing the page ever shows of the token, so it
+    /// must not leak the middle of it.
+    #[test]
+    fn token_preview_keeps_only_the_first_and_last_four_characters() {
+        let token = "0123456789abcdef0123456789abcdef";
+        assert_eq!(mask_token(token), "0123\u{2026}cdef");
+        assert!(!mask_token(token).contains("456789ab"));
+
+        // Too short to hide anything between the edges: mask it whole rather
+        // than show most of a short secret.
+        assert_eq!(
+            mask_token("abc123"),
+            "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}"
+        );
+    }
+
+    /// The example has to carry the auth header and use the configured port,
+    /// and it must take the token from the file instead of embedding it.
+    #[test]
+    fn example_reads_the_token_file_and_uses_the_configured_port() {
+        let example = webhook_example(crate::webhook::DEFAULT_WEBHOOK_PORT);
+        assert_eq!(
+            example,
+            "TOKEN=$(cat \"$XDG_RUNTIME_DIR/venu-webhook.token\"); curl -H \"Authorization: Bearer $TOKEN\" -H 'Content-Type: application/json' -d '{\"title\":\"Build done\",\"body\":\"ok\"}' http://127.0.0.1:18923/"
+        );
+        assert!(example.contains("Authorization: Bearer $TOKEN"));
+        assert!(!example.contains("Authorization: Bearer 0"));
+
+        assert!(webhook_example(18924).ends_with("http://127.0.0.1:18924/"));
+    }
+
+    /// A missing (or empty) token file is a state the page reports, not a blank
+    /// preview that looks like a broken copy button.
+    #[test]
+    fn missing_token_file_is_reported_as_a_state() {
+        assert_eq!(TokenState::from_contents(None), TokenState::Missing);
+        assert_eq!(
+            TokenState::from_contents(Some(" \n\t ")),
+            TokenState::Missing
+        );
+        assert_eq!(
+            TokenState::from_contents(Some("0123456789abcdef0123456789abcdef\n")),
+            TokenState::Present {
+                masked: "0123\u{2026}cdef".to_owned()
+            }
         );
     }
 }

@@ -91,6 +91,7 @@ pub fn render_edge_strip_scaled(
         valign: TextVAlign::Center,
         wrap: false,
         ellipsis: false,
+        tracking: 0.0,
     };
 
     // Measure `unit + text` minus `text` so trailing `phrase_spacing` spaces

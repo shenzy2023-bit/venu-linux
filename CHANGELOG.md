@@ -27,6 +27,9 @@ All notable changes to the Linux port of Venu are documented in this file.
 - Dark mode toggle reads the `org.freedesktop.appearance color-scheme` portal and picks a counterpart by brightness, restoring the user's original scheme instead of overwriting it with BreezeDark.
 - Flash overlay and edge marquee honour the output scale (`set_buffer_scale`, physical buffers) and the flash now draws text through the shared renderer.
 - systemd unit: `~/.config` is writable because `plasma-apply-colorscheme`/`kwriteconfig6` must rewrite KDE config; the previous read-only home made the dark-mode toggle open a "not writable" dialog.
+- Font tracking (letter spacing) and the ExtraBold weight are back: `TextStyle.tracking` is honoured by the renderer, `TRACK_LABEL` is used again on the uppercase captions, and 23 upstream ExtraBold headings render at 800.
+- Calendar pod visibility is cached and refreshed by the slow poll instead of sorting events on the paint thread; the session-lock watcher pauses stats/toggles/usage probes while the screen is locked.
+- Webhook settings show the token state (masked), a copy button and a working authenticated `curl` example; the server now starts even when notch notifications are off, so `/activity` and `/usage` keep working.
 - `docs/port/live-qa.md`: the first live Plasma 6 Wayland session driven end-to-end by the agent (hover, wheel, right-click menu, notifications, toast click, pill transport, slide persistence).
 
 ## [v0.6.1-linux.1] - 2026-11-20

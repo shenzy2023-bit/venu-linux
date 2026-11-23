@@ -131,6 +131,9 @@ pub enum FontWeight {
     Medium,
     SemiBold,
     Bold,
+    /// `DWRITE_FONT_WEIGHT_EXTRA_BOLD` (800). Headings use this weight
+    /// upstream; the bundled faces ship an 800 cut for it.
+    ExtraBold,
 }
 
 /// Text formatting options for measurement and drawing.
@@ -144,6 +147,12 @@ pub struct TextStyle {
     pub align: TextAlign,
     pub valign: TextVAlign,
     pub wrap: bool,
+    /// Extra advance added after every glyph on a run, in logical pixels.
+    ///
+    /// This mirrors DirectWrite's character spacing (`set_tracking`): the
+    /// Windows painter widens uppercase micro-headings (`TRACK_LABEL`) so
+    /// they breathe. `0.0` is the untouched layout.
+    pub tracking: f32,
 }
 
 impl Default for TextStyle {
@@ -157,6 +166,7 @@ impl Default for TextStyle {
             align: TextAlign::Left,
             valign: TextVAlign::Top,
             wrap: false,
+            tracking: 0.0,
         }
     }
 }
@@ -364,4 +374,23 @@ pub trait Platform {
     fn dialogs(&self) -> &Self::Dialogs;
     fn clipboard(&mut self) -> &mut Self::ClipboardImpl;
     fn hotkeys(&mut self) -> &mut Self::Hotkeys;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_style_defaults_leave_glyphs_untracked() {
+        let style = TextStyle::default();
+        assert_eq!(style.tracking, 0.0);
+        assert_eq!(style.weight, FontWeight::Normal);
+    }
+
+    #[test]
+    fn extra_bold_is_its_own_weight() {
+        // Upstream headings ask for DWRITE_FONT_WEIGHT_EXTRA_BOLD (800);
+        // collapsing it into Bold would paint them a step lighter.
+        assert_ne!(FontWeight::ExtraBold, FontWeight::Bold);
+    }
 }

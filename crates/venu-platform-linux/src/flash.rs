@@ -478,6 +478,7 @@ fn build_text_part(
         align: TextAlign::Center,
         valign: TextVAlign::Center,
         wrap: true,
+        tracking: 0.0,
     };
 
     let size = renderer.measure_text(text, &style, box_w);
