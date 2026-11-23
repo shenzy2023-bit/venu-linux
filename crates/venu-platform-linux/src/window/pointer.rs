@@ -13,7 +13,7 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use venu_core::config::{InputConfig, MouseTrigger};
+use venu_core::config::{InputConfig, MouseTrigger, SlideKind};
 use venu_core::notch::geom::NotchShape;
 use venu_core::notch::layout::{self, Hit, ShelfRow, Target};
 use venu_core::notch::notify;
@@ -87,6 +87,32 @@ impl LinuxAppLoop {
         if !self.state.is_open() {
             if self.state.editing {
                 self.state.cancel_edit();
+            }
+            // A resting alert toast is its own target: clicking it opens the
+            // notification detail, whatever the configured open gesture is.
+            // Upstream does the same before its gesture check.
+            let toast_id = notify::global_store()
+                .read()
+                .active_toast
+                .as_ref()
+                .map(|toast| toast.notification.id);
+            if let Some(id) = toast_id {
+                let slides = self.cfg.notch.effective_slides();
+                if let Some(index) = slides
+                    .iter()
+                    .position(|slide| *slide == SlideKind::Notifications)
+                {
+                    self.state.active = index;
+                    self.state.selected_notification_id = Some(id);
+                    self.state.pinned = true;
+                    self.state.dirty = true;
+                    let store = notify::global_store();
+                    store.write().mark_read(id);
+                    store.write().dismiss_toast();
+                    self.state.open_sticky();
+                    self.request_redraw();
+                    return;
+                }
             }
             if plain_click_opens(&self.cfg.notch.input) {
                 self.state.open_sticky();

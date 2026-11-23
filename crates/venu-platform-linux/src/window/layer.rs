@@ -29,6 +29,7 @@ use venu_core::notch::geom::{shape_scanline_rects, NotchShape};
 use venu_core::notch::layout;
 use venu_core::notch::paint::Scene;
 use venu_core::notch::scene;
+use venu_core::notch::theme;
 
 use crate::fullscreen::FullscreenMonitor;
 
@@ -278,8 +279,13 @@ impl LinuxAppLoop {
 
         // 2. Blur region via ext_background_effect_v1: inset by 1px to mitigate
         //    the 1px compositor halo observed in Spike 2.
+        //
+        //    Only themes that ask for a blurred backdrop get one: Dark, Light
+        //    and Transparent declare `blur_backdrop: false`, and blurring them
+        //    anyway is what made every theme look like the same frosted slab.
+        let wants_blur = theme::Palette::for_theme(self.cfg.notch.theme).blur_backdrop;
         if let Some((_, ref eff)) = self.blur_effect {
-            let blur_rects = if self.suppressed_by_fullscreen {
+            let blur_rects = if self.suppressed_by_fullscreen || !wants_blur {
                 Vec::new()
             } else {
                 let mut rects = shape_scanline_rects(&shape.inset(1.0));

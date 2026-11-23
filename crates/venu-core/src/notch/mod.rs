@@ -3,6 +3,7 @@
 //! and border effects.
 
 pub mod anim;
+pub mod battery;
 pub mod calendar;
 pub mod effects;
 pub mod geom;

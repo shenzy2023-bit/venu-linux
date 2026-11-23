@@ -195,13 +195,13 @@ fn configure_layer_geometry(
         }
     }
 
-    if config.click_through {
-        let region = compositor.wl_compositor().create_region(qh, ());
-        layer.wl_surface().set_input_region(Some(&region));
-        region.destroy();
-    } else {
-        layer.wl_surface().set_input_region(None);
-    }
+    // Edge strips are decorative and have no pointer handler, so they must
+    // never take input. Claiming the whole strip (the default, `None`) turned
+    // every enabled screen edge into a click-swallowing dead zone while
+    // click-through was off.
+    let region = compositor.wl_compositor().create_region(qh, ());
+    layer.wl_surface().set_input_region(Some(&region));
+    region.destroy();
 
     layer.commit();
 }

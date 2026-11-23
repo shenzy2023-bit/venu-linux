@@ -19,11 +19,38 @@ use venu_core::platform::{
     TextAlign, TextStyle, TextVAlign,
 };
 
-const PLUS_JAKARTA_SANS: &[u8] = include_bytes!("../assets/fonts/PlusJakartaSans.ttf");
-const NOTO_DEVANAGARI: &[u8] = include_bytes!("../assets/fonts/NotoSansDevanagari.ttf");
+const VENU_FACES: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/static/Geist-Regular.ttf"),
+    include_bytes!("../assets/fonts/static/Geist-Medium.ttf"),
+    include_bytes!("../assets/fonts/static/Geist-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/static/Geist-Bold.ttf"),
+    include_bytes!("../assets/fonts/static/Geist-ExtraBold.ttf"),
+    include_bytes!("../assets/fonts/static/GeistMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/static/GeistMono-Medium.ttf"),
+    include_bytes!("../assets/fonts/static/GeistMono-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/static/GeistMono-Bold.ttf"),
+    include_bytes!("../assets/fonts/static/GeistMono-ExtraBold.ttf"),
+    include_bytes!("../assets/fonts/static/PlusJakartaSans-Regular.ttf"),
+    include_bytes!("../assets/fonts/static/PlusJakartaSans-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/static/PlusJakartaSans-Bold.ttf"),
+    include_bytes!("../assets/fonts/static/PlusJakartaSans-ExtraBold.ttf"),
+    include_bytes!("../assets/fonts/static/NotoSansDevanagari-Regular.ttf"),
+    include_bytes!("../assets/fonts/static/NotoSansDevanagari-Bold.ttf"),
+];
 
-/// Default font family name loaded from bundled PlusJakartaSans.ttf.
-const DEFAULT_FONT_FAMILY: &str = "Plus Jakarta Sans";
+/// Default font family name. Geist is what the Windows build ships, and the
+/// static faces above make every weight of it resolvable on Linux too.
+const DEFAULT_FONT_FAMILY: &str = "Geist";
+/// The monospaced face the notch asks for by name (`GEIST_MONO`).
+const MONO_FONT_FAMILY: &str = "Geist Mono";
+
+fn load_venu_faces(db: &mut cosmic_text::fontdb::Database) {
+    for face in VENU_FACES {
+        db.load_font_data(face.to_vec());
+    }
+    db.set_sans_serif_family(DEFAULT_FONT_FAMILY);
+    db.set_monospace_family(MONO_FONT_FAMILY);
+}
 
 /// `tiny-skia` + `cosmic-text` implementation of [`Renderer2D`].
 pub struct LinuxRenderer {
@@ -46,12 +73,9 @@ impl Default for LinuxRenderer {
 impl LinuxRenderer {
     pub fn new() -> Self {
         let mut font_system = FontSystem::new();
-        font_system
-            .db_mut()
-            .load_font_data(PLUS_JAKARTA_SANS.to_vec());
-        font_system
-            .db_mut()
-            .load_font_data(NOTO_DEVANAGARI.to_vec());
+        // Host fonts stay available for scripts the bundled faces do not
+        // cover, but the two families the notch asks for are always ours.
+        load_venu_faces(font_system.db_mut());
         Self::with_font_system(font_system)
     }
 
@@ -64,10 +88,7 @@ impl LinuxRenderer {
     /// faces.
     pub fn new_hermetic() -> Self {
         let mut db = cosmic_text::fontdb::Database::new();
-        db.load_font_data(PLUS_JAKARTA_SANS.to_vec());
-        db.load_font_data(NOTO_DEVANAGARI.to_vec());
-        db.set_sans_serif_family(DEFAULT_FONT_FAMILY);
-        db.set_monospace_family(DEFAULT_FONT_FAMILY);
+        load_venu_faces(&mut db);
         Self::with_font_system(FontSystem::new_with_locale_and_db("en-US".to_string(), db))
     }
 
@@ -107,7 +128,7 @@ impl LinuxRenderer {
         style: &TextStyle,
         max_width: f32,
     ) -> Buffer {
-        self.build_text_buffer(text, style, max_width)
+        self.build_text_buffer(text, style, max_width, f32::INFINITY)
     }
 
     pub(crate) fn get_image(&self, id: ImageId) -> Option<&Pixmap> {
@@ -216,9 +237,34 @@ impl LinuxRenderer {
             .stroke_path(path, &paint, &stroke, transform, clip);
     }
 
-    fn build_text_buffer(&mut self, text: &str, style: &TextStyle, max_width: f32) -> Buffer {
+    /// Resolve a requested family to one the bundled face set actually has.
+    ///
+    /// Older configs carry Windows family names ("Segoe UI", "Microsoft
+    /// YaHei", "Consolas"). cosmic-text would silently shape them with a
+    /// random host face, so fall back to the bundled default instead.
+    fn resolve_family_owned(&self, name: &str) -> String {
+        let known = self.font_system.db().faces().any(|face| {
+            face.families
+                .iter()
+                .any(|(family, _)| family.eq_ignore_ascii_case(name))
+        });
+        if known {
+            name.to_string()
+        } else {
+            DEFAULT_FONT_FAMILY.to_string()
+        }
+    }
+
+    fn build_text_buffer(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        max_width: f32,
+        max_height: f32,
+    ) -> Buffer {
         let font_size = style.size.max(1.0);
         let line_height = (font_size * 1.25).max(1.0);
+
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(font_size, line_height));
 
         let width_opt = if max_width.is_finite() && max_width > 0.0 {
@@ -226,7 +272,12 @@ impl LinuxRenderer {
         } else {
             None
         };
-        buffer.set_size(&mut self.font_system, width_opt, None);
+        let height_opt = if max_height.is_finite() && max_height > 0.0 {
+            Some(max_height)
+        } else {
+            None
+        };
+        buffer.set_size(&mut self.font_system, width_opt, height_opt);
         buffer.set_wrap(
             &mut self.font_system,
             if style.wrap {
@@ -241,7 +292,8 @@ impl LinuxRenderer {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(DEFAULT_FONT_FAMILY);
+            .map(|name| self.resolve_family_owned(name))
+            .unwrap_or_else(|| DEFAULT_FONT_FAMILY.to_string());
 
         let weight = match style.weight {
             FontWeight::Normal => Weight::NORMAL,
@@ -251,7 +303,7 @@ impl LinuxRenderer {
         };
 
         let attrs = Attrs::new()
-            .family(Family::Name(family_name))
+            .family(Family::Name(&family_name))
             .weight(weight)
             .style(if style.italic {
                 Style::Italic
@@ -298,7 +350,7 @@ impl LinuxRenderer {
             return text.to_string();
         }
 
-        let ellipsis = "...";
+        let ellipsis = "\u{2026}";
         let chars: Vec<(usize, char)> = text.char_indices().collect();
         let mut lo = 0usize;
         let mut hi = chars.len();
@@ -572,7 +624,7 @@ impl Renderer2D for LinuxRenderer {
     }
 
     fn measure_text(&mut self, text: &str, style: &TextStyle, max_width: f32) -> Size {
-        let buffer = self.build_text_buffer(text, style, max_width);
+        let buffer = self.build_text_buffer(text, style, max_width, f32::INFINITY);
         let mut width = 0.0f32;
         let mut line_count = 0usize;
         for run in buffer.layout_runs() {
@@ -595,7 +647,7 @@ impl Renderer2D for LinuxRenderer {
             return;
         }
 
-        let buffer = self.build_text_buffer(text, style, rect_w);
+        let buffer = self.build_text_buffer(text, style, rect_w, rect_h);
         let line_count = buffer.layout_runs().count();
         if line_count == 0 {
             return;
@@ -885,8 +937,8 @@ mod tests {
 
         assert_eq!(
             db.faces().count(),
-            2,
-            "hermetic renderer should hold exactly the two bundled faces, got families {:?}",
+            VENU_FACES.len(),
+            "hermetic renderer should hold exactly the bundled faces, got families {:?}",
             families(&renderer)
         );
         for face in db.faces() {
@@ -898,14 +950,34 @@ mod tests {
         }
 
         let names = families(&renderer);
-        assert!(
-            names.iter().any(|n| n == "Plus Jakarta Sans"),
-            "bundled sans face missing, got {names:?}"
-        );
-        assert!(
-            names.iter().any(|n| n == "Noto Sans Devanagari"),
-            "bundled Devanagari face missing, got {names:?}"
-        );
+        for expected in [
+            "Geist",
+            "Geist Mono",
+            "Plus Jakarta Sans",
+            "Noto Sans Devanagari",
+        ] {
+            assert!(
+                names.iter().any(|n| n == expected),
+                "bundled {expected} face missing, got {names:?}"
+            );
+        }
+
+        // Every weight the painter asks for must resolve inside Geist, or
+        // cosmic-text silently swaps in a host face.
+        for weight in [
+            cosmic_text::Weight::NORMAL,
+            cosmic_text::Weight::MEDIUM,
+            cosmic_text::Weight::SEMIBOLD,
+            cosmic_text::Weight::BOLD,
+            cosmic_text::Weight::EXTRA_BOLD,
+        ] {
+            assert!(
+                db.faces().any(|face| {
+                    face.weight == weight && face.families.iter().any(|(name, _)| name == "Geist")
+                }),
+                "Geist has no {weight:?} face"
+            );
+        }
     }
 
     #[test]

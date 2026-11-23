@@ -41,6 +41,7 @@ use wayland_protocols::ext::background_effect::v1::client::{
 
 use venu_core::config::{AppConfig, ClipboardConfig, InputConfig, SlideKind};
 use venu_core::flash::FlashClock;
+use venu_core::notch::battery::{BatteryWatch, Reading};
 use venu_core::notch::calendar;
 use venu_core::notch::geom::NotchShape;
 use venu_core::notch::layout::{self, PodCandidates, Rect};
@@ -300,6 +301,8 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         adaptive_accent: None,
         last_slow_poll: Instant::now() - SLOW_POLL_INTERVAL,
         last_usage_repaint: Instant::now() - USAGE_REPAINT_INTERVAL,
+        battery_watch: BatteryWatch::new(),
+        config_save_due: None,
 
         exit: false,
         first_configure: true,
@@ -448,6 +451,22 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         app.tick_flash(&qh);
         app.sync_edge_overlay_if_needed(&qh);
 
+        // The config documents `active_slide` as "persisted so the notch comes
+        // back showing whatever you last left it on", but only the runtime
+        // state was ever updated. Write it back after a quiet beat so a flick
+        // through the deck produces one save.
+        if app.state.active != app.cfg.notch.active_slide {
+            app.cfg.notch.active_slide = app.state.active;
+            app.config_save_due = Some(Instant::now());
+        }
+        if app
+            .config_save_due
+            .is_some_and(|due| due.elapsed() >= Duration::from_millis(700))
+        {
+            app.cfg.save();
+            app.config_save_due = None;
+        }
+
         if app.needs_redraw && !app.frame_pending {
             app.needs_redraw = false;
             app.draw(&qh);
@@ -524,6 +543,11 @@ pub struct LinuxAppLoop {
     pub(super) last_slow_poll: Instant,
     /// Last time the AI Usage slide asked for a repaint to refresh countdowns.
     pub(super) last_usage_repaint: Instant,
+    /// Battery plug/unplug and low-charge toasts.
+    pub(super) battery_watch: BatteryWatch,
+    /// When the resting slide last changed, so the new face is written back to
+    /// the config after a short quiet period instead of on every scroll.
+    pub(super) config_save_due: Option<Instant>,
 
     pub(super) exit: bool,
     pub(super) first_configure: bool,
@@ -674,6 +698,7 @@ impl LinuxAppLoop {
             clipboard_count: self.clipboard_history.len(),
             status_items: self.cfg.status.items.len(),
             notif_count,
+            media_has_session: self.media_snapshot.has_session,
         }
     }
 
@@ -711,13 +736,17 @@ impl LinuxAppLoop {
                     Some(2) => NotificationLevel::Warning,
                     _ => NotificationLevel::Info,
                 };
+                // Native desktop notifications are never filtered by the
+                // webhook allow-list: that list exists to mute chatty scripts,
+                // not the user's own apps. Upstream enforces the same split
+                // (`native_notifications_are_not_filtered_by_webhook_app_rules`).
                 guard.push(
                     &item.app_name,
                     &item.summary,
                     &item.body,
                     level,
                     toast_dur,
-                    &self.cfg.notch.notifications.allowed_apps,
+                    &[],
                 );
             }
             changed = true;
@@ -1035,6 +1064,29 @@ impl LinuxAppLoop {
             if stats != self.stats_view {
                 self.stats_view = stats;
                 changed = true;
+            }
+        }
+
+        // Power alerts are independent of the Stats face: the charger going in
+        // or out matters whatever the notch is showing.
+        if let Some(power) = snapshot.power_state {
+            if let Some(pct) = power.battery_percent {
+                let reading = Reading {
+                    on_ac: power.on_ac,
+                    pct,
+                };
+                if let Some((title, body, level)) = self.battery_watch.observe(
+                    &self.cfg.notch.battery,
+                    self.cfg.language,
+                    reading,
+                    Instant::now(),
+                ) {
+                    let secs = self.cfg.notch.notifications.toast_duration_secs;
+                    notify::global_store()
+                        .write()
+                        .push("Battery", &title, &body, level, secs, &[]);
+                    changed = true;
+                }
             }
         }
 

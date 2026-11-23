@@ -14,7 +14,10 @@ use crate::platform::PowerState;
 /// Extra hover slop around the notch silhouette, in logical pixels.
 pub const HOVER_SLOP: f32 = 4.0;
 /// Peak horizontal growth of the closed pill under the cursor.
-pub const PEEK_GROW_W: f32 = 6.0;
+///
+/// Kept in step with the Windows backend (`venu-src/src/notch/window.rs`): a
+/// silent 10 → 6 drift here made the hover peek noticeably smaller on Linux.
+pub const PEEK_GROW_W: f32 = 10.0;
 /// Peak vertical growth of the closed pill under the cursor.
 pub const PEEK_GROW_H: f32 = 2.0;
 
@@ -27,6 +30,9 @@ pub struct TargetContext {
     pub clipboard_count: usize,
     pub status_items: usize,
     pub notif_count: usize,
+    /// Whether a media session owns the pill; the closed pill's transport
+    /// buttons only exist when one does.
+    pub media_has_session: bool,
 }
 
 /// Return `value` clamped up to `floor` when non-zero, otherwise `base`.
@@ -233,6 +239,23 @@ pub fn hit_targets(
         return out;
     };
     let raw = geom::slide_body(shape);
+
+    // Closed pill: the resting Now Playing face draws prev / play-pause / next.
+    // Without these targets the buttons were painted but unreachable.
+    if !state.is_open() && slide == SlideKind::Media && ctx.media_has_session {
+        let (split_l, split_r) = state.split_widths();
+        let face = NotchShape {
+            left: shape.left + split_l,
+            right: shape.right - split_r,
+            ..shape
+        };
+        if face.width() >= crate::notch::paint::PILL_CONTROLS_MIN_W {
+            for (i, (x, y, r)) in geom::pill_media_buttons(face).into_iter().enumerate() {
+                out.push(Target::round(Hit::Pill(i as u8), (x, y, r - 2.0)));
+            }
+        }
+    }
+
     match slide {
         SlideKind::Media => {
             for (i, button) in geom::media_transport_buttons(raw).into_iter().enumerate() {
@@ -618,6 +641,44 @@ mod tests {
                 .count(),
             4
         );
+    }
+
+    #[test]
+    fn closed_pill_media_controls_are_hit_testable() {
+        let mut cfg = slide_cfg(vec![SlideKind::Media]);
+        // The controls only fit from PILL_CONTROLS_MIN_W up.
+        cfg.notch.collapsed_width = 320;
+        let state = state_at(&cfg, 0, 0.0);
+        let shape = current_shape(&cfg, &state, 1000.0);
+
+        let without = hit_targets(&cfg, &state, shape, TargetContext::default());
+        assert!(!without.iter().any(|t| matches!(t.hit, Hit::Pill(_))));
+
+        let ctx = TargetContext {
+            media_has_session: true,
+            ..TargetContext::default()
+        };
+        let with = hit_targets(&cfg, &state, shape, ctx);
+        assert_eq!(
+            with.iter()
+                .filter(|t| matches!(t.hit, Hit::Pill(_)))
+                .count(),
+            3,
+            "prev / play-pause / next must be clickable while resting on media"
+        );
+
+        // Opening the panel hands the transport to the Media slide's own row.
+        let open = state_at(&cfg, 0, 1.0);
+        let open_shape = current_shape(&cfg, &open, 1000.0);
+        let open_targets = hit_targets(&cfg, &open, open_shape, ctx);
+        assert!(!open_targets.iter().any(|t| matches!(t.hit, Hit::Pill(_))));
+    }
+
+    #[test]
+    fn closed_pill_peek_growth_matches_windows() {
+        // Silent drift from the Windows backend changes the hover feel; pin it.
+        assert_eq!(PEEK_GROW_W, 10.0);
+        assert_eq!(PEEK_GROW_H, 2.0);
     }
 
     #[test]

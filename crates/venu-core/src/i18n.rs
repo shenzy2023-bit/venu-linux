@@ -173,6 +173,42 @@ impl NotchStrings {
         }
     }
 
+    /// Title and body for the "charger plugged in" alert.
+    pub fn battery_charging(&self, pct: u8) -> (String, String) {
+        match self.lang {
+            Language::En => ("Charging".to_owned(), format!("Plugged in at {pct}%.")),
+            Language::Tr => (
+                "\u{015E}arj oluyor".to_owned(),
+                format!("Prize tak\u{0131}ld\u{0131}: %{pct}."),
+            ),
+        }
+    }
+
+    /// Title and body for the "charger unplugged" alert.
+    pub fn battery_unplugged(&self, pct: u8) -> (String, String) {
+        match self.lang {
+            Language::En => ("On battery".to_owned(), format!("Unplugged at {pct}%.")),
+            Language::Tr => (
+                "Pilde".to_owned(),
+                format!("Prize \u{00E7}\u{0131}kar\u{0131}ld\u{0131}: %{pct}."),
+            ),
+        }
+    }
+
+    /// Title and body for the low-battery warning.
+    pub fn battery_low(&self, pct: u8) -> (String, String) {
+        match self.lang {
+            Language::En => (
+                "Battery low".to_owned(),
+                format!("{pct}% left. Time to plug in."),
+            ),
+            Language::Tr => (
+                "Pil azald\u{0131}".to_owned(),
+                format!("%{pct} kald\u{0131}. Prize tak."),
+            ),
+        }
+    }
+
     /// Formats "TODAY / Tmrw / Weekday" for calendar rows.
     pub const fn day_word(&self, day_delta: i64, weekday: usize) -> &'static str {
         match day_delta {

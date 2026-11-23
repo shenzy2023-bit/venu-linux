@@ -71,7 +71,14 @@ impl AudioControl for LinuxAudioControl {
 }
 
 fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let output = Command::new(program).args(args).output().ok()?;
+    // `pactl` is localised (`Mute: hayır` in Turkish), so pin the child's
+    // locale instead of teaching every parser every translation.
+    let output = Command::new(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -81,6 +88,8 @@ fn run_stdout(program: &str, args: &[&str]) -> Option<String> {
 fn run_ok(program: &str, args: &[&str]) -> bool {
     Command::new(program)
         .args(args)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .output()
         .is_ok_and(|o| o.status.success())
 }
