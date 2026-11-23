@@ -21,7 +21,7 @@
 ---
 
 ## Status Legend
-- **Verified:** Backed by automated test suites (`RUSTFLAGS="-D warnings" cargo test --workspace --locked --offline` passing **295** tests: core 158, linux 105, golden 13, renderer 7, e2e 6, CLI 6), deterministic **hermetic** golden image comparisons in `docs/port/spikes/golden/*.png` rendered through `LinuxRenderer::new_hermetic()` from only the bundled faces (no host font scan; regeneration gated behind `UPDATE_GOLDEN=1`), a live session run recorded in [`live-qa.md`](live-qa.md), or smoke runs (`target/release/venu --smoke-secs 3`).
+- **Verified:** Backed by automated test suites (`RUSTFLAGS="-D warnings" cargo test --workspace --locked --offline` passing **296** tests: core 158, linux 106, golden 13, renderer 7, e2e 6, CLI 6), deterministic **hermetic** golden image comparisons in `docs/port/spikes/golden/*.png` rendered through `LinuxRenderer::new_hermetic()` from only the bundled faces (no host font scan; regeneration gated behind `UPDATE_GOLDEN=1`), a live session run recorded in [`live-qa.md`](live-qa.md), or smoke runs (`target/release/venu --smoke-secs 3`).
 - **Implemented (Needs Live Check):** Implemented in code; requires live interactive hardware or user environment to validate behavior.
 - **Intentional Substitution:** Replaced with native Linux equivalent matching the feature intent and API contract.
 - **Limited by Wayland:** Protocol-level security isolation under Wayland Layer-Shell prevents identical global behavior without compositor extensions.

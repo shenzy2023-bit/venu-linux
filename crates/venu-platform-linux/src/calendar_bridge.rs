@@ -1,11 +1,10 @@
 //! Linux platform bridge for `venu_core::notch::calendar`.
 //!
 //! Registers an `ureq`-based HTTP(S) `.ics` feed fetcher and a local UTC
-//! offset provider backed by `date +%z` (cached for 60 seconds so DST changes
-//! are picked up without spawning on every frame).
+//! offset provider backed by libc's `localtime_r` (cached for 60 seconds so DST
+//! changes are picked up without a syscall on every frame).
 
 use std::io::Read;
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -105,12 +104,29 @@ pub fn local_utc_offset_mins() -> i64 {
 }
 
 fn query_system_utc_offset_mins() -> Option<i64> {
-    let output = Command::new("date").arg("+%z").output().ok()?;
-    if !output.status.success() {
-        return None;
+    // `date +%z` silently yields UTC when the binary is missing or PATH is
+    // empty (Flatpak, hardened services), shifting every meeting by hours.
+    // libc reads the same timezone database the process already uses.
+    #[cfg(unix)]
+    {
+        // SAFETY: `time` and `localtime_r` write into a stack `tm` and are
+        // safe to call with a null `time_t` output pointer.
+        unsafe {
+            let now = libc::time(std::ptr::null_mut());
+            if now == -1 {
+                return None;
+            }
+            let mut tm: libc::tm = std::mem::zeroed();
+            if libc::localtime_r(&now, &mut tm).is_null() {
+                return None;
+            }
+            Some(tm.tm_gmtoff / 60)
+        }
     }
-    let stdout = std::str::from_utf8(&output.stdout).ok()?;
-    parse_tz_offset(stdout)
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 /// Return `true` if any of `events` is a non-all-day meeting running now or starting within `lead_mins`.

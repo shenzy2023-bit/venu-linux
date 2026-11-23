@@ -4035,6 +4035,7 @@ dependencies = [
  "egui",
  "image",
  "ksni",
+ "libc",
  "notify",
  "nvml-wrapper",
  "parking_lot",

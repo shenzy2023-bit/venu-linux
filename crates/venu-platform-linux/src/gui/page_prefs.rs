@@ -7,18 +7,16 @@ use venu_core::Language;
 
 use super::{color_picker, theme, PageCtx, SettingsApp, ToggleExt, ACCENT_PRESETS};
 
+/// Autostart is written by the platform module, never by a second ad-hoc
+/// writer: this page used to emit `Exec=<path>` unquoted and without
+/// `--startup`, so a path containing a space broke the entry and the quiet
+/// launch marker was lost.
 mod linux_autostart {
-    use std::path::PathBuf;
-
-    fn desktop_path() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-        Some(base.join("autostart").join("venu.desktop"))
-    }
+    use crate::autostart::LinuxAutostart;
+    use venu_core::platform::Autostart;
 
     pub fn is_enabled() -> bool {
-        desktop_path().is_some_and(|p| p.exists())
+        LinuxAutostart::new().is_enabled()
     }
 
     pub fn registered_command() -> Option<String> {
@@ -27,25 +25,11 @@ mod linux_autostart {
     }
 
     pub fn enable() -> Result<(), String> {
-        let path =
-            desktop_path().ok_or_else(|| "cannot determine XDG config directory".to_owned())?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let exe = registered_command().unwrap_or_else(|| "venu".to_owned());
-        let contents = format!(
-            "[Desktop Entry]\nType=Application\nName=Venu\nExec={exe}\nX-GNOME-Autostart-enabled=true\n"
-        );
-        std::fs::write(&path, contents).map_err(|e| e.to_string())
+        LinuxAutostart::new().set_enabled(true)
     }
 
     pub fn disable() -> Result<(), String> {
-        if let Some(path) = desktop_path() {
-            if path.exists() {
-                std::fs::remove_file(path).map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(())
+        LinuxAutostart::new().set_enabled(false)
     }
 }
 

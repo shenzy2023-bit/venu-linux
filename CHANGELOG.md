@@ -16,6 +16,9 @@ All notable changes to the Linux port of Venu are documented in this file.
 - The resting slide is written back to `config.json` after a quiet beat, as the config documentation promised.
 - `pactl` is queried with `LC_ALL=C`, so a Turkish locale can no longer make the mute switch read `None`.
 - The hover peek growth is back to the Windows value (10 px, was drifts to 6 px).
+- GPU stats fall back to DRM sysfs (`gpu_busy_percent`) when NVML is unavailable, so AMD machines are no longer blank.
+- Autostart is written only by the platform module; the Settings page used to emit an unquoted `Exec=` line without `--startup`, which broke paths containing spaces.
+- Calendar timezone offset comes from `localtime_r` instead of shelling out to `date`, so a missing `date`/PATH can no longer silently shift every event by hours.
 
 ### Added
 - `docs/port/live-qa.md`: the first live Plasma 6 Wayland session driven end-to-end by the agent (hover, wheel, right-click menu, notifications, toast click, pill transport, slide persistence).

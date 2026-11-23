@@ -8,6 +8,25 @@ use venu_core::platform::{StatsSnapshot, SystemStats};
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
+/// Read the busiest GPU's utilization from DRM sysfs.
+///
+/// AMD exposes `device/gpu_busy_percent`; Intel does not expose an equivalent
+/// file, so those machines keep reporting `None` rather than a made-up value.
+/// NVML is preferred when it is available because it covers NVIDIA too.
+pub fn read_sysfs_gpu_percent(drm_root: &std::path::Path) -> Option<f32> {
+    let entries = std::fs::read_dir(drm_root).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path().join("device").join("gpu_busy_percent");
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        if let Ok(value) = text.trim().parse::<f32>() {
+            return Some(value.clamp(0.0, 100.0));
+        }
+    }
+    None
+}
+
 /// Samples global CPU utilization, physical RAM usage, and NVIDIA GPU usage.
 pub struct LinuxSystemStats {
     system: System,
@@ -34,10 +53,14 @@ impl LinuxSystemStats {
     }
 
     fn sample_gpu(&self) -> Option<f32> {
-        let nvml = self.nvml.as_ref()?;
-        let device = nvml.device_by_index(0).ok()?;
-        let rates = device.utilization_rates().ok()?;
-        Some(rates.gpu as f32)
+        if let Some(nvml) = self.nvml.as_ref() {
+            if let Ok(device) = nvml.device_by_index(0) {
+                if let Ok(rates) = device.utilization_rates() {
+                    return Some(rates.gpu as f32);
+                }
+            }
+        }
+        read_sysfs_gpu_percent(std::path::Path::new("/sys/class/drm"))
     }
 
     #[cfg(test)]
@@ -87,11 +110,29 @@ mod tests {
     }
 
     #[test]
-    fn sample_without_nvml_returns_none_gpu_cleanly() {
+    fn sysfs_gpu_percent_reads_amd_busy_file() {
+        let root = std::env::temp_dir().join(format!("venu-gpu-{}", std::process::id()));
+        let device = root.join("card0").join("device");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(device.join("gpu_busy_percent"), "37\n").unwrap();
+        assert_eq!(read_sysfs_gpu_percent(&root), Some(37.0));
+
+        std::fs::write(device.join("gpu_busy_percent"), "250\n").unwrap();
+        assert_eq!(read_sysfs_gpu_percent(&root), Some(100.0));
+
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(read_sysfs_gpu_percent(&root), None);
+    }
+
+    #[test]
+    fn sample_without_nvml_still_reports_cpu_and_ram() {
         let mut stats = LinuxSystemStats::new_without_nvml();
         let snap = stats.sample();
-        assert!(snap.gpu_percent.is_none());
         assert!(snap.ram_total_gb > 0.0);
         assert!((0.0..=100.0).contains(&snap.cpu_percent));
+        if let Some(gpu) = snap.gpu_percent {
+            // AMD machines may still provide sysfs even without NVML.
+            assert!((0.0..=100.0).contains(&gpu));
+        }
     }
 }
