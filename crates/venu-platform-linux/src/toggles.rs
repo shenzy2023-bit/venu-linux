@@ -1,8 +1,13 @@
-//! Linux Quick Toggles: KDE Plasma dark mode and D-Bus ScreenSaver keep-awake.
+//! Linux Quick Toggles: KDE Plasma dark mode and keep-awake inhibition.
+//!
+//! Keep-awake prefers `org.freedesktop.login1.Manager.Inhibit` (`idle`) because
+//! it only delays idle-triggered sleep; `org.freedesktop.ScreenSaver.Inhibit`
+//! also suppresses the session lock, so it is used only when logind is missing.
 
 use std::process::Command;
 
 use zbus::blocking::Connection;
+use zbus::zvariant::OwnedFd;
 
 const DARK_SCHEME: &str = "BreezeDark";
 const LIGHT_SCHEME: &str = "BreezeLight";
@@ -11,11 +16,63 @@ const SCREENSAVER_DEST: &str = "org.freedesktop.ScreenSaver";
 const SCREENSAVER_PATH: &str = "/org/freedesktop/ScreenSaver";
 const SCREENSAVER_IFACE: &str = "org.freedesktop.ScreenSaver";
 
+const LOGIN1_DEST: &str = "org.freedesktop.login1";
+const LOGIN1_PATH: &str = "/org/freedesktop/login1";
+const LOGIN1_MANAGER_IFACE: &str = "org.freedesktop.login1.Manager";
+
+/// Restricts the inhibitor to idle handling, i.e. it blocks the idle action
+/// (automatic sleep) instead of `sleep`, which would also fight an explicit
+/// suspend request, and instead of the ScreenSaver interface, which locks.
+const LOGIN1_WHAT: &str = "idle";
+/// `block` (not `delay`) so the idle action is cancelled while the toggle is on.
+const LOGIN1_MODE: &str = "block";
+const KEEP_AWAKE_WHO: &str = "Venu";
+/// Shown by `systemd-inhibit --list` and logind's own diagnostics.
+const KEEP_AWAKE_REASON: &str = "Venu: keep awake";
+
+/// An active keep-awake inhibition; releasing it ends the lock.
+#[derive(Debug)]
+enum Inhibition {
+    /// logind hands back a file descriptor: keeping it open holds the lock and
+    /// closing it releases the lock, so it must outlive the toggle.
+    Logind(OwnedFd),
+    /// ScreenSaver cookie that has to be handed to `UnInhibit`.
+    ScreenSaver(u32),
+}
+
+impl Inhibition {
+    /// Releases the inhibition, reporting why it could not be released.
+    fn release(self) -> Result<(), String> {
+        match self {
+            Self::Logind(fd) => {
+                // Closing the fd *is* the documented release operation.
+                drop(fd);
+                Ok(())
+            }
+            Self::ScreenSaver(cookie) => {
+                let conn = Connection::session().map_err(|e| {
+                    format!("D-Bus session bus unavailable to release keep-awake: {e}")
+                })?;
+                conn.call_method(
+                    Some(SCREENSAVER_DEST),
+                    SCREENSAVER_PATH,
+                    Some(SCREENSAVER_IFACE),
+                    "UnInhibit",
+                    &(cookie,),
+                )
+                .map_err(|e| format!("ScreenSaver.UnInhibit failed: {e}"))?;
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Manages Linux desktop quick toggles (dark mode and keep-awake).
 #[derive(Debug, Default)]
 pub struct LinuxToggles {
-    inhibit_cookie: Option<u32>,
-    keep_awake: bool,
+    /// `Some` only while an inhibitor is actually held, so `is_keep_awake` can
+    /// never claim the desktop stays awake without a real D-Bus handle.
+    keep_awake: Option<Inhibition>,
 }
 
 impl LinuxToggles {
@@ -56,47 +113,30 @@ impl LinuxToggles {
 
     /// Returns whether keep-awake inhibition is currently active.
     pub fn is_keep_awake(&self) -> bool {
-        self.keep_awake
+        self.keep_awake.is_some()
     }
 
-    /// Enables or disables screen-saver/idle inhibition via
-    /// `org.freedesktop.ScreenSaver.Inhibit` / `UnInhibit`.
+    /// Enables or disables keep-awake inhibition.
+    ///
+    /// Unlike the old implementation this does not route through
+    /// `org.freedesktop.ScreenSaver`, whose inhibitor also blocks the session
+    /// lock; the Windows feature only keeps the machine from sleeping. When no
+    /// inhibitor can be taken the call fails and [`Self::is_keep_awake`] stays
+    /// `false` instead of reporting a lock that does not exist.
     pub fn set_keep_awake(&mut self, awake: bool) -> Result<(), String> {
-        if awake == self.keep_awake {
+        if awake == self.is_keep_awake() {
             return Ok(());
         }
 
-        let conn = Connection::session()
-            .map_err(|e| format!("D-Bus session bus unavailable for keep-awake: {e}"))?;
-
         if awake {
-            let reply = conn
-                .call_method(
-                    Some(SCREENSAVER_DEST),
-                    SCREENSAVER_PATH,
-                    Some(SCREENSAVER_IFACE),
-                    "Inhibit",
-                    &("Venu", "Keep awake quick toggle"),
-                )
-                .map_err(|e| format!("ScreenSaver.Inhibit failed: {e}"))?;
-            let cookie: u32 = reply
-                .body()
-                .deserialize()
-                .map_err(|e| format!("invalid Inhibit cookie reply: {e}"))?;
-            self.inhibit_cookie = Some(cookie);
-            self.keep_awake = true;
+            let inhibition = first_working_inhibitor(inhibit_logind, inhibit_screensaver)?;
+            self.keep_awake = Some(inhibition);
         } else {
-            if let Some(cookie) = self.inhibit_cookie.take() {
-                conn.call_method(
-                    Some(SCREENSAVER_DEST),
-                    SCREENSAVER_PATH,
-                    Some(SCREENSAVER_IFACE),
-                    "UnInhibit",
-                    &(cookie,),
-                )
-                .map_err(|e| format!("ScreenSaver.UnInhibit failed: {e}"))?;
+            // Drop the handle first: even if the D-Bus release fails the toggle
+            // must not keep reporting "awake".
+            if let Some(inhibition) = self.keep_awake.take() {
+                inhibition.release()?;
             }
-            self.keep_awake = false;
         }
 
         Ok(())
@@ -105,17 +145,72 @@ impl LinuxToggles {
 
 impl Drop for LinuxToggles {
     fn drop(&mut self) {
-        if let Some(cookie) = self.inhibit_cookie.take() {
-            if let Ok(conn) = Connection::session() {
-                let _ = conn.call_method(
-                    Some(SCREENSAVER_DEST),
-                    SCREENSAVER_PATH,
-                    Some(SCREENSAVER_IFACE),
-                    "UnInhibit",
-                    &(cookie,),
-                );
-            }
+        if let Some(inhibition) = self.keep_awake.take() {
+            let _ = inhibition.release();
         }
+    }
+}
+
+/// Takes a non-locking `idle` inhibitor on the system bus via logind.
+fn inhibit_logind() -> Result<Inhibition, String> {
+    let conn = Connection::system()
+        .map_err(|e| format!("D-Bus system bus unavailable for keep-awake: {e}"))?;
+    let reply = conn
+        .call_method(
+            Some(LOGIN1_DEST),
+            LOGIN1_PATH,
+            Some(LOGIN1_MANAGER_IFACE),
+            "Inhibit",
+            &(LOGIN1_WHAT, KEEP_AWAKE_WHO, KEEP_AWAKE_REASON, LOGIN1_MODE),
+        )
+        .map_err(|e| format!("login1.Manager.Inhibit failed: {e}"))?;
+    let fd: OwnedFd = reply
+        .body()
+        .deserialize()
+        .map_err(|e| format!("invalid Inhibit file descriptor reply: {e}"))?;
+    Ok(Inhibition::Logind(fd))
+}
+
+/// Fallback inhibitor: also blocks the session lock, so only used when logind
+/// is not reachable (containers, non-systemd systems).
+fn inhibit_screensaver() -> Result<Inhibition, String> {
+    let conn = Connection::session()
+        .map_err(|e| format!("D-Bus session bus unavailable for keep-awake: {e}"))?;
+    let reply = conn
+        .call_method(
+            Some(SCREENSAVER_DEST),
+            SCREENSAVER_PATH,
+            Some(SCREENSAVER_IFACE),
+            "Inhibit",
+            &(KEEP_AWAKE_WHO, KEEP_AWAKE_REASON),
+        )
+        .map_err(|e| format!("ScreenSaver.Inhibit failed: {e}"))?;
+    let cookie: u32 = reply
+        .body()
+        .deserialize()
+        .map_err(|e| format!("invalid Inhibit cookie reply: {e}"))?;
+    Ok(Inhibition::ScreenSaver(cookie))
+}
+
+/// Tries the non-locking logind inhibitor first and only falls back to
+/// `org.freedesktop.ScreenSaver` when logind is unavailable.
+///
+/// The bus calls are injected so the fallback decision is unit-testable without
+/// touching a live bus, and so a working logind never causes a ScreenSaver
+/// inhibit (which would take the lock with it).
+fn first_working_inhibitor<H, A, B>(logind: A, screensaver: B) -> Result<H, String>
+where
+    A: FnOnce() -> Result<H, String>,
+    B: FnOnce() -> Result<H, String>,
+{
+    match logind() {
+        Ok(handle) => Ok(handle),
+        Err(logind_error) => screensaver().map_err(|screensaver_error| {
+            format!(
+                "no keep-awake backend available (logind: {logind_error}; \
+                 ScreenSaver: {screensaver_error})"
+            )
+        }),
     }
 }
 
@@ -131,6 +226,7 @@ pub fn parse_dark_scheme(scheme: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
 
     #[test]
     fn detects_dark_and_light_schemes() {
@@ -138,5 +234,46 @@ mod tests {
         assert_eq!(parse_dark_scheme("BreezeLight\n"), Some(false));
         assert_eq!(parse_dark_scheme("BreezeClassic"), Some(false));
         assert_eq!(parse_dark_scheme("   \n"), None);
+    }
+
+    #[test]
+    fn logind_is_preferred_and_screensaver_is_never_touched() {
+        let fell_back = Cell::new(false);
+        let chosen = first_working_inhibitor(
+            || Ok("logind"),
+            || {
+                fell_back.set(true);
+                Ok("screensaver")
+            },
+        );
+        assert_eq!(chosen.ok(), Some("logind"));
+        assert!(
+            !fell_back.get(),
+            "ScreenSaver.Inhibit must not run when logind works; it locks the session"
+        );
+    }
+
+    #[test]
+    fn screensaver_is_used_only_when_logind_fails() {
+        let chosen = first_working_inhibitor(
+            || Err::<&str, _>("logind unavailable".to_string()),
+            || Ok("screensaver"),
+        );
+        assert_eq!(chosen.ok(), Some("screensaver"));
+    }
+
+    #[test]
+    fn no_backend_reports_an_error_instead_of_pretending() {
+        let error = first_working_inhibitor(
+            || Err::<&str, _>("system bus missing".to_string()),
+            || Err("session bus missing".to_string()),
+        )
+        .unwrap_err();
+        assert!(error.contains("system bus missing"), "{error}");
+        assert!(error.contains("session bus missing"), "{error}");
+
+        // Without a live inhibit the toggle must not claim keep-awake.
+        let toggles = LinuxToggles::new();
+        assert!(!toggles.is_keep_awake());
     }
 }

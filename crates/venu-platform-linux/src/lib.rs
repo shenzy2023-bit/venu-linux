@@ -87,6 +87,10 @@ impl OverlayWindow for LinuxOverlayWindow {
 pub type LinuxRenderer2D = LinuxRenderer;
 
 /// Top-level Linux platform backend.
+/// Stable name used by `venu` startup logging without constructing the whole
+/// platform bundle (doing so used to register a second tray icon).
+pub const PLATFORM_NAME: &str = "linux-wayland";
+
 #[derive(Default)]
 pub struct LinuxPlatform {
     window: LinuxOverlayWindow,
@@ -124,7 +128,7 @@ impl Platform for LinuxPlatform {
     type Hotkeys = LinuxGlobalHotkeys;
 
     fn name(&self) -> &'static str {
-        "linux-wayland"
+        PLATFORM_NAME
     }
 
     fn window(&mut self) -> &mut Self::Window {

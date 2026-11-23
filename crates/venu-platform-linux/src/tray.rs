@@ -6,6 +6,7 @@
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::time::{Duration, Instant};
 
 use ksni::blocking::TrayMethods;
 use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
@@ -13,6 +14,12 @@ use venu_core::i18n::{Language, TrayStrings};
 use venu_core::platform::TrayIcon;
 
 const MAX_TRAY_ACTIONS: usize = 64;
+
+/// First wait before retrying a failed StatusNotifierItem registration.
+const RETRY_MIN_DELAY: Duration = Duration::from_secs(2);
+/// Upper bound for that wait, so a long-dead watcher costs almost nothing but a
+/// freshly started plasmashell is still picked up within half a minute.
+const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 
 /// Actions emitted by the system tray icon and its context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,15 +137,60 @@ impl ksni::Tray for VenuTray {
     }
 }
 
+/// Backoff bookkeeping for StatusNotifierItem re-registration.
+///
+/// Deliberately free of D-Bus and clock side effects and driven by an injected
+/// `Instant`, so the timing decision can be unit-tested without a session bus.
+struct RetrySchedule {
+    failures: u32,
+    next_attempt: Option<Instant>,
+}
+
+impl RetrySchedule {
+    fn new() -> Self {
+        Self {
+            failures: 0,
+            next_attempt: None,
+        }
+    }
+
+    /// Wait after `failures` consecutive failed attempts: 2 s, 4 s, 8 s, 16 s,
+    /// then capped at 30 s. Exponential rather than fixed so a watcher that
+    /// never shows up (headless session) is not hammered every couple of
+    /// seconds, while a restarted plasmashell is re-registered quickly.
+    fn delay(failures: u32) -> Duration {
+        let doublings = failures.saturating_sub(1).min(8);
+        (RETRY_MIN_DELAY * (1u32 << doublings)).min(RETRY_MAX_DELAY)
+    }
+
+    fn may_attempt(&self, now: Instant) -> bool {
+        self.next_attempt.is_none_or(|at| now >= at)
+    }
+
+    fn record_success(&mut self) {
+        self.failures = 0;
+        self.next_attempt = None;
+    }
+
+    fn record_failure(&mut self, now: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        self.next_attempt = Some(now + Self::delay(self.failures));
+    }
+}
+
 /// System tray icon and menu for Linux desktops supporting StatusNotifierItem.
 pub struct LinuxTrayIcon {
     handle: Option<ksni::blocking::Handle<VenuTray>>,
+    /// Kept so a retry can hand the rebuilt tray a sender to the same queue.
+    tx: SyncSender<TrayAction>,
     rx: Receiver<TrayAction>,
     pending: VecDeque<TrayAction>,
     visible: bool,
     tooltip: String,
     pinned: bool,
     click_through: bool,
+    language: Language,
+    retry: RetrySchedule,
 }
 
 impl Default for LinuxTrayIcon {
@@ -151,34 +203,73 @@ impl LinuxTrayIcon {
     /// Create and register the StatusNotifierItem tray service.
     ///
     /// If D-Bus or a StatusNotifierWatcher is unavailable (e.g. in headless
-    /// test environments), the tray degrades gracefully to a no-op stub.
+    /// test environments), the tray degrades gracefully to a no-op stub and
+    /// keeps retrying in [`Self::ensure_registered`].
     pub fn new() -> Self {
         let (tx, rx) = mpsc::sync_channel(MAX_TRAY_ACTIONS);
-        let tooltip = TrayStrings::for_lang(Language::En).tooltip.to_owned();
-        let tray = VenuTray {
+        let mut icon = Self {
+            handle: None,
             tx,
-            visible: true,
-            tooltip: tooltip.clone(),
-            pinned: false,
-            click_through: false,
-            language: Language::En,
-            icon: build_ksni_icon(),
-        };
-        let handle = tray.assume_sni_available(true).spawn().ok();
-        Self {
-            handle,
             rx,
             pending: VecDeque::new(),
             visible: true,
-            tooltip,
+            tooltip: TrayStrings::for_lang(Language::En).tooltip.to_owned(),
             pinned: false,
             click_through: false,
+            language: Language::En,
+            retry: RetrySchedule::new(),
+        };
+        icon.ensure_registered();
+        icon
+    }
+
+    /// Build a tray object carrying the current icon state.
+    ///
+    /// Factored out of [`Self::new`] so a retry registers exactly the same
+    /// StatusNotifierItem the first attempt would have (same id, icon, menu
+    /// labels and checkmark state) instead of a bare default instance.
+    fn build_tray(&self) -> VenuTray {
+        VenuTray {
+            tx: self.tx.clone(),
+            visible: self.visible,
+            tooltip: self.tooltip.clone(),
+            pinned: self.pinned,
+            click_through: self.click_through,
+            language: self.language,
+            icon: build_ksni_icon(),
+        }
+    }
+
+    /// Register the tray again when the first attempt could not reach
+    /// `org.kde.StatusNotifierWatcher`.
+    ///
+    /// ksni only starts watching the watcher name once a registration attempt
+    /// succeeded, so starting before plasmashell (or right while it restarts)
+    /// used to leave the tray dead for the whole process — and with it the
+    /// tray-only recovery path for click-through. Retrying on the poll path
+    /// costs one failed D-Bus call per backoff step, and once a registration
+    /// succeeds ksni itself re-registers on watcher restarts.
+    fn ensure_registered(&mut self) {
+        if self.handle.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if !self.retry.may_attempt(now) {
+            return;
+        }
+        match self.build_tray().assume_sni_available(true).spawn() {
+            Ok(handle) => {
+                self.handle = Some(handle);
+                self.retry.record_success();
+            }
+            Err(_) => self.retry.record_failure(now),
         }
     }
 
     /// Synchronize the tray menu labels and tooltip with the active language.
     pub fn set_language(&mut self, language: Language) {
         let tooltip = TrayStrings::for_lang(language).tooltip.to_owned();
+        self.language = language;
         self.tooltip = tooltip.clone();
         if let Some(handle) = &self.handle {
             handle.update(|tray| {
@@ -205,7 +296,11 @@ impl LinuxTrayIcon {
     }
 
     /// Pop the next queued [`TrayAction`], if any.
+    ///
+    /// Also drives the registration retry: the window loop calls this every
+    /// frame, so a tray that failed to start later appears without a timer.
     pub fn poll_action(&mut self) -> Option<TrayAction> {
+        self.ensure_registered();
         self.poll_events();
         self.pending.pop_front()
     }
@@ -344,5 +439,40 @@ mod tests {
         assert_eq!(icon.width, 1);
         assert_eq!(icon.height, 1);
         assert_eq!(icon.data, vec![255, 10, 20, 30]);
+    }
+
+    #[test]
+    fn retry_delay_doubles_and_caps() {
+        assert_eq!(RetrySchedule::delay(1), Duration::from_secs(2));
+        assert_eq!(RetrySchedule::delay(2), Duration::from_secs(4));
+        assert_eq!(RetrySchedule::delay(3), Duration::from_secs(8));
+        assert_eq!(RetrySchedule::delay(4), Duration::from_secs(16));
+        assert_eq!(RetrySchedule::delay(5), RETRY_MAX_DELAY);
+        assert_eq!(RetrySchedule::delay(u32::MAX), RETRY_MAX_DELAY);
+    }
+
+    #[test]
+    fn retry_schedule_gates_attempts_and_resets_after_success() {
+        let start = Instant::now();
+        let mut retry = RetrySchedule::new();
+
+        // The very first attempt is immediate; there is nothing to wait for.
+        assert!(retry.may_attempt(start));
+
+        retry.record_failure(start);
+        assert!(!retry.may_attempt(start + Duration::from_millis(1_999)));
+        assert!(retry.may_attempt(start + RETRY_MIN_DELAY));
+
+        // A second consecutive failure backs off to 4 s even when the caller
+        // polls back immediately after the first delay elapsed.
+        retry.record_failure(start);
+        assert!(!retry.may_attempt(start + RETRY_MIN_DELAY));
+        assert!(retry.may_attempt(start + Duration::from_secs(4)));
+
+        retry.record_success();
+        assert!(
+            retry.may_attempt(start),
+            "a successful registration clears the backoff"
+        );
     }
 }

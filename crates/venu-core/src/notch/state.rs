@@ -95,7 +95,8 @@ pub struct NotchState {
     pub hot_amount: Spring,
     /// The click being acknowledged, if any.
     pub press: Option<Press>,
-    /// Music wave bar heights, 0..1, fed by the window's audio meter.
+    /// Music wave bar heights, 0..1, written by the window on each tick from
+    /// the platform loudness meter, through `notch::audio`'s ballistics.
     pub wave: [f32; layout::WAVE_BARS],
     pub caret_on: bool,
     caret_clock: f32,

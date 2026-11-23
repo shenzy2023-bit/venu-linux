@@ -9,6 +9,53 @@ Type=simple
 ExecStart=%h/.local/bin/venu
 Restart=on-failure
 RestartSec=3
+# Give the layer-shell surface time to be torn down; venu handles SIGTERM
+# and closes its Wayland/D-Bus handles, but never keep the session waiting.
+TimeoutStopSec=5
+
+# --- Sandboxing -----------------------------------------------------------
+# Each setting below was checked against what the overlay actually does:
+# layer-shell surface, Wayland keyboard/pointer, D-Bus (media, notifications,
+# power, status notifier), config under ~/.config/venu, hook/runtime files
+# under ~/.local/share/venu and ~/.cache/venu, sockets in $XDG_RUNTIME_DIR.
+
+# Never let venu or any child (xdg-open, wpctl, glide animation helpers) gain
+# privileges through setuid binaries.
+NoNewPrivileges=true
+
+# venu needs nothing from /tmp: the runtime socket falls back to
+# $XDG_RUNTIME_DIR -> ~/.cache/venu -> /tmp/venu-<uid>, and %t is always set
+# by the user manager, so the private /tmp is never used in practice.
+PrivateTmp=true
+
+# Whole filesystem read-only; the writable paths are the few the app owns
+# (the flatpak-style "strict" profile).
+ProtectSystem=strict
+
+# $HOME is readable (wallpapers, ~/.local/share/fonts, ~/.face) but not
+# writable, so a compromised renderer cannot rewrite dotfiles.
+ProtectHome=read-only
+
+# config.json + recovery copies live in ~/.config/venu (see
+# venu-core/src/config/mod.rs::config_path), hooks and the usage cache in
+# ~/.local/share/venu, IPC/webhook/flash sockets in $XDG_RUNTIME_DIR
+# (%t). ~/.cache/venu is the documented fallback location for those
+# sockets when XDG_RUNTIME_DIR is unset.
+ReadWritePaths=%h/.config/venu %h/.local/share/venu -%h/.cache/venu %t
+
+# No namespace creation: nothing in the app forks containers or user
+# namespaces; xdg-open and shell helpers run as plain processes.
+RestrictNamespaces=true
+
+# Blocks personality(2) changes, so no 32-bit/per-arch ABI tricks.
+LockPersonality=true
+
+# Deliberately NOT `MemoryDenyWriteExecute`: eframe pulls in the OpenGL stack,
+# and both Mesa's llvmpipe shader JIT and the NVIDIA driver create executable
+# mappings at runtime. Enabling it would break the Settings window.
+
+# Native ABI only (no i386 compatibility syscalls).
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=graphical-session.target

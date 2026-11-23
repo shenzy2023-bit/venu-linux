@@ -41,6 +41,7 @@ use wayland_protocols::ext::background_effect::v1::client::{
 
 use venu_core::config::{AppConfig, ClipboardConfig, InputConfig, SlideKind};
 use venu_core::flash::FlashClock;
+use venu_core::notch::audio::WaveMeter;
 use venu_core::notch::battery::{BatteryWatch, Reading};
 use venu_core::notch::calendar;
 use venu_core::notch::geom::NotchShape;
@@ -55,12 +56,12 @@ use venu_core::notch::shelf;
 use venu_core::notch::state::NotchState;
 use venu_core::notch::timer;
 use venu_core::platform::{
-    Clipboard, GlobalHotkeys, ImageData, MediaProvider, MediaSnapshot, NotificationProvider,
-    Renderer2D,
+    AudioControl, Clipboard, GlobalHotkeys, ImageData, MediaProvider, MediaSnapshot,
+    NotificationProvider, Renderer2D,
 };
 
 use crate::audio::LinuxAudioControl;
-use crate::clipboard::LinuxClipboard;
+use crate::clipboard::{self, LinuxClipboard};
 use crate::edge_overlay::EdgeOverlayManager;
 use crate::flash::{flash_preview_signal_path, FlashSurface};
 use crate::fullscreen::FullscreenMonitor;
@@ -285,9 +286,13 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         system_demand: (false, false),
         stats_view: StatsView::default(),
         audio: LinuxAudioControl::new(),
+        wave_meter: WaveMeter::default(),
+        wave_live: false,
         toggles: LinuxToggles::new(),
         toggle_states: ToggleStates::default(),
         clipboard: LinuxClipboard::new(),
+        clipboard_watch: None,
+        clipboard_rx: None,
         clipboard_history: Vec::new(),
         control_ipc,
         hotkeys,
@@ -526,9 +531,20 @@ pub struct LinuxAppLoop {
     pub(super) system_demand: (bool, bool),
     pub(super) stats_view: StatsView,
     pub(super) audio: LinuxAudioControl,
+    /// Envelope follower and sway clock for the live music wave; fed on the
+    /// frame tick from the audio meter and written into `state.wave`.
+    pub(super) wave_meter: WaveMeter,
+    /// Set on each tick when real loudness is being followed, so the frame
+    /// loop keeps sampling at display rate for as long as the wave may move.
+    pub(super) wave_live: bool,
     pub(super) toggles: LinuxToggles,
     pub(super) toggle_states: ToggleStates,
     pub(super) clipboard: LinuxClipboard,
+    /// One long-lived `wl-paste --watch` stream; `None` until the Clipboard
+    /// slide is enabled. Creating it lazily keeps Settings/`--toggle`
+    /// invocations from spawning a child they never use.
+    pub(super) clipboard_watch: Option<clipboard::WatchHandle>,
+    pub(super) clipboard_rx: Option<std::sync::mpsc::Receiver<String>>,
     pub(super) clipboard_history: Vec<String>,
     pub(super) control_ipc: Option<ControlServer>,
     pub(super) hotkeys: LinuxGlobalHotkeys,
@@ -926,6 +942,59 @@ impl LinuxAppLoop {
         }
     }
 
+    /// Keep the clipboard history fed without polling the selection every
+    /// second: one `wl-paste --watch` child streams every change. When the
+    /// watcher is unavailable (no wl-clipboard), fall back to the bounded
+    /// synchronous read.
+    fn refresh_clipboard(&mut self) -> bool {
+        if !self.cfg.notch.clipboard.enabled {
+            self.clipboard_watch = None;
+            self.clipboard_rx = None;
+            return false;
+        }
+
+        if self.clipboard_watch.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = clipboard::start_watch(move |text| {
+                let _ = tx.send(text);
+            });
+            if handle.is_available() {
+                self.clipboard_rx = Some(rx);
+            }
+            self.clipboard_watch = Some(handle);
+        }
+
+        let mut incoming = Vec::new();
+        if let Some(rx) = &self.clipboard_rx {
+            while let Ok(text) = rx.try_recv() {
+                incoming.push(text);
+            }
+        } else if let Some(text) = self.clipboard.read_text() {
+            incoming.push(text);
+        }
+
+        let mut changed = false;
+        let limit = self
+            .cfg
+            .notch
+            .clipboard
+            .max_items
+            .clamp(1, ClipboardConfig::MAX) as usize;
+        for text in incoming {
+            let trimmed = text.trim();
+            if trimmed.is_empty()
+                || self.clipboard_history.first().map(String::as_str) == Some(text.as_str())
+            {
+                continue;
+            }
+            self.clipboard_history.retain(|item| item != &text);
+            self.clipboard_history.insert(0, text);
+            self.clipboard_history.truncate(limit);
+            changed = true;
+        }
+        changed
+    }
+
     fn refresh_slow_poll(&mut self) -> bool {
         self.last_slow_poll = Instant::now();
         let mut changed = false;
@@ -999,24 +1068,8 @@ impl LinuxAppLoop {
             changed = true;
         }
 
-        if self.cfg.notch.clipboard.enabled {
-            if let Some(text) = self.clipboard.read_text() {
-                let trimmed = text.trim();
-                if !trimmed.is_empty()
-                    && self.clipboard_history.first().map(String::as_str) != Some(&text)
-                {
-                    self.clipboard_history.retain(|item| item != &text);
-                    self.clipboard_history.insert(0, text);
-                    let limit = self
-                        .cfg
-                        .notch
-                        .clipboard
-                        .max_items
-                        .clamp(1, ClipboardConfig::MAX) as usize;
-                    self.clipboard_history.truncate(limit);
-                    changed = true;
-                }
-            }
+        if self.refresh_clipboard() {
+            changed = true;
         }
 
         changed
@@ -1127,8 +1180,46 @@ impl LinuxAppLoop {
             || self.state.badge_time > 0.0
             || self.state.effect_time.is_some()
             || self.state.editing
+            || self.wave_live
             || self.menu.is_some()
             || self.painter.take_motion() == Motion::Continuous
+    }
+
+    /// Whether the equaliser is drawn somewhere right now: a media pod, a
+    /// split-pill media segment, the media face on the resting pill, or the
+    /// open Now Playing panel.
+    fn wave_on_screen(&self, scene: &Scene) -> bool {
+        let pod = scene
+            .pods
+            .iter()
+            .flatten()
+            .any(|pod| pod.kind == layout::PodKind::Media && pod.alpha > 0.01);
+        let segment = scene
+            .segments
+            .iter()
+            .flatten()
+            .any(|segment| segment.kind == SlideKind::Media && segment.alpha > 0.01);
+        pod || segment
+            || self.cfg.notch.effective_slides().get(self.state.active) == Some(&SlideKind::Media)
+    }
+
+    /// Advance the equaliser on the frame's own clock — no extra timer.
+    ///
+    /// The bars follow the meter's block RMS through the Windows build's
+    /// ballistics; with nothing playing (or no meter) the envelope falls to
+    /// rest, which is also what keeps the pill still and the loop idle.
+    fn step_wave(&mut self, dt: f32, scene: &Scene) {
+        self.wave_live = self.cfg.notch.media.live_wave
+            && self.media_snapshot.is_playing
+            && self.wave_on_screen(scene);
+        let peak = if self.wave_live {
+            // A missing meter is silence to the envelope, never a reason to
+            // animate a wave that is not backed by sound.
+            Some(self.audio.peak_level().unwrap_or(0.0))
+        } else {
+            None
+        };
+        self.state.wave = self.wave_meter.tick(peak, dt);
     }
 
     fn step_and_paint(&mut self, qh: &QueueHandle<Self>) -> bool {
@@ -1212,6 +1303,7 @@ impl LinuxAppLoop {
             [None, None]
         };
         self.state.step_pods(wanted_pods, dt);
+        self.step_wave(dt, &scene);
 
         // Update hover target highlight when expanded.
         if self.state.is_open() && !menu_up {

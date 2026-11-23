@@ -36,29 +36,221 @@ pub fn active_plasma_wallpaper() -> Option<PathBuf> {
     resolve_wallpaper_path(&raw)
 }
 
-/// Parse `Image=...` from `[Wallpaper][org.kde.image][General]` sections in
-/// `plasma-org.kde.plasma.desktop-appletsrc`.
+/// Wallpaper plugin of a panel containment; a panel never owns the desktop
+/// backdrop even when it carries an `Image=` of its own.
+const PANEL_PLUGIN: &str = "org.kde.panel";
+
+/// Keys wallpaper plugins use for the picture they show, in preference order:
+/// `Image=` is the plain picture, `SlidePaths=` the slideshow folder, `LastVideo=`
+/// the video plugin's last frame source, and `model=` the comma separated frame
+/// list that Librepixel-style dynamic plugins store instead of `Image=`.
+const WALLPAPER_KEYS: &[&str] = &["Image", "SlidePaths", "LastVideo", "model"];
+
+/// One `[A][B]...` section of the appletsrc, with its entries in file order.
+struct AppletsSection {
+    path: Vec<String>,
+    entries: Vec<(String, String)>,
+}
+
+impl AppletsSection {
+    /// Last value wins, matching KDE's INI writer.
+    fn get(&self, key: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// One desktop/panel containment and every wallpaper section below it.
+struct Containment {
+    plugin: Option<String>,
+    wallpaper_plugin: Option<String>,
+    /// `(plugin, entries)` in file order.
+    wallpapers: Vec<(String, Vec<(String, String)>)>,
+}
+
+impl Containment {
+    fn is_panel(&self) -> bool {
+        [self.plugin.as_deref(), self.wallpaper_plugin.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|plugin| plugin.eq_ignore_ascii_case(PANEL_PLUGIN))
+    }
+
+    /// The picture this containment would show, preferring the wallpaper plugin
+    /// the containment actually names so a leftover section from an uninstalled
+    /// plugin cannot win.
+    fn wallpaper_value(&self) -> Option<String> {
+        let active = self.wallpaper_plugin.as_deref();
+        let (preferred, rest): (Vec<_>, Vec<_>) = self
+            .wallpapers
+            .iter()
+            .partition(|(plugin, _)| Some(plugin.as_str()) == active);
+        preferred
+            .into_iter()
+            .chain(rest)
+            .find_map(|(_, entries)| group_value(entries))
+    }
+}
+
+/// Parse the active wallpaper out of `plasma-org.kde.plasma.desktop-appletsrc`.
+///
+/// The file is plugin-agnostic: the desktop containment can run
+/// `org.kde.image`, a slideshow, a video or a third-party dynamic wallpaper, and
+/// each stores its picture under `[Containments][N][Wallpaper][<plugin>][General]`
+/// with a different key. Panel containments are skipped even when they carry an
+/// `Image=` — they draw the panel background, not the desktop.
 pub fn parse_plasma_wallpaper_rc(contents: &str) -> Option<String> {
-    let mut in_image_section = false;
+    let sections = parse_applets_sections(contents);
+    let mut containments: Vec<(String, Containment)> = Vec::new();
+
+    for section in &sections {
+        let Some((id, kind)) = containment_ref(&section.path) else {
+            continue;
+        };
+        let index = match containments.iter().position(|(seen, _)| seen == id) {
+            Some(index) => index,
+            None => {
+                containments.push((
+                    id.to_owned(),
+                    Containment {
+                        plugin: None,
+                        wallpaper_plugin: None,
+                        wallpapers: Vec::new(),
+                    },
+                ));
+                containments.len() - 1
+            }
+        };
+        let containment = &mut containments[index].1;
+        match kind {
+            ContainmentRef::Root => {
+                if let Some(plugin) = section.get("plugin") {
+                    containment.plugin = Some(plugin.to_owned());
+                }
+                if let Some(plugin) = section.get("wallpaperplugin") {
+                    containment.wallpaper_plugin = Some(plugin.to_owned());
+                }
+            }
+            ContainmentRef::Wallpaper(plugin) => {
+                let entries = section
+                    .entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<Vec<_>>();
+                match containment
+                    .wallpapers
+                    .iter_mut()
+                    .find(|(seen, _)| seen == plugin)
+                {
+                    Some((_, merged)) => merged.extend(entries),
+                    None => containment.wallpapers.push((plugin.to_owned(), entries)),
+                }
+            }
+        }
+    }
+
+    containments
+        .into_iter()
+        .filter(|(_, containment)| !containment.is_panel())
+        .find_map(|(_, containment)| containment.wallpaper_value())
+}
+
+enum ContainmentRef<'a> {
+    /// `[Containments][N]` itself.
+    Root,
+    /// `[Containments][N][Wallpaper][plugin]...`.
+    Wallpaper(&'a str),
+}
+
+/// Classify a section path and return its containment id.
+fn containment_ref(path: &[String]) -> Option<(&str, ContainmentRef<'_>)> {
+    let id = path.get(1)?.as_str();
+    if !path.first().is_some_and(|head| head == "Containments") {
+        return None;
+    }
+    match path.get(2).map(String::as_str) {
+        None => Some((id, ContainmentRef::Root)),
+        Some("Wallpaper") => {
+            let plugin = path.get(3)?;
+            Some((id, ContainmentRef::Wallpaper(plugin)))
+        }
+        // Applets, ConfigDialog, ... do not describe the backdrop.
+        Some(_) => None,
+    }
+}
+
+fn parse_applets_sections(contents: &str) -> Vec<AppletsSection> {
+    let mut sections: Vec<AppletsSection> = Vec::new();
     for raw_line in contents.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
-        if line.starts_with('[') && line.ends_with(']') {
-            in_image_section = line.contains("[Wallpaper][org.kde.image][General]");
+        if let Some(path) = parse_section_header(line) {
+            sections.push(AppletsSection {
+                path,
+                entries: Vec::new(),
+            });
             continue;
         }
-        if in_image_section {
-            if let Some(value) = line.strip_prefix("Image=") {
-                let trimmed = value.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_owned());
-                }
-            }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if let Some(section) = sections.last_mut() {
+            section
+                .entries
+                .push((key.trim().to_owned(), value.trim().to_owned()));
+        }
+    }
+    sections
+}
+
+fn parse_section_header(line: &str) -> Option<Vec<String>> {
+    let inner = line.strip_prefix('[')?.strip_suffix(']')?;
+    let parts: Vec<String> = inner.split("][").map(str::to_owned).collect();
+    if parts.iter().any(String::is_empty) {
+        return None;
+    }
+    Some(parts)
+}
+
+fn group_value(entries: &[(String, String)]) -> Option<String> {
+    for key in WALLPAPER_KEYS {
+        let Some(raw) = lookup(entries, key) else {
+            continue;
+        };
+        let candidate = match *key {
+            // `SlidePaths` and `model` are comma separated lists; Plasma shows
+            // the first entry, so that is the frame the accent comes from.
+            "SlidePaths" | "model" => match first_list_entry(raw) {
+                Some(first) => first,
+                None => continue,
+            },
+            _ => raw.trim().to_owned(),
+        };
+        if !candidate.is_empty() {
+            return Some(candidate);
         }
     }
     None
+}
+
+fn lookup<'a>(entries: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    entries
+        .iter()
+        .rev()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+}
+
+fn first_list_entry(raw: &str) -> Option<String> {
+    raw.split(',')
+        .map(str::trim)
+        .find(|entry| !entry.is_empty())
+        .map(str::to_owned)
 }
 
 /// Strip `file://` URLs (with basic percent-decoding) and resolve Plasma
@@ -306,6 +498,125 @@ SlidePaths=/usr/share/wallpapers/
         assert_eq!(
             parsed.as_deref(),
             Some("file:///usr/share/wallpapers/Next/contents/images/1920x1080.png")
+        );
+    }
+
+    #[test]
+    fn accepts_third_party_slideshow_paths() {
+        // A slideshow plugin stores no Image=; the first SlidePaths entry is the
+        // frame Plasma shows initially.
+        let sample = r#"
+[Containments][1]
+plugin=org.kde.plasma.folder
+wallpaperplugin=com.github.example.slideshow
+
+[Containments][1][Wallpaper][com.github.example.slideshow][General]
+SlidePaths=/usr/share/wallpapers/MyPack/,/home/efe/other/
+
+[Containments][1][Wallpaper][org.kde.image][General]
+Image=file:///usr/share/wallpapers/Stale.png
+"#;
+        assert_eq!(
+            parse_plasma_wallpaper_rc(sample).as_deref(),
+            Some("/usr/share/wallpapers/MyPack/")
+        );
+    }
+
+    #[test]
+    fn accepts_dynamic_plugin_model_and_video_fallbacks() {
+        // Librepixel-style plugins write a comma separated `model=` list, which
+        // is what this machine's desktop actually uses (P-23).
+        let dynamic = r#"
+[Containments][1]
+plugin=org.kde.plasma.folder
+wallpaperplugin=Librepixel.Wallpaper.Dinamic
+
+[Containments][1][Wallpaper][Librepixel.Wallpaper.Dinamic][General]
+model=/home/efe/.local/share/plasma/wallpapers/BigSur/1.jpg,/home/efe/.local/share/plasma/wallpapers/BigSur/2.jpg
+"#;
+        assert_eq!(
+            parse_plasma_wallpaper_rc(dynamic).as_deref(),
+            Some("/home/efe/.local/share/plasma/wallpapers/BigSur/1.jpg")
+        );
+
+        let video = r#"
+[Containments][1]
+plugin=org.kde.plasma.folder
+wallpaperplugin=com.github.example.video
+
+[Containments][1][Wallpaper][com.github.example.video][General]
+LastVideo=file:///home/efe/wallpapers/clip.mp4
+"#;
+        assert_eq!(
+            parse_plasma_wallpaper_rc(video).as_deref(),
+            Some("file:///home/efe/wallpapers/clip.mp4")
+        );
+    }
+
+    #[test]
+    fn skips_panel_containment_even_with_an_image() {
+        // The desktop runs a dynamic wallpaper; the panel still carries
+        // `wallpaperplugin=org.kde.image` with an Image=. Borrowing the panel
+        // background for the accent is the bug P-23 describes.
+        let sample = r#"
+[Containments][1]
+plugin=org.kde.plasma.folder
+wallpaperplugin=Librepixel.Wallpaper.Dinamic
+
+[Containments][1][Wallpaper][Librepixel.Wallpaper.Dinamic][General]
+model=/home/efe/wallpapers/BigSur/1.jpg
+
+[Containments][2]
+plugin=org.kde.panel
+wallpaperplugin=org.kde.image
+
+[Containments][2][Wallpaper][org.kde.image][General]
+Image=file:///usr/share/wallpapers/Panel.png
+
+[Containments][70]
+plugin=org.kde.panel
+wallpaperplugin=org.kde.image
+
+[Containments][70][Wallpaper][org.kde.image][General]
+Image=file:///usr/share/wallpapers/Panel2.png
+"#;
+        assert_eq!(
+            parse_plasma_wallpaper_rc(sample).as_deref(),
+            Some("/home/efe/wallpapers/BigSur/1.jpg")
+        );
+    }
+
+    #[test]
+    fn ignores_panel_only_files() {
+        let sample = r#"
+[Containments][2]
+plugin=org.kde.panel
+wallpaperplugin=org.kde.image
+
+[Containments][2][Wallpaper][org.kde.image][General]
+Image=file:///usr/share/wallpapers/Panel.png
+"#;
+        assert_eq!(parse_plasma_wallpaper_rc(sample), None);
+    }
+
+    #[test]
+    fn ignores_containments_without_wallpaper_data() {
+        // Applets and ConfigDialog groups mention `plugin=` too, but they have no
+        // wallpaper section, so they must not shadow a real desktop containment.
+        let sample = r#"
+[Containments][1][Applets][75]
+plugin=com.github.prayag2.modernclock
+
+[Containments][2]
+plugin=org.kde.plasma.folder
+wallpaperplugin=org.kde.image
+
+[Containments][2][Wallpaper][org.kde.image][General]
+Image=file:///usr/share/wallpapers/Next.png
+"#;
+        assert_eq!(
+            parse_plasma_wallpaper_rc(sample).as_deref(),
+            Some("file:///usr/share/wallpapers/Next.png")
         );
     }
 

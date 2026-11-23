@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.imnakul.Venu</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>Venu</name>
+  <summary>Dynamic notch overlay for the desktop</summary>
+
+  <description>
+    <p>
+      Venu turns a slim pill at the top of the screen into a full overlay: media
+      controls, notifications, a focus timer, system statistics, quick toggles,
+      a file shelf and clipboard history all live in one place.
+    </p>
+    <p>
+      It is a layer-shell surface for KDE Plasma 6 on Wayland, driven by D-Bus
+      (MPRIS2, notifications, power and status notifier) and a local webhook
+      that AI coding CLIs can post to.
+    </p>
+    <ul>
+      <li>Animated pill and notch layouts with backdrop blur</li>
+      <li>Media, notifications, calendar and focus timer panels</li>
+      <li>System statistics, quick toggles, shelf and clipboard history</li>
+      <li>Settings window with English and Turkish localisation</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">venu.desktop</launchable>
+
+  <provides>
+    <binary>venu</binary>
+  </provides>
+
+  <categories>
+    <category>Utility</category>
+  </categories>
+
+  <url type="homepage">https://github.com/imnakul/venu---Dynamic-Notch-for-Windows</url>
+  <url type="bugtracker">https://github.com/imnakul/venu---Dynamic-Notch-for-Windows/issues</url>
+
+  <developer id="io.github.imnakul">
+    <name>Venu Linux Contributors</name>
+  </developer>
+
+  <content_rating type="oars-1.1"/>
+
+  <releases>
+    <release version="0.6.1" date="2026-11-20">
+      <description>
+        <p>First Linux release of the Plasma 6 Wayland port, matching the 0.6.1 upstream feature set.</p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -265,6 +265,15 @@ pub trait AudioControl {
     fn set_volume_percent(&mut self, percent: u8);
     fn is_muted(&self) -> Option<bool>;
     fn set_muted(&mut self, muted: bool);
+
+    /// Current output loudness, 0..1, if this backend has a meter.
+    ///
+    /// `None` means "no meter here", not "silence": the wave falls back to a
+    /// resting line rather than inventing motion. The default keeps every
+    /// other backend compiling without a meter.
+    fn peak_level(&self) -> Option<f32> {
+        None
+    }
 }
 
 /// Battery / AC power state.

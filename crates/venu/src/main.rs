@@ -1,6 +1,5 @@
 use venu_core::config::AppConfig;
 use venu_core::launch::settings_visible_from_args;
-use venu_core::platform::Platform;
 use venu_core::startup_log;
 
 /// Everything the Linux binary understands on its command line.
@@ -190,11 +189,13 @@ fn main() {
             }
         }
 
-        let platform = venu_platform_linux::LinuxPlatform::new();
+        // Do not construct the whole `LinuxPlatform` bundle just to print its
+        // name: it builds every provider (including a second StatusNotifierItem
+        // tray registration) and the window loop builds its own.
         println!(
             "venu {} (platform: {})",
             env!("CARGO_PKG_VERSION"),
-            platform.name()
+            venu_platform_linux::PLATFORM_NAME
         );
 
         if show_settings || cli.settings {

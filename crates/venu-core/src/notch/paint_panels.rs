@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::config::AppConfig;
 use crate::font_families::GEIST_MONO;
 use crate::i18n::NotchStrings;
+use crate::notch::audio;
 use crate::notch::geom;
 use crate::notch::layout::{self, Rect, ShelfRow};
 use crate::notch::menu::{self as menu_model, MenuRow, MenuView};
@@ -23,7 +24,9 @@ use super::paint::{
     TimelineSpec, WaveSpec,
 };
 
-pub const WAVE_BARS: usize = 4;
+/// Bars in the painted wave: the layout's count, so the meter's stored levels
+/// (and `NotchState::wave`) line up one to one with the bars drawn.
+pub const WAVE_BARS: usize = layout::WAVE_BARS;
 
 /// A warm red for destructive menu items.
 const DANGER: Rgba = [0.96, 0.40, 0.38, 1.0];
@@ -408,19 +411,20 @@ impl Painter {
         }
     }
 
-    /// Bar heights for [`Painter::wave`], animated when playing.
+    /// Bar heights for [`Painter::wave`]: the meter's levels while something
+    /// is playing, a resting row otherwise.
+    ///
+    /// The levels come from `state.wave`, which the window writes on its tick
+    /// from the real output loudness — there is no synthetic animation left
+    /// here. A playing track whose meter has not lifted a bar above rest yet
+    /// draws the resting row and asks for no frames, so `media.live_wave` off
+    /// (or no meter at all) costs nothing.
     pub(super) fn wave_levels(&self, state: &NotchState, playing: bool) -> [f32; WAVE_BARS] {
-        if !playing {
-            return [0.3; WAVE_BARS];
+        if !playing || state.wave.iter().all(|&bar| bar <= audio::REST + 0.005) {
+            return [audio::REST; WAVE_BARS];
         }
         self.report(Motion::Continuous);
-        let t = state.elapsed * 5.2;
-        [
-            0.35 + 0.55 * (t + 0.0).sin().abs(),
-            0.35 + 0.65 * (t * 1.15 + 1.1).sin().abs(),
-            0.35 + 0.60 * (t * 0.92 + 2.3).sin().abs(),
-            0.35 + 0.50 * (t * 1.28 + 3.4).sin().abs(),
-        ]
+        state.wave
     }
 
     /// Expanded Now Playing slide: album art thumbnail, track title, artist,
@@ -450,7 +454,7 @@ impl Painter {
                     cy: cy - 18.0,
                     max_h: 18.0,
                     bar_w: 4.0,
-                    levels: &[0.3; WAVE_BARS],
+                    levels: &[audio::REST; WAVE_BARS],
                     color: theme::fade(self.pal.text_lo, alpha * 0.8),
                 },
             );
@@ -1074,12 +1078,25 @@ impl Painter {
 
 #[cfg(test)]
 mod tests {
-    use super::clock_text;
+    use super::{audio, clock_text, Painter, WAVE_BARS};
+    use crate::config::AppConfig;
+    use crate::notch::state::NotchState;
 
     #[test]
     fn times_read_like_a_player() {
         assert_eq!(clock_text(0.0), "0:00");
         assert_eq!(clock_text(187.4), "3:07");
         assert_eq!(clock_text(3765.0), "1:02:45");
+    }
+
+    #[test]
+    fn the_wave_draws_the_meter_levels_and_rests_when_paused() {
+        let painter = Painter::new();
+        let cfg = AppConfig::default();
+        let mut state = NotchState::new(&cfg);
+        state.wave = [0.31, 0.58, 0.94];
+
+        assert_eq!(painter.wave_levels(&state, true), [0.31, 0.58, 0.94]);
+        assert_eq!(painter.wave_levels(&state, false), [audio::REST; WAVE_BARS]);
     }
 }

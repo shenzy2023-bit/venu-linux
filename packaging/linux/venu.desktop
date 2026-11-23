@@ -4,10 +4,13 @@ Name=Venu
 GenericName=Dynamic Notch
 Comment=Floating dynamic notch for KDE Plasma Wayland
 Exec=venu
+TryExec=venu
 Icon=venu
 Terminal=false
 Categories=Utility;
 StartupNotify=false
+StartupWMClass=venu
+X-GNOME-UsesNotifications=true
 X-KDE-Wayland-Interfaces=ext_background_effect_v1,zwlr_layer_shell_v1
 Actions=Toggle;ClickThrough;Settings;
 

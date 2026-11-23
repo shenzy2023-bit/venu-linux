@@ -25,10 +25,17 @@ Usage: install.sh [--dry-run] [--enable-service] [--wire-hooks]
 
 Installs Venu into user-space directories under $HOME:
   ~/.local/bin/venu
-  ~/.local/share/icons/hicolor/256x256/apps/venu.png
+  ~/.local/share/icons/hicolor/{256x256,128x128,64x64,48x48,32x32}/apps/venu.png
   ~/.local/share/applications/venu.desktop
+  ~/.local/share/metainfo/venu.metainfo.xml
+  ~/.local/share/licenses/venu/LICENSE
   ~/.local/share/venu/hooks/*.sh
   ~/.config/systemd/user/venu.service
+
+$XDG_DATA_HOME / $XDG_CONFIG_HOME are honoured when set.
+Icon sizes below 256x256 are produced by downscaling venu.png with
+ImageMagick (`magick` or `convert`); when neither is installed they are
+skipped and the install still succeeds.
 EOF
             exit 0
             ;;
@@ -39,17 +46,29 @@ EOF
     esac
 done
 
+DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
+
 BIN_SRC="${REPO_ROOT}/target/release/venu"
 ICON_SRC="${SCRIPT_DIR}/venu.png"
 DESKTOP_SRC="${SCRIPT_DIR}/venu.desktop"
 SERVICE_SRC="${SCRIPT_DIR}/venu.service"
+METAINFO_SRC="${SCRIPT_DIR}/venu.metainfo.xml"
+LICENSE_SRC="${REPO_ROOT}/LICENSE"
 HOOKS_DIR_SRC="${REPO_ROOT}/scripts/notch-hooks"
 
+ICON_ROOT="${DATA_HOME}/icons/hicolor"
+ICON_SIZES="256 128 64 48 32"
+
 BIN_DST="${HOME}/.local/bin/venu"
-ICON_DST="${HOME}/.local/share/icons/hicolor/256x256/apps/venu.png"
-DESKTOP_DST="${HOME}/.local/share/applications/venu.desktop"
-HOOKS_DIR_DST="${HOME}/.local/share/venu/hooks"
-SERVICE_DST="${HOME}/.config/systemd/user/venu.service"
+# Kept at the 256x256 path for compatibility with the historical single-size layout;
+# every entry in $ICON_SIZES is (re)generated from venu.png below.
+ICON_DST="${ICON_ROOT}/256x256/apps/venu.png"
+DESKTOP_DST="${DATA_HOME}/applications/venu.desktop"
+METAINFO_DST="${DATA_HOME}/metainfo/venu.metainfo.xml"
+LICENSE_DST="${DATA_HOME}/licenses/venu/LICENSE"
+HOOKS_DIR_DST="${DATA_HOME}/venu/hooks"
+SERVICE_DST="${CONFIG_HOME}/systemd/user/venu.service"
 
 run() {
     if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -74,13 +93,50 @@ run mkdir -p \
     "$(dirname "$BIN_DST")" \
     "$(dirname "$ICON_DST")" \
     "$(dirname "$DESKTOP_DST")" \
+    "$(dirname "$METAINFO_DST")" \
+    "$(dirname "$LICENSE_DST")" \
     "$HOOKS_DIR_DST" \
     "$(dirname "$SERVICE_DST")"
 
 run install -m 0755 "$BIN_SRC" "$BIN_DST"
-run install -m 0644 "$ICON_SRC" "$ICON_DST"
 run install -m 0644 "$DESKTOP_SRC" "$DESKTOP_DST"
 run install -m 0644 "$SERVICE_SRC" "$SERVICE_DST"
+
+# MIT attribution obligation: the licence text ships with the user install.
+run install -m 0644 "$LICENSE_SRC" "$LICENSE_DST"
+
+# AppStream metadata so Discover / GNOME Software can list the app.
+if [[ -f "$METAINFO_SRC" ]]; then
+    run install -m 0644 "$METAINFO_SRC" "$METAINFO_DST"
+else
+    echo "Warning: $METAINFO_SRC missing; skipping AppStream metadata." >&2
+fi
+
+if [[ -f "$ICON_SRC" ]]; then
+    ICON_TOOL=""
+    if command -v magick >/dev/null 2>&1; then
+        ICON_TOOL="magick"
+    elif command -v convert >/dev/null 2>&1; then
+        ICON_TOOL="convert"
+    fi
+
+    for size in $ICON_SIZES; do
+        icon_out="${ICON_ROOT}/${size}x${size}/apps/venu.png"
+        run mkdir -p "$(dirname "$icon_out")"
+        if [[ -n "$ICON_TOOL" ]]; then
+            # -resize keeps the aspect ratio; venu.png is square so this is exact.
+            run "$ICON_TOOL" "$ICON_SRC" -resize "${size}x${size}" "$icon_out"
+        elif [[ "$size" -eq 256 ]]; then
+            # No ImageMagick: install the source bitmap as-is (historical behaviour).
+            run install -m 0644 "$ICON_SRC" "$icon_out"
+        fi
+    done
+    if [[ -z "$ICON_TOOL" ]]; then
+        echo "Note: neither 'magick' nor 'convert' found; only the 256x256 icon was installed." >&2
+    fi
+else
+    echo "Warning: $ICON_SRC missing; skipping icons." >&2
+fi
 
 shopt -s nullglob
 for hook in "${HOOKS_DIR_SRC}"/*.sh; do
@@ -97,6 +153,20 @@ if [[ "$ENABLE_SERVICE" -eq 1 ]]; then
     fi
 fi
 
+refresh_caches() {
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        run update-desktop-database "${DATA_HOME}/applications" >/dev/null 2>&1 || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1 && [[ -f "${ICON_ROOT}/index.theme" ]]; then
+        run gtk-update-icon-cache -q -t "${ICON_ROOT}" >/dev/null 2>&1 || true
+    fi
+    if command -v kbuildsycoca6 >/dev/null 2>&1; then
+        run kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+    fi
+}
+
+refresh_caches
+
 if [[ "$WIRE_HOOKS" -eq 1 ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
         run "$BIN_SRC" --setup-hooks --dry-run
@@ -108,3 +178,4 @@ else
 fi
 
 echo "Venu user-space installation complete (prefix: ${HOME}/.local)."
+echo "License (MIT): ${LICENSE_DST}"
