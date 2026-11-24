@@ -393,6 +393,52 @@ pub fn view(cfg: &AppConfig, state: &NotchState, shape: &NotchShape) -> RetractV
     }
 }
 
+// ---------------------------------------------------------------------------
+// Frame reach: what the damage rect has to cover
+// ---------------------------------------------------------------------------
+
+/// How far the reveal halo reaches past the tab (`handle.height()/2 + 8` in the
+/// painter plus its soft edge).
+pub const HALO_REACH: f32 = 18.0;
+
+/// Everywhere the current frame can have painted, given the un-squashed frame.
+///
+/// The fold composites content *into* `base`, so the union of the two is a
+/// superset of anything on screen — which is exactly what the damage rect needs.
+/// Using the squashed silhouette alone was the ghost-pixel bug: pixels painted
+/// before the fold (pods, a toast) were never overwritten.
+pub fn frame_reach(base: Rect, view: &RetractView) -> Rect {
+    // Unfolded, the frame is the base frame; widening here would hand the
+    // compositor damage for area nothing ever draws in.
+    if view.amount == 0.0 {
+        return base;
+    }
+    let handle = inflate(view.handle, HALO_REACH);
+    let visual = Rect::new(
+        view.visual.left,
+        view.visual.top,
+        view.visual.right,
+        view.visual.bottom,
+    );
+    union(union(base, handle), visual)
+}
+
+/// Grown by `by` on every side (the inverse of [`Rect::inset`]'s shrink).
+fn inflate(rect: Rect, by: f32) -> Rect {
+    rect.inset(-by, -by)
+}
+
+/// Smallest rect containing both. Kept local to this module: the damage union is
+/// the only caller and `layout::Rect` has no opinion about empty rects.
+fn union(a: Rect, b: Rect) -> Rect {
+    Rect::new(
+        a.left.min(b.left),
+        a.top.min(b.top),
+        a.right.max(b.right),
+        a.bottom.max(b.bottom),
+    )
+}
+
 /// The tab's size this frame. `wake` grows it a little while hovered, so the
 /// tab answers the cursor without the fold itself moving.
 fn handle_size(rc: &RetractConfig, notch_width: f32, wake: f32) -> (f32, f32) {
@@ -854,5 +900,66 @@ mod tests {
         let empty = [(150.0, 20.0, 0.0, 0.0)];
         assert!(!intersects_any(notch, &empty, 96.0));
         assert!(!intersects_any(notch, &[], 96.0));
+    }
+
+    /// Edge-inclusive containment, the same convention [`Rect::contains`] uses.
+    fn encloses(outer: Rect, inner: Rect) -> bool {
+        inner.left >= outer.left
+            && inner.top >= outer.top
+            && inner.right <= outer.right
+            && inner.bottom <= outer.bottom
+    }
+
+    fn bounds(shape: &NotchShape) -> Rect {
+        Rect::new(shape.left, shape.top, shape.right, shape.bottom)
+    }
+
+    #[test]
+    fn the_frame_reach_covers_the_tab_and_the_unfolding_frame() {
+        let cfg = cfg();
+        let s = shape(0.0, 188.0);
+        let base = bounds(&s);
+
+        // Mid-fold the tab is growing and the silhouette is shrinking; the
+        // damage rect has to hold both, whatever the spring happens to be.
+        for amount in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let v = view(&cfg, &folded_state(&cfg, amount), &s);
+            let reach = frame_reach(base, &v);
+            assert!(encloses(reach, base), "base at {amount}");
+            assert!(encloses(reach, v.handle), "tab at {amount}");
+            assert!(encloses(reach, bounds(&v.visual)), "silhouette at {amount}");
+        }
+    }
+
+    #[test]
+    fn a_pod_outside_the_squashed_silhouette_is_still_reached() {
+        let cfg = cfg();
+        let s = shape(0.0, 188.0);
+        // The real frame is wider than the slab: the media pod buds out of the
+        // right shoulder, so the un-squashed frame owns that area too.
+        let pod = Rect::new(196.0, 4.0, 300.0, 60.0);
+        let base = Rect::new(s.left, s.top, pod.right, pod.bottom);
+
+        let folded = view(&cfg, &folded_state(&cfg, 1.0), &s);
+        assert!(
+            !encloses(bounds(&folded.visual), pod),
+            "the squashed silhouette alone is exactly the ghost-pixel bug"
+        );
+        let reach = frame_reach(base, &folded);
+        assert!(encloses(reach, pod), "the pod must stay in the damage rect");
+        assert!(encloses(reach, folded.handle));
+    }
+
+    #[test]
+    fn an_unfolded_view_returns_the_base_rect_unchanged() {
+        let cfg = cfg();
+        let s = shape(0.0, 188.0);
+        let base = Rect::new(s.left, s.top, 320.0, 72.0);
+
+        let open = view(&cfg, &NotchState::new(&cfg), &s);
+        assert_eq!(open.amount, 0.0);
+        assert_eq!(frame_reach(base, &open), base);
+        // The identity holds for the explicit off view as well.
+        assert_eq!(frame_reach(base, &RetractView::off(s)), base);
     }
 }

@@ -46,6 +46,11 @@ const BREAK_GREEN: Rgba = [0.30, 0.86, 0.55, 1.0];
 /// narrower and leave them out.
 pub const PILL_CONTROLS_MIN_W: f32 = 250.0;
 
+/// From here on a frame is fully folded: the content alpha is already zero from
+/// 0.78 (see `retract::FRAME_FADE`), so skipping the body loses nothing visible
+/// while keeping pods, a toast or the menu off the buffer entirely.
+const FOLD_FRAME_INVISIBLE: f32 = 0.995;
+
 /// Quick-toggle switch identifiers for the Controls slide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Toggle {
@@ -865,6 +870,18 @@ impl Painter {
 
         r.begin_frame(win_w, win_h, scale);
         r.clear([0.0, 0.0, 0.0, 0.0]);
+
+        // Fully folded the frame is invisible: compositing it would cost a buffer
+        // copy per frame for nothing, and anything it painted would sit outside
+        // the tab's damage rect (the ghost-pixel bug). Draw the tab and stop.
+        if retract.amount >= FOLD_FRAME_INVISIBLE {
+            r.clear([0.0, 0.0, 0.0, 0.0]);
+            if retract.handle_alpha > 0.004 {
+                self.paint_retract_handle(r, cfg, state, inputs, &retract);
+            }
+            r.end_frame();
+            return;
+        }
 
         let expand = state.expand.value.clamp(0.0, 1.0);
 

@@ -100,3 +100,30 @@ Notes: the animation itself is verified deterministically (three goldens at fold
 renderer's half-squash test); frame-by-frame capture needs a screen recorder, which this session does not
 have. A red "Music" strip seen at the top of the screen during testing was **not** Venu: it stayed on
 screen with `venu.service` stopped.
+
+## Round 5 — 2026-11-24 (fold damage / ghost pixels)
+
+A user report showed the folded notch over a full-screen app with the media pod still floating at the
+right of the tab and a frozen toast behind it. Reproduced with `spectacle` + a virtual pointer, then
+measured against a "Venu stopped" baseline of the same desktop state (`pixels.py`: every pixel that
+differs by more than 10/255 inside the top 140 rows).
+
+| # | Scenario | Before | After |
+|---|---|---|---|
+| B1 | Full screen, notch folded | painted `x 887..1309`, `y 0..33` (tab + pod ghost) | painted `x 890..1031`, `y 0..9`, **0 px outside the tab** |
+| B2 | A window placed over the notch (`frameGeometry 400,0,1100x600`), notch folded | pod ghost at `x 1222..1309` | painted `x 886..1033`, `y 0..10`, **0 px outside the tab** |
+| B3 | Notification while folded | toast drawn, then **frozen on screen** (two frames 6 s apart byte-identical) | toast opens the notch (`diff 6579`, `4895` px outside the tab = the peek), and after 4.5 s only **12 px** differ from the pre-toast frame — the unread dot at `x 1020..1023` |
+| B4 | Hover the tab | — | `diff 72713` (reveal), leaving returns to the tab (`diff 12` = the dot) |
+| B5 | Folded, idle 20 s | — | `0.200 %` CPU |
+| B6 | Unit/regression | 417 tests | **425 tests** (core 190, linux 187, golden 29, renderer 7, e2e 6, CLI 6), 29 goldens byte-identical |
+
+Root cause: `draw()` damaged only the squashed silhouette. The pixmap is cleared every frame, but the
+compositor keeps pixels it is not told to repaint, so anything painted before the fold (a pod, a toast)
+stayed on screen. Two sub-cases: the pods leave the scene the moment the fold starts, so their rects
+were gone from `frame_bounds`; and the notification store's expiry clock only advances while frames are
+drawn, so a toast on a resting notch never expired (and held the notch open forever).
+
+Fix: damage = the un-squashed frame reach ∪ the remembered resting reach (which still contains the
+pods) ∪ the squashed silhouette ∪ the tab and its halo; a fold transition forces one full repaint;
+fully folded frames paint only the tab; `toast_progress` is now stepped from the store (the pill grows
+and shrinks, and the loop keeps drawing while a toast is up, which is what advances its clock).

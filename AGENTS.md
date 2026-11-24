@@ -32,7 +32,7 @@ target/release/venu --smoke-secs 5     # headless-ish smoke run, exits by itself
 ./packaging/linux/install.sh --dry-run # then without flag; --enable-service for systemd
 ```
 
-Expected baseline: all **417 tests** pass (`core 186`, `linux 183`, `golden 29`, `renderer 7`, `e2e 6`, `CLI 6`; with `--no-default-features`: `linux 105`).
+Expected baseline: all **425 tests** pass (`core 190`, `linux 187`, `golden 29`, `renderer 7`, `e2e 6`, `CLI 6`; with `--no-default-features`: `linux 105`).
 Root `Cargo.toml` enables `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`).
 
 CLI: `venu`, `--settings`, `--toggle`, `--click-through`, `--output <name>`,
@@ -72,4 +72,10 @@ CLI: `venu`, `--settings`, `--toggle`, `--click-through`, `--output <name>`,
   layer surface by `resourceClass` — KWin lists it as a normal window, and without the filter the notch folds
   for itself forever. `input.hover_in_fullscreen` now defaults to on (hover reveals the folded tab); off means
   "silent screen": the surface empties completely.
+- Fold damage: the pixmap is cleared every frame but the compositor keeps whatever is not damaged, so
+  the damage rect must include the **un-squashed** frame plus the **last resting** frame
+  (`resting_reach`) — satellite pods leave `build_scene` the moment a fold starts, so their rects only
+  exist in the resting frame. A fold transition also forces one full repaint. Fully folded frames paint
+  only the tab (`paint::FOLD_FRAME_INVISIBLE`). Notification expiry runs off `state.tick`, so the loop
+  must keep drawing while a toast is up (`NotchState::toast_up`) or the toast freezes forever.
 - Local `graphify` extraction outputs live in `graphify-out/` (gitignored).

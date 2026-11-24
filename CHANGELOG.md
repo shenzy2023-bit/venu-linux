@@ -5,6 +5,8 @@ All notable changes to the Linux port of Venu are documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- Folded notch left ghost pixels: over a full-screen app the media pod (and a dismissed toast) stayed on screen beside the tab. Damage now covers the un-squashed frame plus the last resting frame (which is the only place satellite pod rects exist), a fold transition forces one full repaint, and fully folded frames paint only the tab. Live-verified with a pixel diff: 0 painted pixels outside the tab in both the full-screen and the covered-window cases.
+- Notification toasts never expired on a resting notch: the store's clock only advanced while frames were drawn, so a toast froze on screen and held the notch open. `toast_progress` is now stepped from the store, which both animates the pill (Windows parity) and keeps frames coming for the toast's lifetime.
 - Native desktop notifications are no longer filtered by the webhook allow-list; alerts from any app now raise a notch toast, matching the Windows build. (Live-verified: an unlisted app produced no toast before, and does now.)
 - The closed pill's prev / play-pause / next buttons are real targets again; the painted transport row used to be unclickable because no `Hit::Pill` target was ever produced, and the closed-click path never consulted targets anyway.
 - Clicking a resting alert toast opens the notification detail (upstream parity) instead of doing nothing.

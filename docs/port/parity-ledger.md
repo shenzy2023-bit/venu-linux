@@ -21,7 +21,7 @@
 ---
 
 ## Status Legend
-- **Verified:** Backed by automated test suites (`RUSTFLAGS="-D warnings" cargo test --workspace --locked --offline` passing **417** tests: core 186, linux 183, golden 29, renderer 7, e2e 6, CLI 6), deterministic **hermetic** golden image comparisons in `docs/port/spikes/golden/*.png` (29 states: every slide, the split/pod/toast layouts, two themes, expanded clock, flash, edge marquee and three fold frames) rendered through `LinuxRenderer::new_hermetic()` from only the bundled faces (no host font scan; regeneration gated behind `UPDATE_GOLDEN=1`), a live session run recorded in [`live-qa.md`](live-qa.md), or smoke runs (`target/release/venu --smoke-secs 3`).
+- **Verified:** Backed by automated test suites (`RUSTFLAGS="-D warnings" cargo test --workspace --locked --offline` passing **425** tests: core 190, linux 187, golden 29, renderer 7, e2e 6, CLI 6), deterministic **hermetic** golden image comparisons in `docs/port/spikes/golden/*.png` (29 states: every slide, the split/pod/toast layouts, two themes, expanded clock, flash, edge marquee and three fold frames) rendered through `LinuxRenderer::new_hermetic()` from only the bundled faces (no host font scan; regeneration gated behind `UPDATE_GOLDEN=1`), a live session run recorded in [`live-qa.md`](live-qa.md), or smoke runs (`target/release/venu --smoke-secs 3`).
 - **Implemented (Needs Live Check):** Implemented in code; requires live interactive hardware or user environment to validate behavior.
 - **Intentional Substitution:** Replaced with native Linux equivalent matching the feature intent and API contract.
 - **Limited by Wayland:** Protocol-level security isolation under Wayland Layer-Shell prevents identical global behavior without compositor extensions.
@@ -34,6 +34,7 @@
 | Row | What | Why it is not upstream |
 |---|---|---|
 | `UX-01` | The notch folds into a tab when a window is near/full-screen, and hover/click unfolds it | The Windows build simply hid the window on fullscreen (`hover_in_fullscreen`). The fold keeps the notch reachable without stealing a full-screen app's clicks. |
+| `UX-02` | Folded frames must damage the *resting* frame, not just the squashed tab | Platform-level repaint detail with no Windows analogue (Direct2D redraws the whole window). The pixmap is cleared every frame, but the compositor keeps undamaged pixels, so pods/toasts painted before the fold survived as ghosts (fixed 2026-11-24, `live-qa.md` round 5). |
 
 ## Audit 2026-11-23 — corrections after a code + live-session review
 

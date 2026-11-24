@@ -55,6 +55,11 @@ pub struct NotchState {
     pub expand: Spring,
     /// 0 = normal collapsed/expanded, 1 = dynamic alert pill toast.
     pub toast_progress: Spring,
+    /// Whether a toast is on screen right now. The window loop sets it once a
+    /// frame from the notification store; `tick` turns it into the progress
+    /// spring so the pill grows and shrinks, and the loop keeps drawing while
+    /// it is true — the store's own expiry clock only advances with frames.
+    pub toast_up: bool,
     /// Continuous carousel position; settles on `active`.
     pub carousel: Spring,
     /// The slide the notch rests on.
@@ -183,6 +188,7 @@ impl NotchState {
             // arrives with the faintest settle rather than a dead stop.
             expand: Spring::new(0.0, 200.0, 26.0),
             toast_progress: Spring::new(0.0, 220.0, 28.0),
+            toast_up: false,
             carousel: Spring::new(active as f32, 230.0, 30.0),
             active,
             hovered: false,
@@ -244,6 +250,13 @@ impl NotchState {
     /// close rules intact — folding is not closing.
     pub fn set_fold(&mut self, fold: Fold) {
         self.fold = fold;
+    }
+
+    /// Tell the state whether a toast is on screen. Stepping this rather than
+    /// setting `toast_progress` directly keeps the pill's growth continuous
+    /// when one toast replaces another.
+    pub fn set_toast_up(&mut self, up: bool) {
+        self.toast_up = up;
     }
 
     /// The desktop asked for reduced motion.
@@ -628,6 +641,8 @@ impl NotchState {
         self.tick_border_effect(cfg, dt);
 
         self.expand.step(target_expand, dt);
+        let toast_target = if self.toast_up { 1.0 } else { 0.0 };
+        self.toast_progress.step(toast_target, dt);
         let peek_target = if self.peeking { 1.0 } else { 0.0 };
         self.peek.step(peek_target, dt);
         self.tick_feedback(dt);
@@ -1178,6 +1193,31 @@ mod tests {
             state.hot_shown.is_none(),
             "the highlight has faded and let go"
         );
+    }
+
+    #[test]
+    fn a_toast_pill_grows_while_up_and_retracts_after() {
+        let cfg = AppConfig::default();
+        let mut state = NotchState::new(&cfg);
+
+        // A toast holds the pill wide for as long as it is on screen; the
+        // spring has to reach 1 and stay there without oscillating.
+        state.set_toast_up(true);
+        for _ in 0..120 {
+            state.tick(&cfg, 0.0, 1.0 / 60.0);
+        }
+        assert!((state.toast_progress.value - 1.0).abs() < 0.02);
+        assert_eq!(
+            state.toast_progress.velocity, 0.0,
+            "settles without ringing"
+        );
+
+        // Dismissed: it comes back down, and the loop may stop afterwards.
+        state.set_toast_up(false);
+        for _ in 0..120 {
+            state.tick(&cfg, 0.0, 1.0 / 60.0);
+        }
+        assert!(state.toast_progress.value <= 0.01);
     }
 
     #[test]

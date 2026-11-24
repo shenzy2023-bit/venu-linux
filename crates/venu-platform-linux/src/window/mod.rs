@@ -164,9 +164,6 @@ const SATELLITE_SLACK: f32 = 16.0;
 /// How far the folded tab's input region reaches past its visible edge. Enough
 /// to catch the cursor, small enough that a full-screen game keeps its clicks.
 const TAB_INPUT_SLOP: f32 = 3.0;
-/// How far the reveal halo reaches past the tab's own rect (`handle.height()/2
-/// + 8` radius in the painter, plus its soft edge).
-const BLOOM_REACH: f32 = 18.0;
 
 /// The freedesktop screen-lock interface, owned by kwin_wayland on Plasma 6:
 /// `org.freedesktop.ScreenSaver.ActiveChanged(bool)` on the session bus.
@@ -371,6 +368,7 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         session_lock,
         session_locked: false,
         coverage: retract::Coverage::default(),
+        resting_reach: Rect::default(),
         wake: Arc::clone(&ipc_wake),
         calendar_pods: CalendarPodCache::default(),
         stats_view: StatsView::default(),
@@ -639,6 +637,11 @@ pub struct LinuxAppLoop {
     /// Enter/release hysteresis for window coverage: a window has to stay near
     /// before the notch folds and clearly leave before it unfolds.
     pub(super) coverage: retract::Coverage,
+    /// Largest frame the surface painted while resting (unfolded). Satellites
+    /// leave the scene the moment a fold starts, so their rects are gone by the
+    /// time the fold needs to erase them — remembering the resting reach is what
+    /// keeps a media pod from surviving as a ghost beside the tab.
+    pub(super) resting_reach: Rect,
     /// Pokes the Wayland queue when the KWin watcher publishes a new window
     /// set, so a window sliding under the notch folds it within a frame.
     pub(super) wake: Arc<dyn Fn() + Send + Sync>,
@@ -909,7 +912,10 @@ impl LinuxAppLoop {
             false
         };
 
-        let toast = notify::global_store().read().active_toast.is_some();
+        let toast = toast_keeps_the_notch_open(
+            notify::global_store().read().active_toast.is_some(),
+            self.state.toast_progress.value,
+        );
         let engaged = self.state.pinned
             || self.state.sticky
             || self.state.editing
@@ -1448,6 +1454,7 @@ impl LinuxAppLoop {
             || hover_pending
             || self.state.collapse_pending()
             || self.state.toast_progress.velocity.abs() > 0.0
+            || self.state.toast_up
             || self.state.carousel.velocity.abs() > 0.0
             || self.state.peek.velocity.abs() > 0.0
             || self.state.retract.velocity.abs() > 0.0
@@ -1568,6 +1575,13 @@ impl LinuxAppLoop {
             hover_ok,
         );
 
+        // The notification store expires a toast from its own `tick`, which only
+        // runs while frames are drawn. Telling the state whether a toast is up
+        // does two things at once: the pill grows and shrinks instead of
+        // popping, and `is_animating` keeps frames coming for the toast's whole
+        // lifetime — without that, a resting toast froze on screen forever.
+        self.state
+            .set_toast_up(notify::global_store().read().active_toast.is_some());
         self.state.tick(&self.cfg, target_expand, dt);
 
         // While the cursor is on the tab and hover is allowed to reveal, the
@@ -1579,7 +1593,15 @@ impl LinuxAppLoop {
         } else {
             fold.fold
         };
+        let was_folded = self.state.fold.is_folded();
         self.state.set_fold(applied);
+        if fold_transition_needs_full_damage(was_folded, applied.is_folded()) {
+            // The previous frame was drawn in the other layout; a full repaint
+            // is cheaper than proving every stale rect is covered.
+            self.force_full_damage = true;
+            self.last_damage_px = None;
+            self.needs_redraw = true;
+        }
         self.state
             .retract_tick(&self.cfg, on_target && applied.is_folded(), dt);
         let view = retract::view(&self.cfg, &self.state, &shape);
@@ -1597,7 +1619,9 @@ impl LinuxAppLoop {
         let resting = target_expand == 0.0
             && self.state.expand.value <= 0.02
             && self.state.toast_progress.value <= 0.01;
-        let wanted_pods = if resting {
+        // A folded notch never seats a pod: it would be painted and then have to
+        // be un-painted, which is exactly the ghost class of bug.
+        let wanted_pods = if resting && !self.state.fold.is_folded() {
             let slides = self.cfg.notch.effective_slides();
             let on_pill = [
                 slides.get(self.state.active).copied(),
@@ -1745,19 +1769,12 @@ impl LinuxAppLoop {
             Rect::default()
         } else {
             let shape = self.current_shape();
+            let scene = self.build_scene(&shape);
+            let base = frame_bounds(&shape, &scene, self.menu.as_ref().map(|menu| menu.rect));
             let view = retract::view(&self.cfg, &self.state, &shape);
-            if view.amount > 0.001 {
-                // Mid-fold the frame is inside the squashed silhouette, and
-                // the only thing outside it is the reveal halo.
-                let halo = view.handle.height() * 0.5 + BLOOM_REACH;
-                union_bounds(
-                    frame_bounds(&view.visual, &Scene::default(), None),
-                    inflate_bounds(view.handle, halo),
-                )
-            } else {
-                let scene = self.build_scene(&shape);
-                frame_bounds(&shape, &scene, self.menu.as_ref().map(|menu| menu.rect))
-            }
+            fold_damage_bounds(base, self.resting_reach, &view, |reach| {
+                self.resting_reach = reach;
+            })
         };
         let (damage, next_prev) = compute_frame_damage_px(
             bounds,
@@ -1919,6 +1936,42 @@ fn watch_session_lock(locked: Arc<AtomicBool>, wake: Option<Arc<dyn Fn() + Send 
             wake();
         }
     }
+}
+
+/// Damage rect for one frame, folding or not.
+///
+/// While resting, the frame's own reach is also remembered: that is the only
+/// moment the satellite pods (a media pod, an agent pod) are in the scene. The
+/// fold drops them from the layout immediately, so without the remembered reach
+/// their pixels were never damaged away and stayed on screen next to the tab.
+fn fold_damage_bounds(
+    base: Rect,
+    resting_reach: Rect,
+    view: &retract::RetractView,
+    remember: impl FnOnce(Rect),
+) -> Rect {
+    let reach = if view.amount == 0.0 {
+        remember(base);
+        base
+    } else if resting_reach.right > resting_reach.left && resting_reach.bottom > resting_reach.top {
+        union_bounds(base, resting_reach)
+    } else {
+        base
+    };
+    retract::frame_reach(reach, view)
+}
+
+/// A fold direction change repaints the whole surface: the previous frame was
+/// laid out for the other state, so its stale rects are not known to the new
+/// frame's damage arithmetic.
+fn fold_transition_needs_full_damage(was_folded: bool, folded: bool) -> bool {
+    was_folded != folded
+}
+
+/// A toast holds the notch open until its pill has actually finished animating
+/// out: folding mid-fade squashes a half-dismissed toast and leaves its ghost.
+fn toast_keeps_the_notch_open(toast_visible: bool, toast_progress: f32) -> bool {
+    toast_visible || toast_progress > 0.01
 }
 
 /// Logical bounds covering everything one frame can paint: the notch's own
@@ -2569,5 +2622,97 @@ mod tests {
 
         // Unlocked with nothing visible stays nothing.
         assert_eq!(gated_demand(false, (false, false)), (false, false));
+    }
+
+    #[test]
+    fn folded_frames_erase_the_resting_frame_they_replaced() {
+        // Resting, the frame reach already contains the media pod on the right
+        // (it is part of the scene). Folded, the pod has left the scene, so the
+        // base frame is narrower — only the remembered resting reach still
+        // covers the pod's pixels.
+        let resting = Rect::new(700.0, 0.0, 1340.0, 70.0);
+        let folded_base = Rect::new(820.0, 0.0, 1100.0, 30.0);
+        let mut remembered = None;
+        let resting_view = retract::RetractView::off(NotchShape {
+            left: 820.0,
+            top: 0.0,
+            right: 1100.0,
+            bottom: 30.0,
+            radius_top: 0.0,
+            radius_bottom: 15.0,
+            flare: 0.0,
+        });
+
+        let reach = fold_damage_bounds(resting, Rect::default(), &resting_view, |r| {
+            remembered = Some(r)
+        });
+        assert_eq!(remembered, Some(resting));
+        assert_eq!(reach, resting);
+
+        // Folded: the remembered resting frame is unioned back in, so the pod
+        // area is damaged even though the pod is no longer in the scene.
+        let mut folded_view = resting_view;
+        folded_view.amount = 1.0;
+        let reach = fold_damage_bounds(folded_base, resting, &folded_view, |_| {});
+        assert!(reach.right >= resting.right, "pod column must be damaged");
+        assert!(reach.bottom >= resting.bottom, "pod row must be damaged");
+        assert!(reach.left <= resting.left);
+    }
+
+    #[test]
+    fn a_fold_transition_forces_a_full_repaint() {
+        // Either direction means the last frame was laid out for the other
+        // state, so the whole surface has to be repainted.
+        assert!(fold_transition_needs_full_damage(false, true));
+        assert!(fold_transition_needs_full_damage(true, false));
+        // Sitting in the same state carries no stale layout.
+        assert!(!fold_transition_needs_full_damage(false, false));
+        assert!(!fold_transition_needs_full_damage(true, true));
+    }
+
+    #[test]
+    fn a_toast_keeps_its_exit_animation_before_folding() {
+        // Visible: the notch has to stay for the toast.
+        assert!(toast_keeps_the_notch_open(true, 1.0));
+        // Already dismissed but still fading out: folding now would squash the
+        // half-gone pill and leave its ghost behind.
+        assert!(toast_keeps_the_notch_open(false, 0.4));
+        // Fully settled: the fold may proceed.
+        assert!(!toast_keeps_the_notch_open(false, 0.0));
+    }
+
+    #[test]
+    fn folded_frames_damage_the_whole_base_frame() {
+        // The frame that was last painted while open: the pill plus the media
+        // pod budded out to its right.
+        let base = damage_rect(400.0, 0.0, 940.0, 34.0);
+        let pod = damage_rect(860.0, 0.0, 940.0, 34.0);
+
+        let cfg = AppConfig::default();
+        let mut state = NotchState::new(&cfg);
+        // Fully folded: the painter only draws the tab, but the pod's pixels
+        // from the previous frame are still on the screen.
+        state.retract.set(1.0);
+        let shape = NotchShape {
+            left: 400.0,
+            top: 0.0,
+            right: 800.0,
+            bottom: 34.0,
+            radius_top: 0.0,
+            radius_bottom: 16.0,
+            flare: 12.0,
+        };
+        let view = retract::view(&cfg, &state, &shape);
+        assert_eq!(view.amount, 1.0);
+
+        let reach = retract::frame_reach(base, &view);
+        assert!(
+            reach.left <= pod.left && reach.right >= pod.right,
+            "folded damage must cover the pod horizontally: {reach:?} vs {pod:?}"
+        );
+        assert!(
+            reach.top <= pod.top && reach.bottom >= pod.bottom,
+            "folded damage must cover the pod vertically: {reach:?} vs {pod:?}"
+        );
     }
 }
