@@ -37,6 +37,8 @@ pub const CMD_NOTIFY_TEST: &str = "notify-test";
 pub const CMD_NOTIFY_CLEAR: &str = "notify-clear";
 /// Asks the running overlay to republish [`NOTIFY_STATUS_NAME`] for Settings.
 pub const CMD_NOTIFY_STATUS: &str = "notify-status";
+/// Asks the running overlay to re-scan the plugin directories.
+pub const CMD_PLUGINS_RELOAD: &str = "plugins-reload";
 
 /// Commands accepted by the Venu control IPC server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +53,8 @@ pub enum ControlCommand {
     NotifyClear,
     /// Republish the desktop-notification monitor status for Settings.
     NotifyStatus,
+    /// Re-discover plugins from disk (after installing or editing one).
+    PluginsReload,
 }
 
 impl ControlCommand {
@@ -64,6 +68,7 @@ impl ControlCommand {
             CMD_NOTIFY_TEST => Some(Self::NotifyTest),
             CMD_NOTIFY_CLEAR => Some(Self::NotifyClear),
             CMD_NOTIFY_STATUS => Some(Self::NotifyStatus),
+            CMD_PLUGINS_RELOAD => Some(Self::PluginsReload),
             _ => None,
         }
     }
@@ -78,6 +83,7 @@ impl ControlCommand {
             Self::NotifyTest => CMD_NOTIFY_TEST,
             Self::NotifyClear => CMD_NOTIFY_CLEAR,
             Self::NotifyStatus => CMD_NOTIFY_STATUS,
+            Self::PluginsReload => CMD_PLUGINS_RELOAD,
         }
     }
 }
@@ -668,9 +674,29 @@ mod tests {
             ControlCommand::NotifyTest,
             ControlCommand::NotifyClear,
             ControlCommand::NotifyStatus,
+            ControlCommand::PluginsReload,
         ] {
             assert_eq!(ControlCommand::from_wire(cmd.wire()), Some(cmd));
         }
+    }
+
+    #[test]
+    fn parses_plugins_reload_wire_command() {
+        assert_eq!(
+            ControlCommand::from_wire("plugins-reload"),
+            Some(ControlCommand::PluginsReload)
+        );
+        assert_eq!(
+            ControlCommand::from_wire("  plugins-reload\n"),
+            Some(ControlCommand::PluginsReload)
+        );
+        assert_eq!(ControlCommand::from_wire("plugins"), None);
+        assert_eq!(ControlCommand::from_wire("plugin-reload"), None);
+        assert_eq!(
+            ControlCommand::PluginsReload.wire(),
+            "plugins-reload",
+            "the wire string and the parser must not drift"
+        );
     }
 
     #[test]

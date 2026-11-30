@@ -127,3 +127,41 @@ Fix: damage = the un-squashed frame reach ∪ the remembered resting reach (whic
 pods) ∪ the squashed silhouette ∪ the tab and its halo; a fold transition forces one full repaint;
 fully folded frames paint only the tab; `toast_progress` is now stepped from the store (the pill grows
 and shrinks, and the loop keeps drawing while a toast is up, which is what advances its clock).
+
+## Round 6 — 2026-11-24 (feature completion pass: shelf, notifications, media, settings, packaging)
+
+Automated gates re-run after the work landed; live interaction is called out per row.
+
+| # | Scenario | Result |
+|---|---|---|
+| R6-1 | Unit/regression | **477 tests** pass (core 213, linux 216, golden 29, renderer 7, e2e 6, CLI 6); 29 golden PNGs byte-identical after the `paint/usage`, `window/damage` and `window/session_lock` splits. |
+| R6-2 | Release smoke | `target/release/venu --smoke-secs 3` → `frames=162 elapsed=3.04s avg_fps=53.4`, exit 0; no `wl_data_device_manager` warning (KWin offers the global). |
+| R6-3 | Idle soak (`scripts/soak.sh`, 20 s) | CPU min 0.00 / avg 0.17 / max 0.50 %, RSS growth 44 KiB, 44 threads → PASS. |
+| R6-4 | Shelf drop delivery | **Not driven live**: the handler is registered and the URI parser has 6 tests, but a real Dolphin→layer-surface drag needs a manual pass. |
+| R6-5 | Notification lifecycle | Verified against a stand-in D-Bus notification server: `Shown(id:500)` → replace with `replaces_id:500` updates one row → `Closed(500)` removes it. The machine's real `org.freedesktop.Notifications` was in a failed state during the session. |
+| R6-6 | Media seek | Compile/unit/golden verified; the click-drag feel on a real Plasma session is still unverified. |
+| R6-7 | Config export/import/reset | Unit-tested (round-trip, unknown keys, >1 MiB refusal, invalid JSON leaves config intact, reset keeps language); the rfd dialogs were not clicked by a human. |
+| R6-8 | Packaging | `rpmspec -P`, `appstreamcli validate --no-net`, `desktop-file-validate`, `systemd-analyze verify`, `install.sh`/`uninstall.sh --dry-run` all exit 0. |
+
+## Round 7 — 2026-11-24 (Now Playing seek bar, live)
+
+Driven against the **installed** build (`~/.local/bin/venu`, service restarted by
+`packaging/linux/install.sh --enable-service`), with Dragon Player playing a generated 60 s H.264-free
+MP4 (`ffmpeg testsrc`, mpeg4) and the virtual pointer from `/tmp/opencode/inject`.
+
+| # | Scenario | Observed |
+|---|---|---|
+| S7-1 | Expanded Now Playing, video playing | Timeline drawn with elapsed/total and a thumb; duration 60 s reported by MPRIS. |
+| S7-2 | Click at 62 % of the track (global 1000, 220) | Playback jumped to ~37 s; `mpris:trackid` + `SetPosition` path used (`Position 37.3 s` after 1.3 s of playback). |
+| S7-3 | Drag from 800 to 1100 on the track | Position followed the drag continuously (49 → 52 → 53 s), final `53.4 s`; no snap-back. |
+| S7-4 | Hover the line | Track thickens from 3 px to 4.5 px and the thumb grows (hover state uses the same hit target). |
+| S7-5 | Play/pause at the transport row (global 960, 250) | `Playing → Paused`; the earlier failed attempt used y = 229, which is outside the button's hit circle. |
+| S7-6 | Track ends, timeline still visible | Seek target correctly disappears when MPRIS reports no length; clicking does nothing instead of guessing. |
+
+Notes:
+- The **previously installed binary predated the seek feature**, so testing through `~/.local/bin/venu` before
+  this pass showed a drawn-but-dead timeline. `install.sh --enable-service` replaced it with the current build.
+- `SetPosition` is preferred when the player publishes `mpris:trackid`; the relative `Seek` call remains the
+  fallback. Rejections are logged as `[venu-media] seek rejected by <bus>`.
+- Not tested in this round: Firefox/Chrome MPRIS bridges, HiDPI scale ≠ 1, and a player that reports a length
+  but advertises `CanSeek = false`.

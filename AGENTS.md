@@ -9,12 +9,13 @@ kept as a read-only reference in `venu-src/` (nested git clone, tag v0.6.1).
 
 | Path | Role |
 |---|---|
-| `crates/venu-core` | Platform-independent logic: `config/` (`mod`, `edge`, `features`, `flash`, `input`, `notch`), `i18n.rs` (EN/TR notch, menu, tray, Settings strings), `notch/*` (including `usage.rs` multi-provider store and `geom.rs::shape_scanline_rects`), `launch.rs` (`validate_open_target`), calendar, timers, flash/edge math. No OS APIs. |
-| `crates/venu-platform-linux` | Linux backend: layer-shell window (`window/{mod,layer,pointer,keyboard,menu,helpers}.rs`), tiny-skia/cosmic-text renderer, optional egui Settings (`gui/mod.rs`, `gui/page_*.rs` incl. `page_usage.rs`, `gui/control_pages.rs`, gated by `settings-ui` feature), D-Bus media/notifications/power/tray, webhook + IPC + `runtime_dir.rs`, `usage_poller.rs` (`codexbar`), hotkeys, flash, edge overlay, hook wiring. |
+| `crates/venu-core` | Platform-independent logic: `config/` (`mod`, `edge`, `features`, `flash`, `input`, `notch`), `i18n.rs` (EN/TR notch, menu, tray, Settings strings incl. `PluginSettingsStrings`), `notch/*` (including `usage.rs` multi-provider store, `paint/{usage,plugin}.rs` and `geom.rs::shape_scanline_rects`), `plugin/{manifest,protocol,store}.rs` (plugin API: manifest validation, widget IR, poll registry), `dnd.rs` (`text/uri-list`), `launch.rs` (`validate_open_target`), calendar, timers, flash/edge math. No OS APIs. |
+| `crates/venu-platform-linux` | Linux backend: layer-shell window (`window/{mod,layer,pointer,keyboard,menu,helpers,dnd,damage,session_lock}.rs`), tiny-skia/cosmic-text renderer, optional egui Settings (`gui/mod.rs`, `gui/page_*.rs` incl. `page_usage.rs` and `page_plugins.rs`, `gui/control_pages.rs`, gated by `settings-ui` feature), `plugin_host.rs` (discovery, sandboxed execution, poll scheduling), `shelf_icons.rs`, D-Bus media/notifications/power/tray, webhook + IPC + `runtime_dir.rs`, `usage_poller.rs` (`codexbar`), hotkeys, flash, edge overlay, hook wiring. |
 | `crates/venu-platform-win` | Windows backend (Win32/D2D/WinRT). Compiles only on Windows; reference for parity. Do not edit for Linux work. |
 | `crates/venu` | Binary. Selects the backend by `cfg(target_os)`, parses CLI flags, forwards `settings-ui` feature (`default = ["settings-ui"]`). |
 | `packaging/linux` | `install.sh`, `uninstall.sh`, `.desktop`, systemd user unit, single RPM spec (`packaging/linux/venu.spec`). |
 | `scripts/notch-hooks` | POSIX bash hooks for Claude Code / Codex / Antigravity → webhook. |
+| `examples/plugins` | Runnable reference plugins (`system-pulse`, `weather-demo`) plus the manifest/response contract in `docs/plugins.md`; `crates/venu/tests/plugin_examples.rs` feeds both through `execute_plugin_once`. |
 | `docs/port` | Architecture (`adr-001`), inventory, `parity-ledger.md`, golden PNGs (`docs/archive/` holds archived phase reports). |
 | `venu-src/` | Upstream Windows code. Read-only. |
 
@@ -32,7 +33,7 @@ target/release/venu --smoke-secs 5     # headless-ish smoke run, exits by itself
 ./packaging/linux/install.sh --dry-run # then without flag; --enable-service for systemd
 ```
 
-Expected baseline: all **425 tests** pass (`core 190`, `linux 187`, `golden 29`, `renderer 7`, `e2e 6`, `CLI 6`; with `--no-default-features`: `linux 105`).
+Expected baseline: all **562 tests** pass (`core 262`, `linux 245`, `golden 31`, `renderer 7`, `e2e 6`, `plugin examples 2`, `CLI 9`; `startup_smoke` 0; with `--no-default-features`: `linux 221`).
 Root `Cargo.toml` enables `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = true`, `panic = "abort"`).
 
 CLI: `venu`, `--settings`, `--toggle`, `--click-through`, `--output <name>`,
@@ -41,7 +42,12 @@ CLI: `venu`, `--settings`, `--toggle`, `--click-through`, `--output <name>`,
 ## Rules for agents
 
 1. Put logic in `venu-core` when it has no OS dependency, and unit-test it there. Platform crates should only do I/O, rendering and protocol glue.
-2. Keep Linux and Windows backends behaviourally in sync. `venu-platform-win` is a cfg-gated copy that **does not compile** today (its files still import the pre-split `crate::config` / `crate::notch::state` paths) and no CI job targets Windows; treat `venu-src/` as the behavioural reference until a `windows-check` CI job exists.
+2. Keep Linux and Windows backends behaviourally in sync. `venu-platform-win` is gated to Windows at
+   the crate root (`#![cfg(target_os = "windows")]`), so on Linux it compiles as an empty crate
+   (`cargo check -p venu-platform-win --offline` is clean) and no CI job exercises it. Its sources are
+   stale relative to the split — they still import `crate::config` / `crate::notch::state`, so they
+   would not build if enabled — and it is a read-only reference; treat `venu-src/` as the behavioural
+   reference until a `windows-check` CI job exists.
 3. Always pass `--offline`. Never add a dependency without checking it is already in `Cargo.lock` or the user approves network use.
 4. Warnings are errors (`-D warnings`). Fix, don't `#[allow]`.
 5. Wayland constraints are real: no global pointer/hotkey grabs, no foreign window access. Use layer-shell, portals, D-Bus. Don't hack around them (no X11/XWayland fallbacks, no uinput).

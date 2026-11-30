@@ -1,0 +1,11 @@
+# Toolchain used by `rustup` checkouts (distro `rustc`/`cargo` ignores this file).
+#
+# `channel = "stable"` on purpose: `Cargo.lock` is v4 and the Linux backend's
+# registry graph declares rust-version up to 1.89, so pinning an old numbered
+# release here would make the repo unbuildable. MSRV lives in
+# `[workspace.package] rust-version` in the root `Cargo.toml` instead — that is
+# metadata for `cargo`, not a toolchain pin.
+[toolchain]
+channel = "stable"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

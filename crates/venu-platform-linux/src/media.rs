@@ -35,12 +35,23 @@ const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
 const MPRIS_PATH: &str = "/org/mpris/MediaPlayer2";
 const MPRIS_PLAYER_IFACE: &str = "org.mpris.MediaPlayer2.Player";
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum MediaCommand {
     PlayPause,
     Next,
     Previous,
     Stop,
+    /// Jump to an absolute position in the current track, in seconds.
+    ///
+    /// MPRIS has both an absolute `SetPosition(trackid, position)` and a
+    /// relative `Seek(offset)`. The absolute call is preferred when the player
+    /// published a track id (it cannot drift while playing); the relative one
+    /// is the fallback for players that only implement `Seek`.
+    SeekTo {
+        track_id: Option<String>,
+        position_micros: i64,
+        offset_micros: i64,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -49,6 +60,8 @@ struct MediaState {
     artwork: Option<ImageData>,
     art_generation: u64,
     active_bus: Option<String>,
+    /// `mpris:trackid` of the active track, needed for `SetPosition`.
+    track_id: Option<String>,
 }
 
 /// Linux MPRIS2 implementation of [`MediaProvider`].
@@ -128,6 +141,29 @@ impl MediaProvider for LinuxMediaProvider {
     fn prev_track(&mut self) {
         let _ = self.tx.send(MediaCommand::Previous);
     }
+
+    fn set_position_secs(&mut self, secs: u64) {
+        // The offset has to be measured before the snapshot moves, or a drag
+        // would keep asking for the same "distance from where we already are".
+        let Ok(mut guard) = self.state.write() else {
+            return;
+        };
+        let target = seek_target_secs(secs, guard.snapshot.duration_secs);
+        let Some(offset) = seek_offset_micros(target, guard.snapshot.position_secs) else {
+            return;
+        };
+        let track_id = guard.track_id.clone().filter(|id| !id.is_empty());
+        // Move the snapshot too: the poll only catches up every ~0.9 s, and a
+        // thumb that snaps back to where it was reads as a failed seek. The
+        // next poll overwrites this with the player's real position.
+        guard.snapshot.position_secs = target;
+        drop(guard);
+        let _ = self.tx.send(MediaCommand::SeekTo {
+            track_id,
+            position_micros: seconds_to_micros(target),
+            offset_micros: offset,
+        });
+    }
 }
 
 fn run_mpris_loop(
@@ -146,15 +182,105 @@ fn run_mpris_loop(
 
         match rx.recv_timeout(POLL_INTERVAL) {
             Ok(MediaCommand::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-            Ok(cmd) => {
-                let bus = state.read().ok().and_then(|s| s.active_bus.clone());
-                if let Some(bus_name) = bus {
-                    send_transport_command(&conn, &bus_name, cmd);
-                }
-            }
+            Ok(cmd) => handle_command(&conn, &state, cmd),
             Err(RecvTimeoutError::Timeout) => {}
         }
     }
+}
+
+/// Run one queued command against the active player, if there is one.
+fn handle_command(
+    conn: &zbus::blocking::Connection,
+    state: &Arc<RwLock<MediaState>>,
+    cmd: MediaCommand,
+) {
+    let Some(bus_name) = state.read().ok().and_then(|guard| guard.active_bus.clone()) else {
+        return;
+    };
+
+    match cmd {
+        MediaCommand::SeekTo {
+            track_id,
+            position_micros,
+            offset_micros,
+        } => seek(
+            conn,
+            bus_name.as_str(),
+            track_id.as_deref(),
+            position_micros,
+            offset_micros,
+        ),
+        other => send_transport_command(conn, &bus_name, other),
+    }
+}
+
+/// Seek the active player.
+///
+/// `SetPosition` is absolute and therefore immune to the position drifting
+/// between the click and the call; it needs the track id the player published
+/// in `mpris:trackid`. Players that do not implement it (some browser MPRIS
+/// bridges) still get the relative `Seek` fallback. Failures are logged once
+/// rather than swallowed, so a player that advertises `CanSeek` but rejects
+/// both calls is diagnosable in the journal.
+fn seek(
+    conn: &zbus::blocking::Connection,
+    bus_name: &str,
+    track_id: Option<&str>,
+    position_micros: i64,
+    offset_micros: i64,
+) {
+    let Ok(proxy) = zbus::blocking::Proxy::new(conn, bus_name, MPRIS_PATH, MPRIS_PLAYER_IFACE)
+    else {
+        return;
+    };
+    let mut set_position_error = None;
+    if let Some(track_id) = track_id {
+        if let Ok(path) = zbus::zvariant::ObjectPath::try_from(track_id) {
+            let result: zbus::Result<()> = proxy.call("SetPosition", &(path, position_micros));
+            match result {
+                Ok(()) => return,
+                Err(err) => set_position_error = Some(err.to_string()),
+            }
+        }
+    }
+    let result: zbus::Result<()> = proxy.call("Seek", &(offset_micros,));
+    if let Err(err) = result {
+        match set_position_error {
+            Some(first) => eprintln!(
+                "[venu-media] seek rejected by {bus_name}: SetPosition: {first}; Seek: {err}"
+            ),
+            None => eprintln!("[venu-media] seek rejected by {bus_name}: {err}"),
+        }
+    }
+}
+
+/// Seconds to MPRIS microseconds, saturating instead of wrapping.
+fn seconds_to_micros(secs: u64) -> i64 {
+    i64::try_from(secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000_000)
+}
+
+/// Where a seek request lands: clamped to the track when its length is known,
+/// left alone when the player never reported one.
+fn seek_target_secs(target_secs: u64, duration_secs: u64) -> u64 {
+    if duration_secs > 0 {
+        target_secs.min(duration_secs)
+    } else {
+        target_secs
+    }
+}
+
+/// The offset that takes the player from `position_secs` to `target_secs`, in
+/// microseconds.
+///
+/// `None` means the target is where the track already is, so a drag that ends
+/// on the spot it started costs no D-Bus round trip.
+fn seek_offset_micros(target_secs: u64, position_secs: u64) -> Option<i64> {
+    let target = i64::try_from(target_secs).unwrap_or(i64::MAX);
+    let position = i64::try_from(position_secs).unwrap_or(i64::MAX);
+    let offset = target.saturating_sub(position);
+    (offset != 0).then(|| offset.saturating_mul(1_000_000))
 }
 
 fn send_transport_command(conn: &zbus::blocking::Connection, bus_name: &str, cmd: MediaCommand) {
@@ -162,7 +288,9 @@ fn send_transport_command(conn: &zbus::blocking::Connection, bus_name: &str, cmd
         MediaCommand::PlayPause => "PlayPause",
         MediaCommand::Next => "Next",
         MediaCommand::Previous => "Previous",
-        MediaCommand::Stop => return,
+        // Seeking carries an offset measured at request time, so it never
+        // reaches this direct-call path.
+        MediaCommand::Stop | MediaCommand::SeekTo { .. } => return,
     };
 
     if let Ok(proxy) = zbus::blocking::Proxy::new(conn, bus_name, MPRIS_PATH, MPRIS_PLAYER_IFACE) {
@@ -182,6 +310,7 @@ fn poll_once(
             guard.snapshot = MediaSnapshot::default();
             guard.artwork = None;
             guard.active_bus = None;
+            guard.track_id = None;
         }
         return;
     };
@@ -205,6 +334,7 @@ fn poll_once(
         if art_changed {
             guard.art_generation = guard.art_generation.wrapping_add(1);
         }
+        guard.track_id = (!best.track_id.is_empty()).then(|| best.track_id.clone());
         guard.active_bus = Some(best.bus_name);
     }
 }
@@ -252,6 +382,7 @@ struct PlayerInfo {
     artist: String,
     album: String,
     art_url: String,
+    track_id: String,
     position_secs: u64,
     duration_secs: u64,
 }
@@ -262,6 +393,7 @@ struct ParsedMetadata {
     artist: String,
     album: String,
     art_url: String,
+    track_id: String,
     duration_secs: u64,
 }
 
@@ -295,6 +427,7 @@ fn parse_player_properties(bus_name: &str, props: &HashMap<String, OwnedValue>) 
         artist: meta.artist,
         album: meta.album,
         art_url: meta.art_url,
+        track_id: meta.track_id,
         position_secs,
         duration_secs: meta.duration_secs,
     }
@@ -331,6 +464,11 @@ fn parse_metadata(dict: &Dict<'_, '_>) -> ParsedMetadata {
             "mpris:length" => {
                 if let Some(micros) = value_as_i64(v) {
                     meta.duration_secs = (micros.max(0) as u64) / 1_000_000;
+                }
+            }
+            "mpris:trackid" => {
+                if let Value::ObjectPath(path) = unwrap_value(v) {
+                    meta.track_id = path.as_str().to_owned();
                 }
             }
             _ => {}
@@ -590,6 +728,12 @@ mod tests {
             Value::Value(Box::new(Value::from(length_micros))),
         )
         .unwrap();
+        let track = zbus::zvariant::ObjectPath::try_from("/org/venu/test/track_1").unwrap();
+        dict.append(
+            Value::from("mpris:trackid"),
+            Value::Value(Box::new(Value::ObjectPath(track))),
+        )
+        .unwrap();
         Value::Dict(dict).try_to_owned().expect("owned dict")
     }
 
@@ -621,6 +765,7 @@ mod tests {
         assert_eq!(info.artist, "M83, Anthony Gonzalez");
         assert_eq!(info.album, "Hurry Up, We're Dreaming");
         assert_eq!(info.art_url, "file:///tmp/cover.png");
+        assert_eq!(info.track_id, "/org/venu/test/track_1");
         assert_eq!(info.position_secs, 45);
         assert_eq!(info.duration_secs, 243);
     }
@@ -634,6 +779,7 @@ mod tests {
             artist: "A".to_string(),
             album: String::new(),
             art_url: String::new(),
+            track_id: String::new(),
             position_secs: 10,
             duration_secs: 100,
         };
@@ -644,6 +790,7 @@ mod tests {
             artist: "B".to_string(),
             album: String::new(),
             art_url: String::new(),
+            track_id: String::new(),
             position_secs: 20,
             duration_secs: 200,
         };
@@ -654,6 +801,7 @@ mod tests {
             artist: String::new(),
             album: String::new(),
             art_url: String::new(),
+            track_id: String::new(),
             position_secs: 0,
             duration_secs: 0,
         };
@@ -671,6 +819,46 @@ mod tests {
         assert_eq!(best_paused.bus_name, "org.mpris.MediaPlayer2.vlc");
 
         assert!(select_best_player(vec![stopped_empty]).is_none());
+    }
+
+    #[test]
+    fn seek_offset_is_relative_to_the_believed_position() {
+        // Forward: 30 s in, asked for 90 s, in a 210 s track.
+        assert_eq!(
+            seek_target_secs(90, 210),
+            90,
+            "a target inside the track is taken as given"
+        );
+        // Clamped, so a drag past the end cannot overrun it.
+        assert_eq!(seek_target_secs(300, 210), 210);
+        // No length reported: nothing to clamp against.
+        assert_eq!(seek_target_secs(300, 0), 300);
+
+        assert_eq!(
+            seek_offset_micros(90, 30),
+            Some(60_000_000),
+            "MPRIS Seek takes an offset, not a position"
+        );
+        // Backward.
+        assert_eq!(seek_offset_micros(10, 45), Some(-35_000_000));
+        // Already there: no round trip.
+        assert_eq!(seek_offset_micros(45, 45), None);
+    }
+
+    #[test]
+    fn a_drag_moves_the_believed_position_so_offsets_do_not_repeat() {
+        // Two drags in a row must not send the same offset twice: the second
+        // one is measured from where the first asked the player to go.
+        let mut position = 30;
+        let target = seek_target_secs(90, 210);
+        let first = seek_offset_micros(target, position).expect("first move");
+        position = target;
+
+        let next_target = seek_target_secs(120, 210);
+        let second = seek_offset_micros(next_target, position).expect("second move");
+
+        assert_eq!(first, 60_000_000);
+        assert_eq!(second, 30_000_000);
     }
 
     #[test]

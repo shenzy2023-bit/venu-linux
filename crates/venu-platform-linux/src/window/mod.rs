@@ -1,13 +1,21 @@
 //! Wayland Layer-Shell window, input loop, blur region, and frame pacing
 //! for Linux (`smithay-client-toolkit` 0.21 + `ext_background_effect_v1`).
 
+mod damage;
+mod dnd;
 mod helpers;
 mod keyboard;
 mod layer;
 mod menu;
 mod pointer;
+mod session_lock;
 
+use damage::{
+    compute_frame_damage_px, fold_damage_bounds, fold_transition_needs_full_damage, frame_bounds,
+    toast_keeps_the_notch_open,
+};
 pub use layer::{find_output, list_outputs, OutputSummary};
+use session_lock::SessionLock;
 pub use venu_core::notch::geom::shape_scanline_rects;
 
 use std::path::PathBuf;
@@ -45,12 +53,14 @@ use venu_core::flash::FlashClock;
 use venu_core::notch::audio::WaveMeter;
 use venu_core::notch::battery::{BatteryWatch, Reading};
 use venu_core::notch::calendar;
-use venu_core::notch::geom::NotchShape;
+use venu_core::notch::geom::{slide_body, NotchShape};
+use venu_core::notch::icons::IconKind;
 use venu_core::notch::layout::{self, PodCandidates, Rect};
 use venu_core::notch::menu::MenuView;
 use venu_core::notch::notify::{self, NotificationLevel, UsageSnapshot};
 use venu_core::notch::paint::{
-    Motion, PaintArgs, PaintInputs, Painter, Scene, StatsView, ToggleStates,
+    layout_plugin_actions, Motion, PaintArgs, PaintInputs, Painter, PluginActionRef,
+    PluginSlideView, Scene, StatsView, ToggleStates, DISABLE_ACTION, RETRY_ACTION,
 };
 use venu_core::notch::retract::{self, Fold};
 use venu_core::notch::scene::{self, TargetContext, HOVER_SLOP};
@@ -61,6 +71,7 @@ use venu_core::platform::{
     AudioControl, Clipboard, GlobalHotkeys, ImageData, MediaProvider, MediaSnapshot,
     NotificationProvider, Renderer2D,
 };
+use venu_core::plugin::{PluginId, PluginRecord};
 
 use crate::audio::LinuxAudioControl;
 use crate::clipboard::{self, LinuxClipboard};
@@ -71,6 +82,7 @@ use crate::hotkeys::LinuxGlobalHotkeys;
 use crate::ipc::{ControlBindError, ControlCommand, ControlServer};
 use crate::media::LinuxMediaProvider;
 use crate::notifications::LinuxNotificationProvider;
+use crate::plugin_host::{system_plugins_dir, user_plugins_dir, PluginHost};
 use crate::renderer::LinuxRenderer;
 use crate::system_poller::SystemPoller;
 use crate::toggles::LinuxToggles;
@@ -164,12 +176,6 @@ const SATELLITE_SLACK: f32 = 16.0;
 /// How far the folded tab's input region reaches past its visible edge. Enough
 /// to catch the cursor, small enough that a full-screen game keeps its clicks.
 const TAB_INPUT_SLOP: f32 = 3.0;
-
-/// The freedesktop screen-lock interface, owned by kwin_wayland on Plasma 6:
-/// `org.freedesktop.ScreenSaver.ActiveChanged(bool)` on the session bus.
-const SCREENSAVER_BUS: &str = "org.freedesktop.ScreenSaver";
-const SCREENSAVER_PATH: &str = "/org/freedesktop/ScreenSaver";
-const SCREENSAVER_INTERFACE: &str = "org.freedesktop.ScreenSaver";
 
 /// A rect in buffer pixels, as `damage_buffer` and the pool take it:
 /// `(x, y, width, height)`.
@@ -279,6 +285,10 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
     let layer_shell =
         LayerShell::bind(&globals, &qh).map_err(|e| format!("zwlr_layer_shell_v1 missing: {e}"))?;
     let shm = Shm::bind(&globals, &qh).map_err(|e| format!("wl_shm missing: {e}"))?;
+    // Drag-and-drop is optional: a compositor without wl_data_device_manager
+    // still runs the notch, it just ignores drops.
+    let mut dnd = dnd::DragDrop::default();
+    dnd.bind(&globals, &qh);
     let (init_w, init_h) = compute_surface_size(&cfg, None);
     let pool = SlotPool::new((init_w * init_h * 4) as usize, &shm)
         .map_err(|e| format!("failed to create wl_shm pool: {e}"))?;
@@ -318,6 +328,24 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
     tray.set_click_through(cfg.notch.click_through);
     tray.set_language(cfg.language);
 
+    // Third-party plugins: discovered once, right here, so the first frame can
+    // already draw a live plugin slide; the host's own thread keeps the store
+    // fresh from then on and the overlay only ever reads it.
+    let plugin_dirs: Vec<PathBuf> = [user_plugins_dir(), Some(system_plugins_dir())]
+        .into_iter()
+        .flatten()
+        .collect();
+    let plugin_host = PluginHost::new(
+        plugin_dirs,
+        cfg.plugins.disabled_ids.clone(),
+        cfg.plugins.settings.clone(),
+        cfg.language,
+        cfg.notch.theme.label().to_owned(),
+    );
+    // The master switch is a pause, not a teardown: a plugin the user switched
+    // back on resumes without a rescan.
+    plugin_host.set_paused(!cfg.plugins.enabled);
+
     let config_path = AppConfig::config_path();
     let config_mtime = std::fs::metadata(&config_path)
         .and_then(|m| m.modified())
@@ -337,7 +365,14 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
     // The blocking system probes run on their own thread, demand driven, and
     // wake this loop only when a value the UI draws actually changed.
     let system_poller = SystemPoller::start(Some(ipc_wake.clone()));
-    let flash_enabled_wake = Arc::new(AtomicBool::new(cfg.flash.enabled));
+    // Arm the one-second wake thread while a scheduled flash is due or the
+    // tray still has no StatusNotifierItem handle: an idle session only polls
+    // the platform when something pokes the loop, so the tray's retry path
+    // needs this wake to survive the wait for plasmashell. Cleared once both
+    // reasons are gone (see `sync_wake_enabled`).
+    let flash_enabled_wake = Arc::new(AtomicBool::new(
+        cfg.flash.enabled || tray.needs_registration(),
+    ));
 
     let mut app = LinuxAppLoop {
         registry_state: RegistryState::new(&globals),
@@ -358,7 +393,13 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         media_art,
         media_art_gen,
         notifications,
+        notif_slide_seen: false,
         webhook,
+        plugin_host,
+        active_plugin_id: None,
+        plugin_actions: Vec::new(),
+        plugin_action_rects: Vec::new(),
+        last_plugin_rev: 0,
         usage_poller,
         last_usage_rev: notify::provider_usage_revision(),
         system_poller,
@@ -416,6 +457,7 @@ pub fn run(cfg: AppConfig, options: RunOptions) -> Result<LoopStats, String> {
         blur_mgr: None,
         keyboard: None,
         pointer: None,
+        dnd,
         cursor: None,
         left_down: false,
         right_down: false,
@@ -614,7 +656,27 @@ pub struct LinuxAppLoop {
     pub(super) media_art: Option<(u64, ImageData)>,
     pub(super) media_art_gen: u64,
     pub(super) notifications: LinuxNotificationProvider,
+    /// Whether the current visit to the Notifications slide has already cleared
+    /// the unread state. Reset when the slide leaves the screen, so one open
+    /// clears the dot exactly once.
+    pub(super) notif_slide_seen: bool,
     pub(super) webhook: Option<WebhookServer>,
+    /// Discovery, sandboxed runs and the store of what every plugin said. The
+    /// overlay only reads its snapshot; the host's thread owns the running.
+    pub(super) plugin_host: PluginHost,
+    /// The plugin whose slide is on screen, when one is: it paints over
+    /// whatever built-in slide the carousel is seated on.
+    pub(super) active_plugin_id: Option<PluginId>,
+    /// What a press on each painted plugin button does, in paint order — the
+    /// index is the `Hit::PluginAction` the painter highlights. Rebuilt with
+    /// `plugin_action_rects` on every frame that draws the open panel.
+    pub(super) plugin_actions: Vec<PluginActionRef>,
+    /// The painted rect of each entry in `plugin_actions`, same order: the
+    /// press target the cached action is attached to.
+    pub(super) plugin_action_rects: Vec<Rect>,
+    /// Last revision of the plugin store applied to the frame, so a reply that
+    /// landed on the plugin worker repaints without diffing the store.
+    pub(super) last_plugin_rev: u64,
     pub(super) usage_poller: Option<UsagePoller>,
     pub(super) last_usage_rev: u64,
     /// Background owner of the blocking system probes (UPower, sysinfo/NVML,
@@ -711,6 +773,8 @@ pub struct LinuxAppLoop {
     pub(super) blur_effect: Option<(ExtBackgroundEffectManagerV1, ExtBackgroundEffectSurfaceV1)>,
     pub(super) keyboard: Option<wl_keyboard::WlKeyboard>,
     pub(super) pointer: Option<wl_pointer::WlPointer>,
+    /// Wayland drag-and-drop from file managers onto the notch.
+    pub(super) dnd: dnd::DragDrop,
     pub(super) cursor: Option<(f32, f32)>,
     pub(super) left_down: bool,
     pub(super) right_down: bool,
@@ -810,6 +874,22 @@ pub(super) fn step_hover(
     target_expand
 }
 
+/// Where a carousel step lands in a deck of `len` slide slots, wrapping at both
+/// ends.
+///
+/// The deck is the built-in slides followed by the live plugin slides, so its
+/// length changes as plugins answer, fail and are switched off. Wrapping is
+/// therefore defined on the length it is given, and a `current` left over from
+/// a longer deck is folded back into range instead of running off it.
+pub(super) fn step_carousel_index(current: usize, steps: i32, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let len = len as i64;
+    let from = (current as i64).rem_euclid(len);
+    (from + i64::from(steps)).rem_euclid(len) as usize
+}
+
 impl LinuxAppLoop {
     pub(super) fn current_shape(&self) -> NotchShape {
         scene::current_shape(&self.cfg, &self.state, self.width as f32)
@@ -861,6 +941,221 @@ impl LinuxAppLoop {
             notif_count,
             media_has_session: self.media_snapshot.has_session,
         }
+    }
+
+    // -- plugins -------------------------------------------------------------
+
+    /// The plugin half of the carousel: switched on, `Slide`-capable, and
+    /// already answering with a pill.
+    ///
+    /// A plugin that has never replied has nothing to show, so it stays out of
+    /// the deck until its first good answer arrives; a plugin that is failing
+    /// keeps the stale answer it last gave and stays in.
+    fn active_plugin_slide_ids(&self) -> Vec<PluginId> {
+        if !self.cfg.plugins.enabled {
+            return Vec::new();
+        }
+        let store = self.plugin_host.snapshot();
+        let guard = store.read();
+        guard
+            .active_slide_plugins()
+            .iter()
+            .map(|record| record.id().clone())
+            .collect()
+    }
+
+    /// The record of the plugin that owns the current slide, cloned out of the
+    /// store.
+    ///
+    /// Cloned on purpose: the store is shared with the plugin worker, and a
+    /// frame that paints while holding the read lock would stall every poll
+    /// for as long as it takes to draw. One clone per painted plugin frame
+    /// costs less than that contention.
+    fn plugin_slide_record(&self) -> Option<PluginRecord> {
+        if !self.cfg.plugins.enabled {
+            return None;
+        }
+        let id = self.active_plugin_id.as_ref()?;
+        let store = self.plugin_host.snapshot();
+        let guard = store.read();
+        guard.get(id).cloned()
+    }
+
+    /// Whether the face on screen is the plugin's rather than the built-in
+    /// slide's.
+    ///
+    /// The same test [`Self::plugin_slide_record`] makes — switched on, owner
+    /// present, record still in the store — plus the one case where the plugin
+    /// slide does not claim the resting face: a split pill replaces it with its
+    /// segments, so the plugin only owns the open panel then. Clone-free on
+    /// purpose: this runs on every pointer motion.
+    fn plugin_owns_face(&self) -> bool {
+        if !self.cfg.plugins.enabled {
+            return false;
+        }
+        let Some(id) = self.active_plugin_id.as_ref() else {
+            return false;
+        };
+        let segments_showing =
+            self.state.split[0].visible().is_some() || self.state.split[1].visible().is_some();
+        if segments_showing && !self.state.is_open() {
+            return false;
+        }
+        let store = self.plugin_host.snapshot();
+        let known = store.read().get(id).is_some();
+        known
+    }
+
+    /// Drop a plugin owner that switched off, left the deck or vanished.
+    ///
+    /// The built-in slide underneath it never moved, so clearing the owner and
+    /// asking for one frame is enough to bring it back.
+    fn prune_active_plugin(&mut self) {
+        let Some(id) = self.active_plugin_id.clone() else {
+            return;
+        };
+        if self.active_plugin_slide_ids().contains(&id) {
+            return;
+        }
+        self.active_plugin_id = None;
+        self.plugin_actions.clear();
+        self.plugin_action_rects.clear();
+        self.request_redraw();
+    }
+
+    /// Rebuild the press targets of the open plugin panel.
+    ///
+    /// The rects come from `layout_plugin_actions`, the same pass the painter
+    /// draws from, so a press lands on the button it looks like. Nothing is
+    /// pressable while the panel is closed, so the cache is emptied then.
+    fn refresh_plugin_actions(&mut self, shape: NotchShape, view: Option<&PluginSlideView<'_>>) {
+        self.plugin_actions.clear();
+        self.plugin_action_rects.clear();
+        if !self.state.is_open() {
+            return;
+        }
+        let Some(view) = view else {
+            return;
+        };
+        let body = slide_body(shape);
+        for (rect, action_id) in layout_plugin_actions(body, view) {
+            self.plugin_actions.push(PluginActionRef {
+                plugin_id: view.id.clone(),
+                action_id,
+            });
+            self.plugin_action_rects.push(rect);
+        }
+    }
+
+    /// Advance the carousel by `steps`, across the built-in slides and then the
+    /// live plugin slides.
+    ///
+    /// The two halves are one deck: scrolling past the last built-in slide
+    /// lands on the first plugin, and stepping on from the last plugin wraps
+    /// back to the first built-in. Landing on a built-in clears the plugin
+    /// owner; landing on a plugin keeps `state.active` seated where it is (a
+    /// plugin paints over the slot the carousel was already on) and switches
+    /// the owner instead.
+    pub(super) fn step_carousel(&mut self, steps: i32) {
+        let builtins = self.cfg.notch.effective_slides().len();
+        let plugins = self.active_plugin_slide_ids();
+        // Nothing to tour, or nothing but the built-ins: keep the built-in
+        // clamp, which is what tells the user where the ends of the deck are.
+        if builtins == 0 || plugins.is_empty() {
+            self.active_plugin_id = None;
+            self.state.step_slide(steps, &self.cfg);
+            return;
+        }
+
+        let current = match self.active_plugin_id.as_ref() {
+            Some(id) => {
+                builtins
+                    + plugins
+                        .iter()
+                        .position(|live| live == id)
+                        // A plugin that dropped out of the deck lands the step
+                        // on the first one instead of nowhere.
+                        .unwrap_or(0)
+            }
+            None => self.state.active.min(builtins - 1),
+        };
+        let next = step_carousel_index(current, steps, builtins + plugins.len());
+        if next < builtins {
+            self.active_plugin_id = None;
+            self.state
+                .step_slide(next as i32 - self.state.active as i32, &self.cfg);
+        } else {
+            // A plugin slide is not one of the persisted `active_slide` values,
+            // so nothing here marks the config dirty: the caller's repaint is
+            // what shows the new face.
+            self.active_plugin_id = Some(plugins[next - builtins].clone());
+        }
+    }
+
+    /// Act on a press on a plugin panel's button.
+    ///
+    /// `index` is the `Hit::PluginAction` the painter highlighted, so the press
+    /// lands on the action that was drawn there; a stale index (the panel
+    /// reflowed since the last frame) does nothing.
+    pub(super) fn press_plugin_action(&mut self, index: u16) {
+        let Some(action) = self.plugin_actions.get(index as usize).cloned() else {
+            return;
+        };
+        match action.action_id.as_str() {
+            // The error card's own two buttons are answered by the host, not
+            // by the plugin: one retries now, the other switches it off.
+            RETRY_ACTION => self
+                .plugin_host
+                .trigger_action(&action.plugin_id, "refresh"),
+            DISABLE_ACTION => self.disable_plugin(&action.plugin_id),
+            _ => self
+                .plugin_host
+                .trigger_action(&action.plugin_id, &action.action_id),
+        }
+    }
+
+    /// Switch a plugin off from its own error card.
+    ///
+    /// Persisted the same way every other runtime config edit is: the loop's
+    /// debounced save writes it, and the reload path in
+    /// [`Self::refresh_slow_poll`] hands the new disabled list to the host.
+    /// The slide goes at once, because there is nothing left to draw on it.
+    fn disable_plugin(&mut self, id: &PluginId) {
+        let raw = id.as_str().to_owned();
+        if !self.cfg.plugins.disabled_ids.contains(&raw) {
+            self.cfg.plugins.disabled_ids.push(raw);
+        }
+        self.plugin_host.update_config(
+            self.cfg.plugins.disabled_ids.clone(),
+            self.cfg.plugins.settings.clone(),
+            self.cfg.language,
+            self.cfg.notch.theme.label().to_owned(),
+        );
+        self.sync_plugin_pause();
+        self.active_plugin_id = None;
+        self.plugin_actions.clear();
+        self.plugin_action_rects.clear();
+        // `config_dirty` is the loop's "the config changed, write it back"
+        // flag; the debounced save in the main loop picks it up.
+        self.config_dirty = true;
+    }
+
+    /// The press target of one painted plugin button, if `(x, y)` is on it.
+    ///
+    /// The radius matches `paint_plugin_button`'s own corner rounding, so the
+    /// press ripple sits on the button the way it does on a built-in one.
+    fn plugin_action_at(&self, x: f32, y: f32) -> Option<layout::Target> {
+        self.plugin_action_rects
+            .iter()
+            .enumerate()
+            .find(|(_, rect)| rect.contains(x, y))
+            .map(|(index, rect)| {
+                layout::Target::rect(
+                    layout::Hit::PluginAction(index as u16),
+                    *rect,
+                    (rect.height() * 0.3).min(8.0),
+                )
+            })
     }
 
     /// Keep the fold decision current between frames.
@@ -937,34 +1232,65 @@ impl LinuxAppLoop {
         )
     }
 
+    /// Arm or disarm the one-second wake thread.
+    ///
+    /// `blocking_dispatch` returns only on compositor traffic, so an idle
+    /// session that started before plasmashell would never call
+    /// [`Self::poll_platform`] again and a tray that failed its first
+    /// registration would stay absent for the whole process. Keeping the wake
+    /// alive while [`LinuxTrayIcon::needs_registration`] is true makes the
+    /// tray retry off the idle tick; the moment the handle exists (and no
+    /// scheduled flash needs the wake) it is switched back off, so a resting
+    /// session still idles at zero wakes.
+    fn sync_wake_enabled(&self) {
+        self.flash_enabled_wake.store(
+            self.cfg.flash.enabled || self.tray.needs_registration(),
+            Ordering::Relaxed,
+        );
+    }
+
     fn poll_platform(&mut self) {
         let mut changed = false;
 
+        // A dropped `text/uri-list` is read on its own thread; apply it here.
+        if let Some(paths) = self.dnd.take_dropped() {
+            changed |= self.apply_dropped_paths(&paths);
+        }
+
         self.notifications.poll();
-        let captured = self.notifications.drain_captured();
-        if !captured.is_empty() {
+        let events = self.notifications.drain_events();
+        if !events.is_empty() {
             let toast_dur = self.cfg.notch.notifications.toast_duration_secs;
             let store = notify::global_store();
             let mut guard = store.write();
-            for item in captured {
-                let level = match item.urgency {
-                    Some(2) => NotificationLevel::Warning,
-                    _ => NotificationLevel::Info,
-                };
+            for event in events {
                 // Native desktop notifications are never filtered by the
                 // webhook allow-list: that list exists to mute chatty scripts,
                 // not the user's own apps. Upstream enforces the same split
                 // (`native_notifications_are_not_filtered_by_webhook_app_rules`).
-                guard.push(
-                    &item.app_name,
-                    &item.summary,
-                    &item.body,
-                    level,
-                    toast_dur,
-                    &[],
-                );
+                // The store keys the row by the server id, so a `replaces_id`
+                // update lands on the existing row and only a new one toasts.
+                changed |= guard.apply_native_event(event, toast_dur);
             }
-            changed = true;
+        }
+
+        // Opening the Notifications slide is what "seen" means: clear the unread
+        // dot once per open, not on every frame while the panel stays up.
+        let notif_visible = self.state.is_open()
+            && self.cfg.notch.effective_slides().get(self.state.active)
+                == Some(&SlideKind::Notifications);
+        if notif_visible {
+            if !self.notif_slide_seen {
+                self.notif_slide_seen = true;
+                let store = notify::global_store();
+                let mut guard = store.write();
+                if guard.unread_count() > 0 {
+                    guard.mark_all_read();
+                    changed = true;
+                }
+            }
+        } else {
+            self.notif_slide_seen = false;
         }
 
         if let Some(ref webhook) = self.webhook {
@@ -1015,6 +1341,50 @@ impl LinuxAppLoop {
                                     updated_at_secs,
                                 },
                             );
+                        }
+                        WebhookEvent::PluginPush { id, response } => {
+                            // The path was validated by the server; parsing
+                            // again here is what turns the id back into the
+                            // typed key the store is keyed by.
+                            if let Ok(pid) = PluginId::parse(&id) {
+                                // A push may carry a toast: raise it through the
+                                // same store native and webhook toasts use, so
+                                // there is one toast pipeline and one place the
+                                // allow-list applies.
+                                if let Some(toast) = &response.toast {
+                                    let secs = toast
+                                        .duration_ms
+                                        .map(|ms| (ms as f32 / 1000.0).clamp(1.0, 30.0))
+                                        .unwrap_or(
+                                            self.cfg.notch.notifications.toast_duration_secs,
+                                        );
+                                    // The plugin's own name reads better than its
+                                    // id in the notification row; a push from a
+                                    // plugin that is not installed falls back to
+                                    // the id it claimed.
+                                    let source = self.plugin_host.snapshot();
+                                    let app = source
+                                        .read()
+                                        .get(&pid)
+                                        .map(|record| {
+                                            record
+                                                .manifest
+                                                .name
+                                                .resolve(self.cfg.language)
+                                                .to_owned()
+                                        })
+                                        .unwrap_or_else(|| id.clone());
+                                    notify::global_store().write().push(
+                                        &app,
+                                        &toast.title,
+                                        &toast.body,
+                                        NotificationLevel::Info,
+                                        secs,
+                                        &self.cfg.notch.notifications.allowed_apps,
+                                    );
+                                }
+                                self.plugin_host.apply_push(&pid, *response);
+                            }
                         }
                     }
                 }
@@ -1073,6 +1443,13 @@ impl LinuxAppLoop {
                     if let Err(err) = crate::ipc::write_notify_status(&status) {
                         eprintln!("[venu-notify] failed to publish notification status: {err}");
                     }
+                }
+                ControlCommand::PluginsReload => {
+                    // A re-scan is the answer to "I just dropped a plugin
+                    // directory in": the worker rescans and publishes the new
+                    // manifest set, and the revision check below repaints.
+                    self.plugin_host.reload();
+                    changed = true;
                 }
             }
         }
@@ -1134,6 +1511,10 @@ impl LinuxAppLoop {
                 }
             }
         }
+        // Registration happens inside the poll above; re-evaluate the wake
+        // now so a tray that just came up stops the idle tick, and one that
+        // is still missing keeps it.
+        self.sync_wake_enabled();
 
         let snap = self.media.snapshot();
         if snap != self.media_snapshot {
@@ -1150,6 +1531,16 @@ impl LinuxAppLoop {
         let rev = notify::provider_usage_revision();
         if rev != self.last_usage_rev {
             self.last_usage_rev = rev;
+            changed = true;
+        }
+
+        // A poll, a push, a rescan or a failure all land on the plugin worker.
+        // One counter says whether any of it touched something the notch draws;
+        // a plugin that left the deck takes its slide with it.
+        let plugin_rev = self.plugin_host.revision();
+        if plugin_rev != self.last_plugin_rev {
+            self.last_plugin_rev = plugin_rev;
+            self.prune_active_plugin();
             changed = true;
         }
 
@@ -1283,8 +1674,21 @@ impl LinuxAppLoop {
                 }
                 self.tray.set_click_through(self.cfg.notch.click_through);
                 self.tray.set_language(self.cfg.language);
-                self.flash_enabled_wake
-                    .store(self.cfg.flash.enabled, Ordering::Relaxed);
+                // Plugins are configured from the same file: hand the worker
+                // the new disabled list, settings and language, then let the
+                // master switch move the pause flag. A slide whose plugin is
+                // gone or switched off has nothing left to draw.
+                self.plugin_host.update_config(
+                    self.cfg.plugins.disabled_ids.clone(),
+                    self.cfg.plugins.settings.clone(),
+                    self.cfg.language,
+                    self.cfg.notch.theme.label().to_owned(),
+                );
+                self.sync_plugin_pause();
+                self.prune_active_plugin();
+                // A reload can turn the scheduled flash on or off; the tray's
+                // registration state is part of the same decision.
+                self.sync_wake_enabled();
                 self.state.clamp_active(&self.cfg);
                 let (new_w, new_h) = compute_surface_size(&self.cfg, self.output_width);
                 if new_w != self.width || new_h != self.height {
@@ -1373,6 +1777,10 @@ impl LinuxAppLoop {
                 poller.trigger_refresh();
             }
         }
+        // A locked session shows nothing, so nothing a plugin does may reach
+        // the screen: pausing the host stops the polling without tearing down
+        // the plugins or their last answers.
+        self.sync_plugin_pause();
         let demand = gated_demand(locked, self.system_demand);
         self.pushed_demand = demand;
         self.system_poller.set_demand(demand.0, demand.1);
@@ -1380,6 +1788,15 @@ impl LinuxAppLoop {
             self.system_poller.request_full_sample();
         }
         true
+    }
+
+    /// Tell the plugin host whether it may run anything.
+    ///
+    /// Paused is "the session is locked" or "the user switched plugins off",
+    /// whichever comes first; the store and the discovered plugins stay.
+    fn sync_plugin_pause(&self) {
+        self.plugin_host
+            .set_paused(self.session_locked || !self.cfg.plugins.enabled);
     }
 
     /// Merges the poller's latest snapshot into the paint inputs.
@@ -1673,6 +2090,32 @@ impl LinuxAppLoop {
         };
         self.update_regions(qh, &input_shape, if folded { &no_scene } else { &scene });
 
+        // The plugin slide this frame draws, if any: one cloned record, so the
+        // store's read lock is gone before a single pixel is painted and a
+        // plugin poll is never waiting on a frame. `plugin_owns_face` is the
+        // same test the hit-testing uses, so the painted face and the targets
+        // it answers for can never disagree.
+        let plugin_record = if folded || !self.plugin_owns_face() {
+            None
+        } else {
+            self.plugin_slide_record()
+        };
+        let plugin_slide = plugin_record.as_ref().map(|record| PluginSlideView {
+            id: record.id(),
+            title: record.manifest.name.resolve(self.cfg.language),
+            icon: record
+                .manifest
+                .icon
+                .as_deref()
+                .and_then(IconKind::from_name),
+            response: record.snapshot.as_ref(),
+            last_error: record.last_error.as_deref(),
+            consecutive_failures: record.consecutive_failures,
+        });
+        // The same layout pass the painter draws from, so a press lands on the
+        // button it looks like. Rebuilt every frame the panel is up.
+        self.refresh_plugin_actions(shape, plugin_slide.as_ref());
+
         let inputs = PaintInputs {
             media: if self.media_snapshot.has_session {
                 Some(&self.media_snapshot)
@@ -1690,6 +2133,9 @@ impl LinuxAppLoop {
             clipboard_history: &self.clipboard_history,
             menu: self.menu.as_ref(),
             clock_override: None,
+            // A plugin owns the resting pill and the open panel when one is on
+            // screen; every other face is the built-in one.
+            plugin_slide,
         };
 
         let scale_i = self.scale.max(1);
@@ -1818,292 +2264,6 @@ impl Drop for LinuxAppLoop {
             }
             let _ = child.wait();
         }
-    }
-}
-
-/// Whether the desktop session is locked, from
-/// `org.freedesktop.ScreenSaver.ActiveChanged` on the session bus (kwin_wayland
-/// owns that name on Plasma 6).
-///
-/// A locked session is the one case where nothing Venu draws can be looked at:
-/// the notch is behind the lock screen, so UPower/NVML/`wpctl`/`codexbar` work
-/// serves nobody. The watcher keeps one signal subscription on its own thread
-/// and publishes a single atomic the frame loop reads; the connection lives on
-/// that thread for the life of the process (the iterator owns it), so the
-/// subscription never silently dies with a dropped handle.
-pub(super) struct SessionLock {
-    locked: Arc<AtomicBool>,
-}
-
-impl SessionLock {
-    /// Not watching anything: no session bus, or no ScreenSaver interface on
-    /// it. An unknown lock state is treated as unlocked, which is the state the
-    /// notch was always in.
-    pub(super) fn unlocked() -> Self {
-        Self {
-            locked: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    /// Starts watching the session-lock signal, calling `wake` on every
-    /// transition so the frame loop notices a lock or unlock without polling.
-    pub(super) fn watch(wake: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
-        let this = Self::unlocked();
-        let locked = Arc::clone(&this.locked);
-        let spawned = thread::Builder::new()
-            .name("venu-session-lock".to_string())
-            .spawn(move || watch_session_lock(locked, wake));
-        if let Err(err) = spawned {
-            eprintln!("[venu-lock] failed to spawn the session-lock watcher: {err}");
-            return Self::unlocked();
-        }
-        this
-    }
-
-    /// Whether the session is locked right now. Cheap enough for every frame.
-    pub(super) fn is_locked(&self) -> bool {
-        self.locked.load(Ordering::Acquire)
-    }
-}
-
-/// Subscribes to `ActiveChanged`, reads the current state, then publishes every
-/// later transition.
-///
-/// Anything that goes wrong here is logged once and leaves the flag at
-/// "unlocked": a missing interface must never freeze the notch's probes.
-fn watch_session_lock(locked: Arc<AtomicBool>, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
-    let conn = match zbus::blocking::Connection::session() {
-        Ok(conn) => conn,
-        Err(err) => {
-            eprintln!(
-                "[venu-lock] session D-Bus unavailable ({err}); assuming the session is unlocked"
-            );
-            return;
-        }
-    };
-
-    // The current state first: Venu may start while the screen is already
-    // locked, and no `ActiveChanged` would arrive until the user unlocks.
-    match conn.call_method(
-        Some(SCREENSAVER_BUS),
-        SCREENSAVER_PATH,
-        Some(SCREENSAVER_INTERFACE),
-        "GetActive",
-        &(),
-    ) {
-        Ok(reply) => match reply.body().deserialize::<bool>() {
-            Ok(active) => locked.store(active, Ordering::Release),
-            Err(err) => eprintln!("[venu-lock] odd GetActive reply ({err}); assuming unlocked"),
-        },
-        Err(err) => {
-            eprintln!(
-                "[venu-lock] {SCREENSAVER_INTERFACE} unavailable ({err}); assuming the session is unlocked"
-            );
-            return;
-        }
-    }
-
-    let rule = match zbus::MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .interface(SCREENSAVER_INTERFACE)
-        .and_then(|builder| builder.member("ActiveChanged"))
-    {
-        Ok(builder) => builder.build(),
-        Err(err) => {
-            eprintln!("[venu-lock] bad match rule ({err}); session lock not followed");
-            return;
-        }
-    };
-    let iterator = match zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(4)) {
-        Ok(iterator) => iterator,
-        Err(err) => {
-            eprintln!("[venu-lock] could not subscribe to ActiveChanged ({err})");
-            return;
-        }
-    };
-
-    for message in iterator {
-        let Ok(message) = message else {
-            break;
-        };
-        let Ok(active) = message.body().deserialize::<bool>() else {
-            continue;
-        };
-        if locked.swap(active, Ordering::AcqRel) == active {
-            continue;
-        }
-        if let Some(wake) = &wake {
-            wake();
-        }
-    }
-}
-
-/// Damage rect for one frame, folding or not.
-///
-/// While resting, the frame's own reach is also remembered: that is the only
-/// moment the satellite pods (a media pod, an agent pod) are in the scene. The
-/// fold drops them from the layout immediately, so without the remembered reach
-/// their pixels were never damaged away and stayed on screen next to the tab.
-fn fold_damage_bounds(
-    base: Rect,
-    resting_reach: Rect,
-    view: &retract::RetractView,
-    remember: impl FnOnce(Rect),
-) -> Rect {
-    let reach = if view.amount == 0.0 {
-        remember(base);
-        base
-    } else if resting_reach.right > resting_reach.left && resting_reach.bottom > resting_reach.top {
-        union_bounds(base, resting_reach)
-    } else {
-        base
-    };
-    retract::frame_reach(reach, view)
-}
-
-/// A fold direction change repaints the whole surface: the previous frame was
-/// laid out for the other state, so its stale rects are not known to the new
-/// frame's damage arithmetic.
-fn fold_transition_needs_full_damage(was_folded: bool, folded: bool) -> bool {
-    was_folded != folded
-}
-
-/// A toast holds the notch open until its pill has actually finished animating
-/// out: folding mid-fade squashes a half-dismissed toast and leaves its ghost.
-fn toast_keeps_the_notch_open(toast_visible: bool, toast_progress: f32) -> bool {
-    toast_visible || toast_progress > 0.01
-}
-
-/// Logical bounds covering everything one frame can paint: the notch's own
-/// shape plus the shadow, flare and border glow around it, every pod and split
-/// segment, and the open menu card.
-///
-/// Errs wide on purpose. Under-damaging leaves last frame's pixels on screen;
-/// over-damaging only costs a few wasted rows.
-fn frame_bounds(shape: &NotchShape, scene: &Scene, menu: Option<Rect>) -> Rect {
-    let mut bounds = Rect::new(
-        shape.left - SHADOW_SLACK,
-        // The notch hangs off the top edge; nothing is painted above it.
-        0.0,
-        shape.right + SHADOW_SLACK,
-        shape.bottom + SHADOW_SLACK,
-    );
-
-    for pod in scene.pods.iter().flatten() {
-        let pod_shape = &pod.shape;
-        let pod_rect = Rect::new(
-            pod_shape.left,
-            pod_shape.top,
-            pod_shape.right,
-            pod_shape.bottom,
-        );
-        bounds = union_bounds(bounds, inflate_bounds(pod_rect, SATELLITE_SLACK));
-    }
-
-    for segment in scene.segments.iter().flatten() {
-        // Split segments share the pill's vertical extent and sit inside its
-        // horizontal span; only their shadow reaches past it.
-        let segment_rect = Rect::new(segment.left, shape.top, segment.right, shape.bottom);
-        bounds = union_bounds(bounds, inflate_bounds(segment_rect, SATELLITE_SLACK));
-    }
-
-    if let Some(menu) = menu {
-        bounds = union_bounds(bounds, inflate_bounds(menu, SATELLITE_SLACK));
-    }
-
-    bounds
-}
-
-fn inflate_bounds(rect: Rect, slack: f32) -> Rect {
-    Rect::new(
-        rect.left - slack,
-        rect.top - slack,
-        rect.right + slack,
-        rect.bottom + slack,
-    )
-}
-
-fn union_bounds(a: Rect, b: Rect) -> Rect {
-    Rect::new(
-        a.left.min(b.left),
-        a.top.min(b.top),
-        a.right.max(b.right),
-        a.bottom.max(b.bottom),
-    )
-}
-
-/// Converts a frame's logical bounds into a `damage_buffer` rect in buffer
-/// pixels and returns it together with this frame's own bounds, ready to be
-/// stored as the previous frame for the next call.
-///
-/// The union with `prev_px` is what makes shrinking content disappear: a menu
-/// that just closed or a pill that just collapsed has to repaint the area it
-/// used to cover, or the compositor keeps showing it. Everything is clamped to
-/// the buffer, and `force_full` (first frame, resized buffer, a fullscreen
-/// transition) simply damages all of it.
-fn compute_frame_damage_px(
-    logical_bounds: Rect,
-    prev_px: Option<DamagePx>,
-    scale: i32,
-    buf_w: u32,
-    buf_h: u32,
-    force_full: bool,
-) -> (DamagePx, Option<DamagePx>) {
-    let full = (0, 0, buf_w.max(1) as i32, buf_h.max(1) as i32);
-    let scale = scale.max(1) as f32;
-    let current = pixel_bounds(logical_bounds, scale);
-
-    if force_full {
-        return (full, current);
-    }
-    let Some(current) = current else {
-        // Nothing was painted, so nothing needs to change. Wayland has no
-        // "damage nothing", so damage the smallest legal rect instead of the
-        // whole buffer.
-        return ((0, 0, 1, 1), None);
-    };
-
-    let union = match prev_px {
-        Some(prev) => union_px(current, prev),
-        None => current,
-    };
-    match clamp_px(union, buf_w, buf_h) {
-        Some(damage) => (damage, Some(current)),
-        None => (full, Some(current)),
-    }
-}
-
-/// Rounds a logical rect out to whole pixels, `None` when it is empty.
-fn pixel_bounds(bounds: Rect, scale: f32) -> Option<DamagePx> {
-    let x0 = (bounds.left * scale).floor() as i32;
-    let y0 = (bounds.top * scale).floor() as i32;
-    let x1 = (bounds.right * scale).ceil() as i32;
-    let y1 = (bounds.bottom * scale).ceil() as i32;
-    let (w, h) = (x1 - x0, y1 - y0);
-    if w <= 0 || h <= 0 {
-        None
-    } else {
-        Some((x0, y0, w, h))
-    }
-}
-
-fn union_px(a: DamagePx, b: DamagePx) -> DamagePx {
-    let x0 = a.0.min(b.0);
-    let y0 = a.1.min(b.1);
-    let x1 = (a.0 + a.2).max(b.0 + b.2);
-    let y1 = (a.1 + a.3).max(b.1 + b.3);
-    (x0, y0, x1 - x0, y1 - y0)
-}
-
-fn clamp_px(rect: DamagePx, buf_w: u32, buf_h: u32) -> Option<DamagePx> {
-    let x0 = rect.0.max(0);
-    let y0 = rect.1.max(0);
-    let x1 = (rect.0 + rect.2).min(buf_w as i32);
-    let y1 = (rect.1 + rect.3).min(buf_h as i32);
-    if x1 <= x0 || y1 <= y0 {
-        None
-    } else {
-        Some((x0, y0, x1 - x0, y1 - y0))
     }
 }
 
@@ -2668,6 +2828,40 @@ mod tests {
         // Sitting in the same state carries no stale layout.
         assert!(!fold_transition_needs_full_damage(false, false));
         assert!(!fold_transition_needs_full_damage(true, true));
+    }
+
+    #[test]
+    fn the_carousel_step_wraps_across_built_in_and_plugin_slots() {
+        // Nine built-in slides plus two live plugins: the deck is eleven slots
+        // wide, and the plugin slots are 9 and 10.
+        let builtins = 9;
+        let plugins = 2;
+        let len = builtins + plugins;
+
+        // Forward from the last built-in lands on the first plugin, and on
+        // from the last plugin wraps back to the first built-in.
+        assert_eq!(step_carousel_index(8, 1, len), 9);
+        assert_eq!(step_carousel_index(9, 1, len), 10);
+        assert_eq!(step_carousel_index(10, 1, len), 0, "wraps to the clock");
+        // Backward does the same in reverse.
+        assert_eq!(step_carousel_index(0, -1, len), 10);
+        assert_eq!(step_carousel_index(9, -1, len), 8);
+
+        // A plugin that goes away shortens the deck: the next step from a slot
+        // that no longer exists is folded back into range instead of running
+        // off the end.
+        assert_eq!(step_carousel_index(10, 1, builtins), 2);
+        assert_eq!(step_carousel_index(10, -1, builtins), 0);
+        assert_eq!(step_carousel_index(99, 0, builtins), 0);
+
+        // Several steps at once, and a step of zero, still land in the deck.
+        assert_eq!(step_carousel_index(0, 3, len), 3);
+        assert_eq!(step_carousel_index(2, 0, len), 2);
+        assert_eq!(step_carousel_index(1, 13, len), 3, "more than one lap");
+        assert_eq!(step_carousel_index(1, -13, len), 10);
+
+        // No deck at all is a step to nothing rather than a panic.
+        assert_eq!(step_carousel_index(0, 1, 0), 0);
     }
 
     #[test]

@@ -1,0 +1,41 @@
+{
+  "api_version": 1,
+  "id": "weather-demo",
+  "name": {
+    "en": "Weather (demo)",
+    "tr": "Hava durumu (demo)"
+  },
+  "version": "1.0.0",
+  "description": {
+    "en": "A reference plugin that renders a weather panel from deterministic offline demo data.",
+    "tr": "Belirlenimci, çevrimdışı demo verisinden hava durumu paneli çizen bir referans eklenti."
+  },
+  "icon": "sparkle",
+  "entry": "run.py",
+  "mode": "poll",
+  "interval_secs": 300,
+  "timeout_ms": 3000,
+  "capabilities": ["slide", "pod", "actions"],
+  "preferred_width": 380,
+  "preferred_height": 340,
+  "settings_schema": [
+    {
+      "key": "city",
+      "label": {
+        "en": "City",
+        "tr": "Şehir"
+      },
+      "kind": { "kind": "text" },
+      "default": "Istanbul"
+    },
+    {
+      "key": "units",
+      "label": {
+        "en": "Units",
+        "tr": "Birim"
+      },
+      "kind": { "kind": "select", "options": ["metric", "imperial"] },
+      "default": "metric"
+    }
+  ]
+}

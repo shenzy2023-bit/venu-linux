@@ -38,7 +38,8 @@ CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
 
 BIN_DST="${HOME}/.local/bin/venu"
 ICON_ROOT="${DATA_HOME}/icons/hicolor"
-ICON_SIZES="256 128 64 48 32"
+# Must match ICON_SIZES in install.sh (512x512 is the source bitmap size).
+ICON_SIZES="512 256 128 64 48 32"
 AUTOSTART_DST="${CONFIG_HOME}/autostart/venu.desktop"
 
 run() {
@@ -78,10 +79,9 @@ run rm -f \
     "${CONFIG_HOME}/systemd/user/venu.service"
 
 # Every icon size install.sh may have written (individual files, not the tree).
+# rm -f keeps this idempotent, so a dry run shows the full set unconditionally.
 for size in $ICON_SIZES; do
-    if [[ -f "${ICON_ROOT}/${size}x${size}/apps/venu.png" ]]; then
-        run rm -f "${ICON_ROOT}/${size}x${size}/apps/venu.png"
-    fi
+    run rm -f "${ICON_ROOT}/${size}x${size}/apps/venu.png"
 done
 
 if [[ -d "${DATA_HOME}/venu/hooks" ]]; then

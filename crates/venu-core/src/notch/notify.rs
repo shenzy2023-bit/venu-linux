@@ -38,6 +38,16 @@ impl NotificationLevel {
             Self::Action => [0.66, 0.33, 0.97, 1.0],  // Violet
         }
     }
+
+    /// Map the freedesktop urgency hint (`0` low, `1` normal, `2` critical)
+    /// onto a level. Anything but critical stays informational, which is the
+    /// mapping the Linux monitor applied inline before it forwarded events.
+    pub fn from_urgency(urgency: Option<u8>) -> Self {
+        match urgency {
+            Some(2) => Self::Warning,
+            _ => Self::Info,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +74,44 @@ pub struct NativeNotification {
     pub body: String,
     pub timestamp_secs: u64,
     pub time_str: String,
+}
+
+/// One event from a native notification server, forwarded by a platform
+/// provider (the Linux D-Bus monitor today).
+///
+/// A snapshot feed cannot express withdrawal or replacement, so servers that
+/// hand out ids are modelled as events instead: the id is the stable key and the
+/// store can update or remove exactly the row the server means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeNotificationEvent {
+    /// The server accepted a notification.
+    Shown {
+        /// Server-assigned id, once the `Notify` reply has been correlated.
+        /// `None` when the reply never arrived; `serial` keys that row instead.
+        id: Option<u32>,
+        /// Serial of the originating `Notify` call, unique per session.
+        serial: u64,
+        /// The id the sending app asked to replace (`0` when it is new).
+        replaces_id: u32,
+        app: String,
+        title: String,
+        body: String,
+        /// Freedesktop urgency hint (`0` low, `1` normal, `2` critical).
+        urgency: Option<u8>,
+        timestamp_secs: u64,
+    },
+    /// The server withdrew a notification (dismissed, expired or closed).
+    Closed { id: u32, reason: u32 },
+}
+
+/// Source key for a notification the server knows by `id`.
+fn native_source_key(id: u32) -> String {
+    format!("dbus:{id}")
+}
+
+/// Source key for a notification whose `Notify` reply never arrived.
+fn native_pending_key(serial: u64) -> String {
+    format!("dbus:serial:{serial}")
 }
 
 #[derive(Debug, Clone)]
@@ -371,6 +419,143 @@ impl NotificationCenter {
         }
     }
 
+    /// Apply one event from a native notification server.
+    ///
+    /// Rows are keyed `dbus:<server id>`, so a notification that replaces an
+    /// earlier one updates that row instead of appending a duplicate, even when
+    /// the server handed out a fresh id for it. Only a genuinely new row raises
+    /// a toast; an in-place update must not retrigger one.
+    ///
+    /// Native notifications are never filtered by the webhook allow-list: that
+    /// list exists to mute chatty scripts, not the user's own apps.
+    pub fn apply_native_event(&mut self, event: NativeNotificationEvent, duration: f32) -> bool {
+        match event {
+            NativeNotificationEvent::Closed { id, .. } => self.close_native(id),
+            NativeNotificationEvent::Shown {
+                id,
+                serial,
+                replaces_id,
+                app,
+                title,
+                body,
+                urgency,
+                timestamp_secs,
+            } => {
+                let source_key = match id {
+                    Some(server_id) => native_source_key(server_id),
+                    None => native_pending_key(serial),
+                };
+                // A dismissal is authoritative locally: the row must not come
+                // back, not even through a replace.
+                let replaced = (replaces_id != 0).then(|| native_source_key(replaces_id));
+                if self.native_dismissed(&source_key)
+                    || replaced
+                        .as_deref()
+                        .is_some_and(|key| self.native_dismissed(key))
+                {
+                    return false;
+                }
+
+                let (now_secs, time_str) = current_time_formatted();
+                let timestamp_secs = if timestamp_secs == 0 {
+                    now_secs
+                } else {
+                    timestamp_secs
+                };
+                let level = NotificationLevel::from_urgency(urgency);
+
+                let existing = self.items.iter().position(|item| {
+                    let Some(item_key) = item.source_key.as_deref() else {
+                        return false;
+                    };
+                    item_key == source_key || replaced.as_deref() == Some(item_key)
+                });
+
+                if let Some(index) = existing {
+                    let item = &mut self.items[index];
+                    item.app = app.trim().to_string();
+                    item.title = title.trim().to_string();
+                    item.body = body.trim().to_string();
+                    item.level = level;
+                    item.timestamp_secs = timestamp_secs;
+                    item.time_str = time_str;
+                    // Re-key onto the id the server assigned this time, so the
+                    // later close event matches.
+                    item.source_key = Some(source_key);
+                    self.items
+                        .sort_by_key(|a| std::cmp::Reverse(a.timestamp_secs));
+                    self.revision = self.revision.wrapping_add(1);
+                    return true;
+                }
+
+                let notification = Notification {
+                    id: NEXT_NOTIF_ID.fetch_add(1, Ordering::SeqCst),
+                    app: app.trim().to_string(),
+                    title: title.trim().to_string(),
+                    body: body.trim().to_string(),
+                    level,
+                    timestamp_secs,
+                    time_str,
+                    read: false,
+                    source_key: Some(source_key),
+                };
+                self.items.insert(0, notification.clone());
+                self.trim_native_rows();
+                self.revision = self.revision.wrapping_add(1);
+
+                let dur = if duration > 0.5 { duration } else { 4.5 };
+                self.active_toast = Some(ToastAlert {
+                    notification,
+                    duration: dur,
+                    remaining: dur,
+                });
+                true
+            }
+        }
+    }
+
+    /// Drop the row the notification server withdrew. Unknown ids are a no-op:
+    /// the user may have cleared or dismissed the row before the server's own
+    /// close event arrived, and servers report their own expiries too.
+    pub fn close_native(&mut self, id: u32) -> bool {
+        let key = native_source_key(id);
+        let Some(index) = self
+            .items
+            .iter()
+            .position(|item| item.source_key.as_deref() == Some(key.as_str()))
+        else {
+            return false;
+        };
+        let removed = self.items.remove(index);
+        if self
+            .active_toast
+            .as_ref()
+            .is_some_and(|toast| toast.notification.id == removed.id)
+        {
+            self.active_toast = None;
+        }
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    fn native_dismissed(&self, key: &str) -> bool {
+        self.dismissed_native_keys.iter().any(|seen| seen == key)
+    }
+
+    /// Keep at most [`MAX_NATIVE_NOTIFICATIONS`] native rows. The list is newest
+    /// first, so the first `MAX_NATIVE_NOTIFICATIONS` keyed rows are the keepers.
+    fn trim_native_rows(&mut self) {
+        let mut kept = 0usize;
+        self.items.retain(|item| {
+            if item.source_key.is_none() {
+                return true;
+            }
+            kept += 1;
+            kept <= MAX_NATIVE_NOTIFICATIONS
+        });
+        self.items.truncate(MAX_NOTIFICATIONS);
+    }
+
     fn remember_native_dismissal(&mut self, key: &str) {
         if self.dismissed_native_keys.iter().any(|seen| seen == key) {
             return;
@@ -482,6 +667,203 @@ mod native_history_tests {
 
         center.sync_native_snapshot(vec![native("app:3", 3, "future")], 4.5, false);
         assert_eq!(center.items[0].title, "future");
+    }
+}
+
+#[cfg(test)]
+mod native_event_tests {
+    use super::{NativeNotificationEvent, NotificationCenter, NotificationLevel};
+
+    fn shown_with(
+        id: Option<u32>,
+        serial: u64,
+        replaces_id: u32,
+        body: &str,
+        urgency: Option<u8>,
+    ) -> NativeNotificationEvent {
+        NativeNotificationEvent::Shown {
+            id,
+            serial,
+            replaces_id,
+            app: "Signal".to_owned(),
+            title: "New message".to_owned(),
+            body: body.to_owned(),
+            urgency,
+            timestamp_secs: 1_700_000_000,
+        }
+    }
+
+    fn shown(
+        id: Option<u32>,
+        serial: u64,
+        replaces_id: u32,
+        body: &str,
+    ) -> NativeNotificationEvent {
+        shown_with(id, serial, replaces_id, body, None)
+    }
+
+    fn closed(id: u32) -> NativeNotificationEvent {
+        NativeNotificationEvent::Closed { id, reason: 2 }
+    }
+
+    #[test]
+    fn first_shown_creates_one_row_and_raises_a_toast() {
+        let mut center = NotificationCenter::default();
+
+        assert!(center.apply_native_event(shown(Some(41), 7, 0, "Hey"), 4.5));
+
+        assert_eq!(center.items.len(), 1);
+        assert_eq!(center.items[0].app, "Signal");
+        assert_eq!(center.items[0].title, "New message");
+        assert_eq!(center.items[0].body, "Hey");
+        assert_eq!(center.items[0].source_key.as_deref(), Some("dbus:41"));
+        assert_eq!(
+            center
+                .active_toast
+                .as_ref()
+                .map(|toast| toast.notification.body.as_str()),
+            Some("Hey")
+        );
+    }
+
+    #[test]
+    fn replaces_id_updates_the_row_in_place_and_never_retriggers_a_toast() {
+        let mut center = NotificationCenter::default();
+        center.apply_native_event(shown(Some(41), 7, 0, "Sending"), 4.5);
+        let row_id = center.items[0].id;
+        let revision = center.revision();
+        center.dismiss_toast();
+
+        assert!(center.apply_native_event(shown(Some(42), 8, 41, "Sent"), 4.5));
+
+        assert_eq!(center.items.len(), 1, "a replace must not append a row");
+        assert_eq!(center.items[0].id, row_id);
+        assert_eq!(center.items[0].body, "Sent");
+        assert_eq!(
+            center.items[0].source_key.as_deref(),
+            Some("dbus:42"),
+            "the row is re-keyed onto the id the server just assigned"
+        );
+        assert!(center.items[0].read, "an update keeps the read flag");
+        assert!(
+            center.active_toast.is_none(),
+            "an update must not retrigger a toast"
+        );
+        assert!(center.revision() > revision);
+
+        // The superseded id is gone, so a stale close for it is a no-op.
+        assert!(!center.apply_native_event(closed(41), 4.5));
+        assert_eq!(center.items.len(), 1);
+    }
+
+    #[test]
+    fn repeated_shown_for_the_same_id_updates_in_place() {
+        let mut center = NotificationCenter::default();
+        center.apply_native_event(shown(Some(41), 7, 0, "one"), 4.5);
+        center.dismiss_toast();
+
+        center.apply_native_event(shown(Some(41), 11, 0, "two"), 4.5);
+
+        assert_eq!(center.items.len(), 1);
+        assert_eq!(center.items[0].body, "two");
+        assert!(
+            center.active_toast.is_none(),
+            "still the same notification, so no new toast"
+        );
+    }
+
+    #[test]
+    fn closed_removes_the_row_and_its_toast() {
+        let mut center = NotificationCenter::default();
+        center.apply_native_event(shown(Some(41), 7, 0, "Hey"), 4.5);
+
+        assert!(center.apply_native_event(closed(41), 4.5));
+
+        assert!(center.items.is_empty());
+        assert!(center.active_toast.is_none());
+    }
+
+    #[test]
+    fn closed_unknown_id_is_a_no_op() {
+        let mut center = NotificationCenter::default();
+        center.apply_native_event(shown(Some(41), 7, 0, "Hey"), 4.5);
+        let revision = center.revision();
+
+        assert!(!center.apply_native_event(closed(99), 4.5));
+
+        assert_eq!(center.items.len(), 1);
+        assert_eq!(
+            center.revision(),
+            revision,
+            "a no-op must not bump anything"
+        );
+    }
+
+    #[test]
+    fn shown_without_a_server_id_is_keyed_by_serial() {
+        let mut center = NotificationCenter::default();
+
+        assert!(center.apply_native_event(shown(None, 9, 0, "unresolved"), 4.5));
+
+        assert_eq!(center.items.len(), 1);
+        assert_eq!(center.items[0].source_key.as_deref(), Some("dbus:serial:9"));
+        assert!(
+            !center.apply_native_event(closed(9), 4.5),
+            "a missing id means the row cannot be closed by id"
+        );
+        assert_eq!(center.items.len(), 1);
+    }
+
+    #[test]
+    fn urgency_hint_maps_to_a_level() {
+        assert_eq!(
+            NotificationLevel::from_urgency(None),
+            NotificationLevel::Info,
+            "no hint is informational"
+        );
+        assert_eq!(
+            NotificationLevel::from_urgency(Some(1)),
+            NotificationLevel::Info
+        );
+        assert_eq!(
+            NotificationLevel::from_urgency(Some(2)),
+            NotificationLevel::Warning
+        );
+
+        let mut center = NotificationCenter::default();
+        center.apply_native_event(shown_with(Some(5), 1, 0, "Alarm", Some(2)), 4.5);
+        assert_eq!(center.items[0].level, NotificationLevel::Warning);
+    }
+
+    #[test]
+    fn native_rows_stay_capped_newest_first() {
+        let mut center = NotificationCenter::default();
+        for n in 1..=6 {
+            let mut event = shown(Some(n), u64::from(n), 0, &format!("item {n}"));
+            if let NativeNotificationEvent::Shown { timestamp_secs, .. } = &mut event {
+                *timestamp_secs = u64::from(n);
+            }
+            center.apply_native_event(event, 4.5);
+        }
+
+        assert_eq!(center.items.len(), 4);
+        assert_eq!(center.items[0].body, "item 6");
+        assert_eq!(center.items[3].body, "item 3");
+    }
+
+    #[test]
+    fn dismissed_native_row_is_not_resurrected_by_a_later_shown() {
+        let mut center = NotificationCenter::default();
+        center.apply_native_event(shown(Some(41), 7, 0, "Hey"), 4.5);
+        let id = center.items[0].id;
+        center.dismiss_item(id);
+
+        assert!(!center.apply_native_event(shown(Some(41), 12, 0, "Hey again"), 4.5));
+        assert!(center.items.is_empty());
+
+        // The tombstone is per id, so a different notification still lands.
+        assert!(center.apply_native_event(shown(Some(42), 13, 0, "new"), 4.5));
+        assert_eq!(center.items.len(), 1);
     }
 }
 

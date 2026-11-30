@@ -13,6 +13,12 @@ use venu_core::platform::ImageData;
 const PLASMA_APPLETS_RC: &str = "plasma-org.kde.plasma.desktop-appletsrc";
 const DEFAULT_ACCENT: Rgba = [0.463, 0.580, 0.980, 1.0];
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "avif"];
+/// Video wallpapers (the Plasma video plugin's `LastVideo=`) cannot be decoded
+/// by the `image` crate, so they are only usable through a still preview.
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mkv", "mov"];
+/// Extensions a still preview of a video wallpaper is looked up under, in
+/// preference order.
+const PREVIEW_IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 
 /// Resolve `$XDG_CONFIG_HOME/plasma-org.kde.plasma.desktop-appletsrc` or
 /// `~/.config/plasma-org.kde.plasma.desktop-appletsrc`.
@@ -269,6 +275,11 @@ pub fn resolve_wallpaper_path(raw: &str) -> Option<PathBuf> {
 
     let path = PathBuf::from(&decoded);
     if path.is_file() {
+        // A video wallpaper has no single frame on disk; the `image` decoder
+        // would only fail on the raw container, so resolve to its still preview.
+        if is_video(&path) {
+            return video_preview_image(&path);
+        }
         return Some(path);
     }
     if path.is_dir() {
@@ -350,6 +361,52 @@ fn is_supported_image(path: &Path) -> bool {
         .and_then(|e| e.to_str())
         .map(|ext| IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
         .unwrap_or(false)
+}
+
+fn is_video(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| VIDEO_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// Find the still image that stands in for a video wallpaper: a sibling with the
+/// video's stem (`clip.mp4` -> `clip.png`) wins, otherwise the largest image in
+/// the same directory. `None` means the video has no preview, so the accent has
+/// no frame to sample and must be left alone.
+fn video_preview_image(video: &Path) -> Option<PathBuf> {
+    let dir = video.parent()?;
+    if let Some(stem) = video.file_stem().and_then(|s| s.to_str()) {
+        if let Some(preview) = sibling_preview(dir, stem) {
+            return Some(preview);
+        }
+    }
+    largest_image_in_dir(dir)
+}
+
+fn sibling_preview(dir: &Path, stem: &str) -> Option<PathBuf> {
+    let entries: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+
+    PREVIEW_IMAGE_EXTENSIONS.iter().find_map(|ext| {
+        entries
+            .iter()
+            .find(|candidate| {
+                candidate.is_file()
+                    && candidate
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+                    && candidate
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(stem))
+            })
+            .cloned()
+    })
 }
 
 /// Compute the visible region of a source image in normalized `0..1` UV
@@ -637,6 +694,120 @@ Image=file:///usr/share/wallpapers/Next.png
 
         let file_url = format!("file://{}", small.display());
         assert_eq!(resolve_wallpaper_path(&file_url), Some(small));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_video_wallpaper_to_matching_stem_preview() {
+        let root = std::env::temp_dir().join(format!("venu-wp-video-stem-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create video dir");
+
+        let video = root.join("clip.mp4");
+        let preview = root.join("clip.png");
+        let unrelated = root.join("other.jpg");
+        fs::write(&video, vec![0u8; 64]).expect("write video");
+        fs::write(&preview, vec![0u8; 128]).expect("write preview");
+        fs::write(&unrelated, vec![0u8; 512]).expect("write unrelated");
+
+        // The stem match wins even though the unrelated image is larger.
+        let url = format!("file://{}", video.display());
+        assert_eq!(resolve_wallpaper_path(&url), Some(preview.clone()));
+        assert_eq!(
+            resolve_wallpaper_path(&video.display().to_string()),
+            Some(preview)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_video_wallpaper_to_largest_directory_image_without_stem_match() {
+        let root = std::env::temp_dir().join(format!("venu-wp-video-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create video dir");
+
+        let video = root.join("clip.webm");
+        let small = root.join("thumbnail.png");
+        let large = root.join("frame.webp");
+        fs::write(&video, vec![0u8; 64]).expect("write video");
+        fs::write(&small, vec![0u8; 32]).expect("write small");
+        fs::write(&large, vec![0u8; 256]).expect("write large");
+
+        assert_eq!(
+            resolve_wallpaper_path(&video.display().to_string()),
+            Some(large)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn video_wallpaper_without_any_preview_resolves_to_none() {
+        let root = std::env::temp_dir().join(format!("venu-wp-video-none-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create video dir");
+
+        let video = root.join("clip.MOV");
+        fs::write(&video, vec![0u8; 64]).expect("write video");
+        // A non-image sibling must not stand in for a preview.
+        fs::write(root.join("notes.txt"), b"hi").expect("write notes");
+
+        let url = format!("file://{}", video.display());
+        assert_eq!(resolve_wallpaper_path(&url), None);
+        assert_eq!(resolve_wallpaper_path(&video.display().to_string()), None);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn video_preview_lookup_is_case_insensitive() {
+        let root = std::env::temp_dir().join(format!("venu-wp-video-case-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create video dir");
+
+        let video = root.join("Clip.MKV");
+        let preview = root.join("clip.PNG");
+        fs::write(&video, vec![0u8; 64]).expect("write video");
+        fs::write(&preview, vec![0u8; 128]).expect("write preview");
+
+        assert_eq!(
+            resolve_wallpaper_path(&video.display().to_string()),
+            Some(preview)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn last_video_entry_never_resolves_to_the_video_file() {
+        let root = std::env::temp_dir().join(format!("venu-wp-lastvideo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create video dir");
+
+        let video = root.join("clip.mp4");
+        let preview = root.join("clip.jpg");
+        fs::write(&video, vec![0u8; 64]).expect("write video");
+        fs::write(&preview, vec![0u8; 128]).expect("write preview");
+
+        let sample = format!(
+            r#"
+[Containments][1]
+plugin=org.kde.plasma.folder
+wallpaperplugin=com.github.example.video
+
+[Containments][1][Wallpaper][com.github.example.video][General]
+LastVideo=file://{}
+"#,
+            video.display()
+        );
+
+        // Parsing still reports what Plasma stored ...
+        let raw = parse_plasma_wallpaper_rc(&sample).expect("parse LastVideo");
+        assert!(raw.ends_with("clip.mp4"));
+        // ... but resolution hands back the preview, never the container.
+        assert_eq!(resolve_wallpaper_path(&raw), Some(preview));
 
         let _ = fs::remove_dir_all(&root);
     }

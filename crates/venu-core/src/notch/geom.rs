@@ -453,6 +453,42 @@ pub fn media_transport_buttons(body: Rect) -> [(f32, f32, f32); 3] {
     centred_buttons(media_text_column(body))
 }
 
+/// Half the height of the timeline's clickable band, in logical pixels. The
+/// track itself is 3 px; the band around it is what a click can comfortably
+/// land on.
+pub const MEDIA_TIMELINE_HALF_H: f32 = 10.0;
+
+/// Horizontal room the timeline's elapsed and total labels take at each end,
+/// in logical pixels. The painted track starts after the elapsed text; a
+/// click's position is mapped onto the track rather than the whole row so the
+/// thumb lands under the cursor.
+pub const MEDIA_TRACK_LABEL_INSET: f32 = 34.0;
+
+/// The Now Playing slide's timeline: the seek line's clickable strip.
+///
+/// Its horizontal span is exactly what the painter hands to
+/// `paint_timeline` — the stacked layout insets it away from the body edges,
+/// the side-by-side layout runs the width of the text column — so a click
+/// maps onto the drawn track instead of beside it. The vertical span is a
+/// generous band around the 3 px line, because nobody aims at 3 px.
+pub fn media_timeline(body: Rect) -> Rect {
+    let column = media_text_column(body);
+    let [prev, _, _] = media_transport_buttons(body);
+    // The painter's `buttons_top - 12.0`, with `buttons_top = prev.1 - 15.0`.
+    let line_y = prev.1 - 27.0;
+    let inset = if body.bottom - body.top >= MEDIA_STACKED_MIN_H {
+        ((column.right - column.left) * 0.12).min(56.0)
+    } else {
+        0.0
+    };
+    Rect {
+        left: column.left + inset,
+        top: line_y - MEDIA_TIMELINE_HALF_H,
+        right: column.right - inset,
+        bottom: line_y + MEDIA_TIMELINE_HALF_H,
+    }
+}
+
 /// The focus timer's reset / start-pause / skip buttons.
 pub fn timer_buttons(body: Rect) -> [(f32, f32, f32); 3] {
     centred_buttons(body)
@@ -670,6 +706,62 @@ mod tests {
             flare: 0.0,
         };
         assert!(shape_scanline_rects(&empty).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod media_timeline_tests {
+    use super::*;
+
+    /// The body the expanded Now Playing slide gets with the default panel
+    /// size (470 x 300), which is the stacked layout.
+    fn stacked_body() -> Rect {
+        slide_body(NotchShape {
+            left: 265.0,
+            top: 0.0,
+            right: 735.0,
+            bottom: 300.0,
+            radius_top: 0.0,
+            radius_bottom: 24.0,
+            flare: 16.0,
+        })
+    }
+
+    #[test]
+    fn timeline_sits_inside_the_text_column_and_matches_the_painted_track() {
+        let body = stacked_body();
+        let column = media_text_column(body);
+        let timeline = media_timeline(body);
+
+        assert!(timeline.left >= column.left);
+        assert!(timeline.right <= column.right);
+        assert!(timeline.width() > 100.0);
+
+        // Same inset the stacked painter uses: 12 % of the column, capped at 56.
+        let inset = ((column.right - column.left) * 0.12).min(56.0);
+        assert!((timeline.left - (column.left + inset)).abs() < 1e-3);
+        assert!((timeline.right - (column.right - inset)).abs() < 1e-3);
+
+        // The band is centred on the painted line, `buttons_top - 12`.
+        let [prev, _, _] = media_transport_buttons(body);
+        let line_y = prev.1 - 15.0 - 12.0;
+        assert!(((timeline.top + timeline.bottom) * 0.5 - line_y).abs() < 1e-3);
+        assert!(((timeline.bottom - timeline.top) - 2.0 * MEDIA_TIMELINE_HALF_H).abs() < 1e-3);
+
+        // Clear of the transport buttons, so a seek press is never a play press.
+        assert!(timeline.bottom < prev.1 - prev.2);
+    }
+
+    #[test]
+    fn side_by_side_timeline_runs_the_text_column() {
+        let body = Rect::new(28.0, 16.0, 472.0, 156.0);
+        let column = media_text_column(body);
+        let timeline = media_timeline(body);
+
+        assert!((timeline.left - column.left).abs() < 1e-3);
+        assert!((timeline.right - column.right).abs() < 1e-3);
+        assert!(timeline.bottom <= body.bottom);
+        assert!(timeline.top >= body.top);
     }
 }
 

@@ -252,8 +252,11 @@ impl LinuxAppLoop {
             }
             MenuCommand::PauseHover => self.state.pause_hover(Some(Duration::from_secs(300))),
             MenuCommand::ResumeHover => self.state.pause_hover(None),
-            MenuCommand::NextPage => self.state.step_slide(1, &self.cfg),
-            MenuCommand::PreviousPage => self.state.step_slide(-1, &self.cfg),
+            // The carousel is one deck: built-in slides then the live plugin
+            // slides, so the menu's page commands take the same path as a
+            // scroll and never strand a plugin slide.
+            MenuCommand::NextPage => self.step_carousel(1),
+            MenuCommand::PreviousPage => self.step_carousel(-1),
             MenuCommand::ToggleClickThrough => {
                 self.cfg.notch.click_through = !self.cfg.notch.click_through;
                 self.state.dirty = true;
@@ -268,9 +271,16 @@ impl LinuxAppLoop {
             // target through `venu_core::launch::validate_open_target`.
             MenuCommand::Open(path) => spawn_xdg_open(&path),
             MenuCommand::CopyPath(path) => self.copy_shelf_path(&path),
-            // The Linux backend has no file-reference clipboard: the filename
-            // is the only honest payload, so it copies the same text.
-            MenuCommand::CopyFile(path) => self.copy_shelf_path(&path),
+            // Put the file itself on the clipboard as `text/uri-list`, which
+            // is what file managers paste as a real file copy. Fall back to
+            // the path text when no `wl-copy` is available.
+            MenuCommand::CopyFile(path) => {
+                if self.clipboard.copy_files(&[path.as_str()]).is_ok() {
+                    self.state.flash(Badge::Copied);
+                } else {
+                    self.copy_shelf_path(&path);
+                }
+            }
             MenuCommand::Reveal(path) => shelf::reveal(&path),
             MenuCommand::Pin(path) => self.set_shelf_pinned(&path, true),
             MenuCommand::Unpin(path) => self.set_shelf_pinned(&path, false),

@@ -1,8 +1,9 @@
 [package]
 name = "venu-core"
-version = "0.6.1"
+version.workspace = true
 edition = "2021"
-license = "MIT"
+license.workspace = true
+rust-version.workspace = true
 description = "Platform-independent core logic, math, state, and config for Venu."
 
 [dependencies]

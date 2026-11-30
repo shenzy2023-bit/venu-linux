@@ -144,6 +144,12 @@ pub struct NotchStrings {
     pub usage_day_suffix: &'static str,
     pub usage_hour_suffix: &'static str,
     pub usage_min_suffix: &'static str,
+    /// Plugin slide chrome: the failure chip, its two recovery buttons, and
+    /// the placeholder shown before a plugin has answered once.
+    pub plugin_error_badge: &'static str,
+    pub plugin_retry: &'static str,
+    pub plugin_disable: &'static str,
+    pub plugin_loading: &'static str,
     lang: Language,
 }
 
@@ -489,6 +495,10 @@ const NOTCH_EN: NotchStrings = NotchStrings {
     usage_day_suffix: "d",
     usage_hour_suffix: "h",
     usage_min_suffix: "m",
+    plugin_error_badge: "Error",
+    plugin_retry: "Retry",
+    plugin_disable: "Disable",
+    plugin_loading: "Waiting for the plugin\u{2026}",
     lang: Language::En,
 };
 
@@ -604,6 +614,10 @@ const NOTCH_TR: NotchStrings = NotchStrings {
     usage_day_suffix: "g",
     usage_hour_suffix: "s",
     usage_min_suffix: "dk",
+    plugin_error_badge: "Hata",
+    plugin_retry: "Yeniden dene",
+    plugin_disable: "Devre d\u{0131}\u{015F}\u{0131}",
+    plugin_loading: "Eklenti bekleniyor\u{2026}",
     lang: Language::Tr,
 };
 
@@ -806,9 +820,307 @@ const CHROME_TR: SettingsChromeStrings = SettingsChromeStrings {
     auto_value: "otomatik",
 };
 
+/// Strings for the Settings window's Plugins page.
+///
+/// One table rather than scattered `lang.pick` calls, so the page's wording can
+/// be read side by side in both languages and a field that was never translated
+/// shows up as an identical pair instead of hiding among a hundred literals.
+#[derive(Debug, Clone, Copy)]
+pub struct PluginSettingsStrings {
+    /// Sidebar entry, page heading and the page's only tab.
+    pub page_title: &'static str,
+    /// One line under the heading, before any control.
+    pub blurb: &'static str,
+    /// The master switch: off, nothing is discovered or run.
+    pub enable_host: &'static str,
+    pub enable_host_hint: &'static str,
+    /// Shown while the master switch is off, above the plugin list.
+    pub host_off_hint: &'static str,
+    /// Label of the row that carries the folder path and its two buttons.
+    pub folder_heading: &'static str,
+    pub reload_all: &'static str,
+    pub open_folder: &'static str,
+    /// Result notes for the two buttons above.
+    pub reloaded: &'static str,
+    pub overlay_off: &'static str,
+    pub open_failed: &'static str,
+    pub installed_heading: &'static str,
+    /// The two states a row in the plugin list can be in.
+    pub running: &'static str,
+    pub disabled: &'static str,
+    /// Drops a plugin's saved answers, back to its manifest defaults.
+    pub reset_defaults: &'static str,
+    /// Empty list: what to do instead.
+    pub empty: &'static str,
+    pub empty_hint: &'static str,
+    /// The one command that scaffolds a plugin. A command, not prose, so it is
+    /// deliberately the same string in both languages.
+    pub cli_hint: &'static str,
+    /// The selected plugin's own settings card.
+    pub settings_heading: &'static str,
+    pub no_settings: &'static str,
+}
+
+impl PluginSettingsStrings {
+    /// Returns the static Plugins page strings for `lang`.
+    pub const fn for_lang(lang: Language) -> &'static Self {
+        match lang {
+            Language::En => &PLUGIN_SETTINGS_EN,
+            Language::Tr => &PLUGIN_SETTINGS_TR,
+        }
+    }
+}
+
+const PLUGIN_SETTINGS_EN: PluginSettingsStrings = PluginSettingsStrings {
+    page_title: "Plugins",
+    blurb: "Small programs that put their own faces, pods and alerts in the notch. Venu runs \
+            only what you install here.",
+    enable_host: "Enable Plugin Host",
+    enable_host_hint: "Off, no plugin is discovered or run. The plugins you installed and their \
+                       settings are kept.",
+    host_off_hint: "The plugin host is off, so nothing below is running.",
+    folder_heading: "Plugin folder",
+    reload_all: "Reload All",
+    open_folder: "Open Folder",
+    reloaded: "Plugins reloaded.",
+    overlay_off: "List refreshed here. Venu isn't running, so the notch was not updated.",
+    open_failed: "Could not open the plugin folder.",
+    installed_heading: "Installed Plugins",
+    running: "Active",
+    disabled: "Disabled",
+    reset_defaults: "Reset Defaults",
+    empty: "No plugins installed",
+    empty_hint: "Drop a plugin folder here, or start one from the command line:",
+    cli_hint: "CLI: venu --plugins new <id>",
+    settings_heading: "Settings",
+    no_settings: "No configurable settings",
+};
+
+const PLUGIN_SETTINGS_TR: PluginSettingsStrings = PluginSettingsStrings {
+    page_title: "Eklentiler",
+    blurb: "\u{00C7}enti\u{011F}e kendi y\u{00FC}zlerini, podlar\u{0131}n\u{0131} ve \
+            uyar\u{0131}lar\u{0131}n\u{0131} ekleyen k\u{00FC}\u{00E7}\u{00FC}k programlar. \
+            Venu yaln\u{0131}zca burada kurduklar\u{0131}n\u{0131} \u{00E7}al\u{0131}\u{015F}t\u{0131}r\u{0131}r.",
+    enable_host: "Eklenti Motorunu Etkinle\u{015F}tir",
+    enable_host_hint: "Kapal\u{0131}yken hi\u{00E7}bir eklenti bulunmaz veya \
+                       \u{00E7}al\u{0131}\u{015F}t\u{0131}r\u{0131}lmaz. Kurdu\u{011F}unuz \
+                       eklentiler ve ayarlar\u{0131} korunur.",
+    host_off_hint: "Eklenti motoru kapal\u{0131}, a\u{015F}a\u{011F}\u{0131}dakilerin \
+                    hi\u{00E7}biri \u{00E7}al\u{0131}\u{015F}m\u{0131}yor.",
+    folder_heading: "Eklenti klas\u{00F6}r\u{00FC}",
+    reload_all: "T\u{00FC}m\u{00FC}n\u{00FC} Yenile",
+    open_folder: "Klas\u{00F6}r\u{00FC} A\u{00E7}",
+    reloaded: "Eklentiler yenilendi.",
+    overlay_off: "Liste burada yenilendi. Venu \u{00E7}al\u{0131}\u{015F}mad\u{0131}\u{011F}\u{0131} \
+                  i\u{00E7}in \u{00E7}entik g\u{00FC}ncellenmedi.",
+    open_failed: "Eklenti klas\u{00F6}r\u{00FC} a\u{00E7}\u{0131}lamad\u{0131}.",
+    installed_heading: "Y\u{00FC}kl\u{00FC} Eklentiler",
+    running: "Etkin",
+    disabled: "Devre D\u{0131}\u{015F}\u{0131}",
+    reset_defaults: "Varsay\u{0131}lanlara S\u{0131}f\u{0131}rla",
+    empty: "Y\u{00FC}kl\u{00FC} eklenti yok",
+    empty_hint: "Buraya bir eklenti klas\u{00F6}r\u{00FC} b\u{0131}rak\u{0131}n veya komut \
+                 sat\u{0131}r\u{0131}ndan olu\u{015F}turun:",
+    cli_hint: "CLI: venu --plugins new <id>",
+    settings_heading: "Ayarlar",
+    no_settings: "Yap\u{0131}land\u{0131}r\u{0131}labilir ayar yok",
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pulls every quoted literal out of a value's `Debug` output.
+    ///
+    /// The translation tables are structs of `&'static str` (plus fixed-size
+    /// string arrays); `Language` and the numbers never print in quotes. So a
+    /// derived `Debug` dump is a complete, field-ordered listing of the strings
+    /// without hand-copying ~90 field names, which would silently go stale the
+    /// moment a field is added. Escapes are kept verbatim — only emptiness and
+    /// equality matter here.
+    fn literals_in_debug(debug: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut current = String::new();
+        let mut inside = false;
+        let mut escaped = false;
+        for ch in debug.chars() {
+            if !inside {
+                if ch == '"' {
+                    inside = true;
+                    current.clear();
+                }
+                continue;
+            }
+            if escaped {
+                current.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                out.push(std::mem::take(&mut current));
+                inside = false;
+            } else {
+                current.push(ch);
+            }
+        }
+        out
+    }
+
+    /// Every string a table holds, in declaration order.
+    fn strings_of<T: std::fmt::Debug>(table: &T) -> Vec<String> {
+        literals_in_debug(&format!("{table:?}"))
+    }
+
+    /// The four tables with their minimum expected string count. The floor is
+    /// what a full table holds today; it exists so the walk cannot pass
+    /// vacuously if `Debug` ever stops listing the fields.
+    fn tables_for(lang: Language) -> Vec<(&'static str, Vec<String>, usize)> {
+        vec![
+            ("NotchStrings", strings_of(NotchStrings::for_lang(lang)), 90),
+            ("MenuStrings", strings_of(MenuStrings::for_lang(lang)), 16),
+            ("TrayStrings", strings_of(TrayStrings::for_lang(lang)), 7),
+            (
+                "SettingsChromeStrings",
+                strings_of(SettingsChromeStrings::for_lang(lang)),
+                21,
+            ),
+            (
+                "PluginSettingsStrings",
+                strings_of(PluginSettingsStrings::for_lang(lang)),
+                20,
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_translated_field_is_populated_in_every_language() {
+        for lang in Language::ALL {
+            for (name, strings, floor) in tables_for(lang) {
+                assert!(
+                    strings.len() >= floor,
+                    "{name} exposed only {} strings for {} (expected at least {floor})",
+                    strings.len(),
+                    lang.code()
+                );
+                for (index, value) in strings.iter().enumerate() {
+                    assert!(
+                        !value.is_empty(),
+                        "{name}[{index}] is empty for {}",
+                        lang.code()
+                    );
+                    assert!(
+                        !value.trim().is_empty(),
+                        "{name}[{index}] is whitespace-only for {}",
+                        lang.code()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_table_is_bound_to_the_language_it_was_asked_for() {
+        for lang in Language::ALL {
+            assert_eq!(NotchStrings::for_lang(lang).lang, lang);
+        }
+    }
+
+    #[test]
+    fn turkish_translation_is_not_a_copy_of_english() {
+        let en = NotchStrings::for_lang(Language::En);
+        let tr = NotchStrings::for_lang(Language::Tr);
+
+        // The vast majority of the notch table must actually be translated:
+        // a half-copied table (the failure mode of "add field, forget TR")
+        // fails here even when every field is non-empty.
+        let en_strings = strings_of(en);
+        let tr_strings = strings_of(tr);
+        assert_eq!(
+            en_strings.len(),
+            tr_strings.len(),
+            "EN and TR tables must expose the same fields"
+        );
+        let identical = en_strings
+            .iter()
+            .zip(tr_strings.iter())
+            .filter(|(a, b)| a == b)
+            .count();
+        assert!(
+            identical * 3 < en_strings.len(),
+            "{identical} of {} notch strings are identical in EN and TR",
+            en_strings.len()
+        );
+
+        // Representative user-facing fields, by name.
+        assert_ne!(en.empty_focus, tr.empty_focus);
+        assert_ne!(en.media_empty_title, tr.media_empty_title);
+        assert_ne!(en.notif_heading, tr.notif_heading);
+        assert_ne!(en.toggles_heading, tr.toggles_heading);
+        assert_ne!(en.usage_title, tr.usage_title);
+        assert_ne!(en.shelf_empty_title, tr.shelf_empty_title);
+        assert_ne!(en.clip_off_title, tr.clip_off_title);
+        assert_ne!(en.weekdays, tr.weekdays);
+        assert_ne!(en.weekdays_short, tr.weekdays_short);
+        assert_ne!(en.months, tr.months);
+
+        let en_menu = MenuStrings::for_lang(Language::En);
+        let tr_menu = MenuStrings::for_lang(Language::Tr);
+        assert_ne!(en_menu.open_settings, tr_menu.open_settings);
+        assert_ne!(en_menu.quit_venu, tr_menu.quit_venu);
+        assert_ne!(en_menu.clear_clipboard, tr_menu.clear_clipboard);
+
+        let en_tray = TrayStrings::for_lang(Language::En);
+        let tr_tray = TrayStrings::for_lang(Language::Tr);
+        assert_ne!(en_tray.open_toggle_notch, tr_tray.open_toggle_notch);
+        assert_ne!(en_tray.tooltip, tr_tray.tooltip);
+
+        let en_chrome = SettingsChromeStrings::for_lang(Language::En);
+        let tr_chrome = SettingsChromeStrings::for_lang(Language::Tr);
+        assert_ne!(en_chrome.search_placeholder, tr_chrome.search_placeholder);
+        assert_ne!(en_chrome.no_results, tr_chrome.no_results);
+        assert_ne!(en_chrome.settings_subtitle, tr_chrome.settings_subtitle);
+    }
+
+    #[test]
+    fn plugin_settings_page_is_translated_into_turkish() {
+        let en = PluginSettingsStrings::for_lang(Language::En);
+        let tr = PluginSettingsStrings::for_lang(Language::Tr);
+
+        // The English wording the Stitch screen specifies, field by field.
+        assert_eq!(en.page_title, "Plugins");
+        assert_eq!(en.enable_host, "Enable Plugin Host");
+        assert_eq!(en.reload_all, "Reload All");
+        assert_eq!(en.open_folder, "Open Folder");
+        assert_eq!(en.installed_heading, "Installed Plugins");
+        assert_eq!(en.running, "Active");
+        assert_eq!(en.disabled, "Disabled");
+        assert_eq!(en.reset_defaults, "Reset Defaults");
+        assert_eq!(en.empty, "No plugins installed");
+        assert_eq!(en.settings_heading, "Settings");
+        assert_eq!(en.no_settings, "No configurable settings");
+        assert_eq!(en.cli_hint, "CLI: venu --plugins new <id>");
+
+        assert_eq!(tr.page_title, "Eklentiler");
+        assert_eq!(tr.installed_heading, "Y\u{00FC}kl\u{00FC} Eklentiler");
+        assert_eq!(tr.running, "Etkin");
+        assert_eq!(tr.disabled, "Devre D\u{0131}\u{015F}\u{0131}");
+        assert_eq!(tr.settings_heading, "Ayarlar");
+
+        // Every field must be translated. The CLI hint is a command, not
+        // prose, so it is the one string allowed to be identical — anything
+        // else identical is a forgotten translation.
+        let en_strings = strings_of(en);
+        let tr_strings = strings_of(tr);
+        assert_eq!(en_strings.len(), tr_strings.len());
+        for (a, b) in en_strings.iter().zip(tr_strings.iter()) {
+            if a == b {
+                assert!(
+                    a.contains("venu --plugins"),
+                    "untranslated Plugins string: {a:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn language_codes_and_serde_round_trip() {

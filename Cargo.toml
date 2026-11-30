@@ -7,6 +7,18 @@ members = [
     "crates/venu",
 ]
 
+# Single source of truth for release metadata. Crates inherit these with
+# `version.workspace = true` / `license.workspace = true`, so a version bump
+# happens here only. `rust-version` is metadata only — it does not pin a
+# toolchain (see `rust-toolchain.toml`), it just tells `cargo` the oldest
+# compiler that can build the *locked* graph. 1.89 (not 1.88) is the honest
+# floor: `uuid 1.29.2`, pulled in through `zbus` → `ksni`/`rfd` on Linux,
+# declares `rust-version = "1.89.0"` in `Cargo.lock`.
+[workspace.package]
+version = "0.6.1"
+license = "MIT"
+rust-version = "1.89"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

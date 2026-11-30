@@ -2,7 +2,10 @@
 //!
 //! Uses `venu_core::platform::FileDialog` when a platform backend is provided,
 //! and falls back to `kdialog` (native on KDE Plasma 6) or `zenity` via
-//! `std::process::Command` so no extra GUI toolkit crate is required.
+//! `std::process::Command` so no extra GUI toolkit crate is required. Saving
+//! and reading a settings file go through `rfd`, which talks to the desktop
+//! portal on Wayland — the only way to ask for a path without a toolkit of
+//! our own.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -148,6 +151,33 @@ pub fn pick_files(title: &str) -> Vec<String> {
 /// Ask for a folder. Returns `None` if cancelled.
 pub fn pick_folder(title: &str) -> Option<String> {
     pick_folder_with(&NativeFileDialog, title)
+}
+
+/// The name offered first when exporting the settings, so two exports from
+/// two machines do not both land as `config.json`.
+pub const CONFIG_EXPORT_NAME: &str = "venu-config.json";
+
+/// Ask where to write a JSON export. Starts in `directory` — the folder the
+/// live settings file lives in — and offers [`CONFIG_EXPORT_NAME`]. Returns
+/// `None` if cancelled.
+pub fn pick_save_json(directory: &Path, title: &str) -> Option<PathBuf> {
+    let mut dialog = rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("JSON", &["json"])
+        .set_file_name(CONFIG_EXPORT_NAME);
+    if directory.is_dir() {
+        dialog = dialog.set_directory(directory);
+    }
+    dialog.save_file()
+}
+
+/// Ask for a JSON file to read back: a settings export. Returns `None` if
+/// cancelled.
+pub fn pick_json_file(title: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("JSON", &["json"])
+        .pick_file()
 }
 
 fn default_start_dir(initial: &str) -> String {

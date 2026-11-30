@@ -98,8 +98,8 @@ impl ShelfBackend for LinuxShelfBackend {
         })
     }
 
-    fn extract_icon(&self, _path: &str) -> Option<Icon> {
-        None
+    fn extract_icon(&self, path: &str) -> Option<Icon> {
+        crate::shelf_icons::extract_icon(path)
     }
 
     fn open(&self, path: &str) {
@@ -107,6 +107,9 @@ impl ShelfBackend for LinuxShelfBackend {
     }
 
     fn reveal(&self, path: &str) {
+        if show_in_file_manager(path) {
+            return;
+        }
         let target = Path::new(path)
             .parent()
             .and_then(|p| p.to_str())
@@ -142,6 +145,60 @@ pub(super) fn spawn_xdg_open(target: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+}
+
+/// Ask the desktop's file manager to show and select `path`, the way
+/// Windows' `explorer /select,` does.
+///
+/// `org.freedesktop.FileManager1.ShowItems` is implemented by Dolphin,
+/// Nautilus, Nemo and Thunar. Returns whether the call was accepted; the
+/// caller falls back to opening the parent folder when it was not.
+fn show_in_file_manager(path: &str) -> bool {
+    let canonical = match std::fs::canonicalize(path) {
+        Ok(path) => path,
+        Err(_) => return false,
+    };
+    let Some(text) = canonical.to_str() else {
+        return false;
+    };
+    let Some(uri) = file_uri(text) else {
+        return false;
+    };
+    let Ok(conn) = zbus::blocking::connection::Builder::session()
+        .and_then(|builder| builder.method_timeout(Duration::from_millis(400)).build())
+    else {
+        return false;
+    };
+    let Ok(proxy) = zbus::blocking::Proxy::new(
+        &conn,
+        "org.freedesktop.FileManager1",
+        "/org/freedesktop/FileManager1",
+        "org.freedesktop.FileManager1",
+    ) else {
+        return false;
+    };
+    proxy
+        .call_method("ShowItems", &(vec![uri], String::new()))
+        .is_ok()
+}
+
+/// `file://` URI for an absolute local path, percent-encoding everything that
+/// is not an unreserved URI character.
+fn file_uri(path: &str) -> Option<String> {
+    if !path.starts_with('/') {
+        return None;
+    }
+    let mut out = String::with_capacity(path.len() + 8);
+    out.push_str("file://");
+    for byte in path.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    Some(out)
 }
 
 /// Global origin of the notch's layer surface, in logical compositor pixels.
@@ -415,6 +472,19 @@ mod tests {
                 (u32::MAX, 0)
             ),
             (0, 0)
+        );
+    }
+
+    #[test]
+    fn file_uris_percent_encode_spaces_and_non_ascii() {
+        assert_eq!(
+            file_uri("/home/efe/My Documents/çay 100%.png").as_deref(),
+            Some("file:///home/efe/My%20Documents/%C3%A7ay%20100%25.png")
+        );
+        assert!(file_uri("relative/x").is_none());
+        assert_eq!(
+            file_uri("/tmp/a-b_c.d~e").as_deref(),
+            Some("file:///tmp/a-b_c.d~e")
         );
     }
 

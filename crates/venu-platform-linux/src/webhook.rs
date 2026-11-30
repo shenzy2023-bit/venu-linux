@@ -6,6 +6,7 @@
 //! - `GET *` -> `200 OK` `{"status":"running","service":"Venu Dynamic Notch","auth_required":true|false}`
 //! - `POST /activity` -> `{"app": "...", "state": "start"|"stop"}`
 //! - `POST /usage` -> Claude Code `statusLine` usage snapshot
+//! - `POST /plugin/<id>` -> a push-mode plugin's own `PluginResponse`
 //! - `POST /` (or any other POST path) -> notification alert payload
 //!
 //! Incoming alerts and agent events are pushed into a thread-safe queue
@@ -25,6 +26,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use venu_core::notch::notify::NotificationLevel;
+use venu_core::plugin::{PluginId, PluginResponse};
 
 use crate::runtime_dir::{current_uid, ensure_private_parent_dir, resolve_runtime_path};
 
@@ -247,6 +249,17 @@ pub enum WebhookEvent {
         rate_7d_pct: Option<f32>,
         rate_7d_resets_at: Option<String>,
         updated_at_secs: u64,
+    },
+    /// A `Push`-mode plugin posting a fresh [`PluginResponse`] itself instead
+    /// of waiting to be polled.
+    PluginPush {
+        /// The plugin id from the path, already validated by
+        /// [`PluginId::parse`].
+        id: String,
+        /// Boxed because a full response is several times larger than any
+        /// other event; without indirection every queued notification would
+        /// pay for it.
+        response: Box<PluginResponse>,
     },
 }
 
@@ -752,6 +765,22 @@ fn process_post_payload(
     events: &Arc<Mutex<Vec<WebhookEvent>>>,
     allowed_apps: &Arc<RwLock<Vec<String>>>,
 ) -> Option<String> {
+    // A push-mode plugin posts its own reply. The id has to survive the same
+    // validation as a manifest id, so `/plugin/../../etc` can never become a
+    // store key.
+    if let Some(raw_id) = path.strip_prefix("/plugin/") {
+        let id = PluginId::parse(raw_id).ok()?;
+        let response: PluginResponse = serde_json::from_str(body_str).ok()?;
+        push_event(
+            events,
+            WebhookEvent::PluginPush {
+                id: id.into_string(),
+                response: Box::new(response),
+            },
+        );
+        return Some(r#"{"status":"ok","delivered":true}"#.to_string());
+    }
+
     let obj = parse_json_object(body_str)?;
     let ts = now_epoch_secs();
 
@@ -1146,6 +1175,72 @@ mod tests {
             } if app == "Codex" && title == "Codex CLI" && body == "Done \"ok\""
         ));
 
+        server.stop();
+    }
+
+    #[test]
+    fn plugin_push_endpoint_parses_valid_payloads_and_rejects_bad_ids() {
+        let mut server = WebhookServer::start(WebhookConfig {
+            port: 0,
+            unix_socket: None,
+            allowed_apps: Vec::new(),
+            auth_token: None,
+        })
+        .unwrap();
+        let port = server.port();
+
+        let body = r#"{"pill":{"title":"21°","subtitle":"Istanbul"},"panel":[{"type":"heading","text":"Today"}]}"#;
+        let req = format!(
+            "POST /plugin/weather HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let resp = send_http(port, &req);
+        assert!(resp.contains("200 OK"), "expected 200, got: {resp}");
+
+        let events = server.drain_events();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            WebhookEvent::PluginPush { id, response } => {
+                assert_eq!(id, "weather");
+                let pill = response.pill.as_ref().expect("pill");
+                assert_eq!(pill.title, "21°");
+                assert_eq!(pill.subtitle.as_deref(), Some("Istanbul"));
+                assert_eq!(response.panel.len(), 1);
+            }
+            other => panic!("expected PluginPush, got {other:?}"),
+        }
+
+        // An id that is not a legal plugin id must not reach the store.
+        for path in [
+            "/plugin/Weather",
+            "/plugin/../evil",
+            "/plugin/",
+            "/plugin/a/b",
+        ] {
+            let req = format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let resp = send_http(port, &req);
+            assert!(
+                resp.contains("400 Bad Request"),
+                "{path} should be rejected, got: {resp}"
+            );
+        }
+
+        // A valid id with a body that is not a PluginResponse is a bad request
+        // too, not an empty push.
+        let bad_body = r#"{"pill":"not an object"}"#;
+        let req = format!(
+            "POST /plugin/weather HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            bad_body.len(),
+            bad_body
+        );
+        assert!(send_http(port, &req).contains("400 Bad Request"));
+
+        assert!(server.drain_events().is_empty());
         server.stop();
     }
 

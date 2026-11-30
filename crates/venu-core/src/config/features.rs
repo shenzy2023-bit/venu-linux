@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use std::collections::BTreeMap;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum NotificationGlowStyle {
     #[default]
@@ -544,5 +546,92 @@ impl UsageConfig {
     pub fn safe_poll_interval_secs(&self) -> u64 {
         self.poll_interval_secs
             .clamp(Self::MIN_POLL_INTERVAL_SECS, Self::MAX_POLL_INTERVAL_SECS)
+    }
+}
+
+/// Third-party plugins: the master switch, the ones the user switched off,
+/// and the answers they gave to each plugin's own settings.
+///
+/// Kept in the config rather than in the plugin's directory so uninstalling a
+/// plugin never takes the user's choices with it, and so one bad plugin cannot
+/// write into another's files.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginConfig {
+    /// Master switch. Off, no plugin is discovered or run at all.
+    pub enabled: bool,
+    /// Plugin ids the user switched off individually.
+    pub disabled_ids: Vec<String>,
+    /// `plugin id -> setting key -> value`, exactly as the plugin declared in
+    /// its `settings_schema`.
+    pub settings: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+}
+
+impl Default for PluginConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            disabled_ids: Vec::new(),
+            settings: BTreeMap::new(),
+        }
+    }
+}
+
+impl PluginConfig {
+    /// Whether plugins run at all and `id` in particular is switched on.
+    pub fn enabled_for(&self, id: &str) -> bool {
+        self.enabled && !self.disabled_ids.iter().any(|off| off == id)
+    }
+
+    /// The saved answers for `id`, empty when the user has not touched them.
+    pub fn settings_for(&self, id: &str) -> BTreeMap<String, serde_json::Value> {
+        self.settings.get(id).cloned().unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugins_are_on_by_default_and_can_be_switched_off_individually() {
+        let mut plugins = PluginConfig::default();
+        assert!(plugins.enabled, "plugins ship enabled");
+        assert!(plugins.disabled_ids.is_empty());
+        assert!(plugins.settings.is_empty());
+        assert!(plugins.enabled_for("weather"));
+
+        plugins.disabled_ids.push("weather".to_string());
+        assert!(!plugins.enabled_for("weather"));
+        assert!(plugins.enabled_for("music"));
+
+        plugins.enabled = false;
+        assert!(!plugins.enabled_for("music"), "the master switch wins");
+    }
+
+    #[test]
+    fn settings_are_grouped_per_plugin_and_missing_ones_are_empty() {
+        let mut plugins = PluginConfig::default();
+        plugins.settings.insert(
+            "weather".to_string(),
+            BTreeMap::from([("city".to_string(), serde_json::json!("Istanbul"))]),
+        );
+
+        assert_eq!(
+            plugins.settings_for("weather").get("city"),
+            Some(&serde_json::json!("Istanbul"))
+        );
+        assert!(plugins.settings_for("music").is_empty());
+
+        let encoded = serde_json::to_string(&plugins).unwrap();
+        let decoded: PluginConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, plugins);
+
+        // A config block written before a field existed still loads.
+        let partial: PluginConfig =
+            serde_json::from_str(r#"{"disabled_ids":["weather"]}"#).unwrap();
+        assert!(partial.enabled, "missing `enabled` means on");
+        assert!(partial.settings.is_empty());
+        assert!(!partial.enabled_for("weather"));
     }
 }

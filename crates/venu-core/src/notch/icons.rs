@@ -51,6 +51,95 @@ pub enum IconKind {
 }
 
 impl IconKind {
+    /// The canonical name of this icon: lowercase kebab-case, the spelling a
+    /// plugin manifest or widget node uses to ask for it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::MicOn => "mic-on",
+            Self::MicOff => "mic-off",
+            Self::SoundOn => "sound-on",
+            Self::SoundOff => "sound-off",
+            Self::Moon => "moon",
+            Self::KeepAwake => "keep-awake",
+            Self::Settings => "settings",
+            Self::Pin => "pin",
+            Self::Unpin => "unpin",
+            Self::Pointer => "pointer",
+            Self::ChevronLeft => "chevron-left",
+            Self::ChevronRight => "chevron-right",
+            Self::Close => "close",
+            Self::Power => "power",
+            Self::OpenExternal => "open-external",
+            Self::Copy => "copy",
+            Self::Link => "link",
+            Self::Folder => "folder",
+            Self::File => "file",
+            Self::Trash => "trash",
+            Self::Add => "add",
+            Self::Clipboard => "clipboard",
+            Self::PrevTrack => "prev-track",
+            Self::NextTrack => "next-track",
+            Self::Play => "play",
+            Self::Pause => "pause",
+            Self::MusicNote => "music-note",
+            Self::Refresh => "refresh",
+            Self::Bell => "bell",
+            Self::Clock => "clock",
+            Self::Calendar => "calendar",
+            Self::Timer => "timer",
+            Self::Stats => "stats",
+            Self::Sparkle => "sparkle",
+            Self::Check => "check",
+        }
+    }
+
+    /// Map a name — lowercase kebab-case (`"mic-on"`), snake_case
+    /// (`"mic_on"`) or any casing of either — to its semantic [`IconKind`].
+    /// Surrounding whitespace is ignored. Unknown names yield `None`, so a
+    /// plugin can ask for an icon this build does not draw and get nothing
+    /// rather than an error.
+    pub fn from_name(name: &str) -> Option<Self> {
+        let normalised = name.trim().to_ascii_lowercase().replace('_', "-");
+        Some(match normalised.as_str() {
+            "mic-on" => Self::MicOn,
+            "mic-off" => Self::MicOff,
+            "sound-on" => Self::SoundOn,
+            "sound-off" => Self::SoundOff,
+            "moon" => Self::Moon,
+            "keep-awake" => Self::KeepAwake,
+            "settings" => Self::Settings,
+            "pin" => Self::Pin,
+            "unpin" => Self::Unpin,
+            "pointer" => Self::Pointer,
+            "chevron-left" => Self::ChevronLeft,
+            "chevron-right" => Self::ChevronRight,
+            "close" => Self::Close,
+            "power" => Self::Power,
+            "open-external" => Self::OpenExternal,
+            "copy" => Self::Copy,
+            "link" => Self::Link,
+            "folder" => Self::Folder,
+            "file" => Self::File,
+            "trash" => Self::Trash,
+            "add" => Self::Add,
+            "clipboard" => Self::Clipboard,
+            "prev-track" => Self::PrevTrack,
+            "next-track" => Self::NextTrack,
+            "play" => Self::Play,
+            "pause" => Self::Pause,
+            "music-note" => Self::MusicNote,
+            "refresh" => Self::Refresh,
+            "bell" => Self::Bell,
+            "clock" => Self::Clock,
+            "calendar" => Self::Calendar,
+            "timer" => Self::Timer,
+            "stats" => Self::Stats,
+            "sparkle" => Self::Sparkle,
+            "check" => Self::Check,
+            _ => return None,
+        })
+    }
+
     /// Map a Segoe Fluent Icons / Segoe MDL2 Assets PUA glyph string to its
     /// semantic [`IconKind`], if known.
     pub fn from_pua(glyph: &str) -> Option<Self> {
@@ -924,48 +1013,90 @@ mod tests {
         }
     }
 
+    /// Every variant, in declaration order. Kept in one place so a new icon
+    /// has to be added once and is then covered by both tests below.
+    const ALL_ICONS: [IconKind; 35] = [
+        IconKind::MicOn,
+        IconKind::MicOff,
+        IconKind::SoundOn,
+        IconKind::SoundOff,
+        IconKind::Moon,
+        IconKind::KeepAwake,
+        IconKind::Settings,
+        IconKind::Pin,
+        IconKind::Unpin,
+        IconKind::Pointer,
+        IconKind::ChevronLeft,
+        IconKind::ChevronRight,
+        IconKind::Close,
+        IconKind::Power,
+        IconKind::OpenExternal,
+        IconKind::Copy,
+        IconKind::Link,
+        IconKind::Folder,
+        IconKind::File,
+        IconKind::Trash,
+        IconKind::Add,
+        IconKind::Clipboard,
+        IconKind::PrevTrack,
+        IconKind::NextTrack,
+        IconKind::Play,
+        IconKind::Pause,
+        IconKind::MusicNote,
+        IconKind::Refresh,
+        IconKind::Bell,
+        IconKind::Clock,
+        IconKind::Calendar,
+        IconKind::Timer,
+        IconKind::Stats,
+        IconKind::Sparkle,
+        IconKind::Check,
+    ];
+
+    #[test]
+    fn every_icon_kind_has_a_unique_name_and_round_trips_through_from_name() {
+        for kind in ALL_ICONS {
+            let name = kind.name();
+            assert_eq!(IconKind::from_name(name), Some(kind), "name: {name}");
+            // Snake case, shouting case and stray whitespace all resolve to
+            // the same icon: plugins spell names however their language does.
+            assert_eq!(
+                IconKind::from_name(&name.replace('-', "_")),
+                Some(kind),
+                "snake case for {name}"
+            );
+            assert_eq!(
+                IconKind::from_name(&name.to_ascii_uppercase()),
+                Some(kind),
+                "upper case for {name}"
+            );
+            assert_eq!(
+                IconKind::from_name(&format!("  {name}\t")),
+                Some(kind),
+                "padded {name}"
+            );
+            assert!(
+                name.chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                "{name} is not lowercase kebab-case"
+            );
+        }
+
+        let mut names: Vec<&str> = ALL_ICONS.iter().map(|kind| kind.name()).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), ALL_ICONS.len(), "icon names must be unique");
+
+        for unknown in ["", "  ", "mic", "mic--on", "not-an-icon", "music_note_2"] {
+            assert_eq!(IconKind::from_name(unknown), None, "{unknown:?}");
+        }
+    }
+
     #[test]
     fn every_icon_kind_emits_vector_primitives() {
-        let all = [
-            IconKind::MicOn,
-            IconKind::MicOff,
-            IconKind::SoundOn,
-            IconKind::SoundOff,
-            IconKind::Moon,
-            IconKind::KeepAwake,
-            IconKind::Settings,
-            IconKind::Pin,
-            IconKind::Unpin,
-            IconKind::Pointer,
-            IconKind::ChevronLeft,
-            IconKind::ChevronRight,
-            IconKind::Close,
-            IconKind::Power,
-            IconKind::OpenExternal,
-            IconKind::Copy,
-            IconKind::Link,
-            IconKind::Folder,
-            IconKind::File,
-            IconKind::Trash,
-            IconKind::Add,
-            IconKind::Clipboard,
-            IconKind::PrevTrack,
-            IconKind::NextTrack,
-            IconKind::Play,
-            IconKind::Pause,
-            IconKind::MusicNote,
-            IconKind::Refresh,
-            IconKind::Bell,
-            IconKind::Clock,
-            IconKind::Calendar,
-            IconKind::Timer,
-            IconKind::Stats,
-            IconKind::Sparkle,
-            IconKind::Check,
-        ];
         let rect = Rect::new(10.0, 10.0, 27.0, 27.0);
         let color = [1.0, 1.0, 1.0, 1.0];
-        for kind in all {
+        for kind in ALL_ICONS {
             let mut r = CountingRenderer::default();
             draw_icon(&mut r, kind, rect, color);
             assert!(r.draws > 0, "{kind:?} drew nothing");

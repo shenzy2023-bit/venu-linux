@@ -1,0 +1,268 @@
+name: Release
+
+# Produces the three things a Venu release ships:
+#   1. a binary RPM build of packaging/linux/venu.spec on Fedora 44
+#   2. a binary tarball with the overlay plus desktop/systemd/hook files
+#   3. SHA256SUMS over every asset, optionally GPG-signed
+#
+# Trigger: pushing a tag such as v0.6.1, or manually via workflow_dispatch.
+# A manual run without a `tag` input still builds and uploads the workflow
+# artifacts; it just does not create a GitHub release.
+#
+# Signing is optional and off by default: set the repository secrets
+# GPG_PRIVATE_KEY (armoured private key) and optionally GPG_PASSPHRASE to get
+# detached .asc signatures next to every asset. Without them the release is
+# published unsigned, which is the documented default.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing git tag to build and publish (e.g. v0.6.1); leave empty to only build artifacts'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # The RPM job also gates the release: %check runs the workspace test suite,
+  # so a broken tree fails before anything is published.
+  rpm:
+    name: RPM (fedora:44)
+    runs-on: ubuntu-latest
+    container: fedora:44
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A manual run can target an existing tag instead of the branch head.
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Fedora build dependencies
+        run: >
+          dnf install -y
+          rust cargo gcc clang pkgconf-pkg-config
+          wayland-devel libxkbcommon-devel dbus-devel openssl-devel
+          rpm-build git systemd-rpm-macros appstream
+          tar gzip coreutils
+
+      - name: Read version from the spec
+        run: |
+          set -euo pipefail
+          version="$(rpmspec -q --qf '%{version}\n' packaging/linux/venu.spec | head -n1)"
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+          echo "Building venu ${version}"
+
+      - name: Verify the tag matches the spec version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "${tag}" != "${VERSION}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Version: ${VERSION} in packaging/linux/venu.spec" >&2
+            exit 1
+          fi
+
+      - name: Prepare rpmbuild tree and source tarball
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/rpmbuild/BUILD" "$HOME/rpmbuild/BUILDROOT" \
+                   "$HOME/rpmbuild/RPMS" "$HOME/rpmbuild/SOURCES" \
+                   "$HOME/rpmbuild/SPECS" "$HOME/rpmbuild/SRPMS"
+          git archive --format=tar.gz --prefix="venu-${VERSION}/" \
+            -o "$HOME/rpmbuild/SOURCES/venu-${VERSION}.tar.gz" HEAD
+          tar -tzf "$HOME/rpmbuild/SOURCES/venu-${VERSION}.tar.gz" | head -n5
+
+      # %build and %check run cargo with --offline, so every crate has to be in
+      # CARGO_HOME ($HOME/.cargo, the same HOME rpmbuild uses) beforehand.
+      - name: Warm the cargo cache
+        run: cargo fetch --locked
+
+      - name: rpmbuild
+        run: rpmbuild -bb packaging/linux/venu.spec
+
+      - name: Collect RPMs
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "$HOME"/rpmbuild/RPMS/*/*.rpm dist/
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm
+          path: dist/*.rpm
+          if-no-files-found: error
+          retention-days: 14
+
+  tarball:
+    name: Binary tarball (fedora:44)
+    runs-on: ubuntu-latest
+    container: fedora:44
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A manual run can target an existing tag instead of the branch head.
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Fedora build dependencies
+        run: >
+          dnf install -y
+          rust cargo gcc clang pkgconf-pkg-config
+          wayland-devel libxkbcommon-devel dbus-devel openssl-devel
+          rpm-build git tar gzip coreutils
+
+      - name: Read version from the spec
+        run: |
+          set -euo pipefail
+          version="$(rpmspec -q --qf '%{version}\n' packaging/linux/venu.spec | head -n1)"
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+
+      - name: Build the release binary
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          RUSTFLAGS="-D warnings" cargo build --release --locked --offline -p venu
+          ls -l target/release/venu
+
+      - name: Assemble the tarball tree
+        run: |
+          set -euo pipefail
+          stage="venu-${VERSION}-linux-$(uname -m)"
+          echo "STAGE=${stage}" >> "$GITHUB_ENV"
+          root="dist/${stage}"
+
+          install -Dm0755 target/release/venu "${root}/bin/venu"
+          install -Dm0644 README.md "${root}/README.md"
+          install -Dm0644 CHANGELOG.md "${root}/CHANGELOG.md"
+          install -Dm0644 LICENSE "${root}/share/licenses/venu/LICENSE"
+          install -Dm0644 packaging/linux/venu.desktop "${root}/share/applications/venu.desktop"
+          install -Dm0644 packaging/linux/venu.metainfo.xml "${root}/share/metainfo/venu.metainfo.xml"
+          install -Dm0644 packaging/linux/venu.png "${root}/share/icons/hicolor/512x512/apps/venu.png"
+          install -Dm0644 packaging/linux/venu.service "${root}/systemd/user/venu.service"
+          for hook in scripts/notch-hooks/*.sh; do
+            install -Dm0755 "${hook}" "${root}/share/venu/hooks/$(basename "${hook}")"
+          done
+
+          cat > "${root}/INSTALL.txt" <<'EOF'
+          Venu - manual install from the release tarball
+          ==============================================
+
+          The tree below mirrors the user-space install layout (~/.local prefix,
+          ~/.config for the unit). From this directory, run:
+
+            mkdir -p ~/.local/bin ~/.local/share/applications \
+                     ~/.local/share/metainfo \
+                     ~/.local/share/icons/hicolor/512x512/apps \
+                     ~/.local/share/licenses/venu ~/.local/share/venu/hooks \
+                     ~/.config/systemd/user
+
+            install -m0755 bin/venu ~/.local/bin/venu
+            install -m0644 share/applications/venu.desktop ~/.local/share/applications/venu.desktop
+            install -m0644 share/metainfo/venu.metainfo.xml ~/.local/share/metainfo/venu.metainfo.xml
+            install -m0644 share/icons/hicolor/512x512/apps/venu.png \
+                           ~/.local/share/icons/hicolor/512x512/apps/venu.png
+            install -m0644 share/licenses/venu/LICENSE ~/.local/share/licenses/venu/LICENSE
+            install -m0755 share/venu/hooks/*.sh ~/.local/share/venu/hooks/
+            install -m0644 systemd/user/venu.service ~/.config/systemd/user/venu.service
+
+            systemctl --user daemon-reload
+            systemctl --user enable --now venu.service
+
+          The bundled unit uses ExecStart=%h/.local/bin/venu, which matches this
+          layout. For a system-wide install use the RPM instead: it rewrites
+          ExecStart to /usr/bin/venu.
+
+          Refresh the desktop, icon and KDE service caches afterwards:
+
+            update-desktop-database ~/.local/share/applications
+            gtk-update-icon-cache -q -t ~/.local/share/icons/hicolor
+            kbuildsycoca6
+
+          Venu is MIT licensed. Upstream Windows app by Nakul Srivastava:
+          https://github.com/imnakul/venu---Dynamic-Notch-for-Windows
+          EOF
+
+          find "dist/${stage}" -type f | sort
+
+      - name: Create the tarball
+        run: |
+          set -euo pipefail
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          rm -rf "dist/${STAGE}"
+          sha256sum "dist/${STAGE}.tar.gz"
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tarball
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish release
+    needs: [rpm, tarball]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List assets
+        run: ls -l artifacts
+
+      - name: Write SHA256SUMS
+        working-directory: artifacts
+        run: |
+          set -euo pipefail
+          sha256sum ./*.rpm ./*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Sign assets (optional)
+        working-directory: artifacts
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GPG_PRIVATE_KEY:-}" ]; then
+            echo "::notice::GPG_PRIVATE_KEY is not set; publishing unsigned artifacts with SHA256SUMS. Document the signing key in the release notes when you add one."
+            exit 0
+          fi
+          printf '%s\n' "${GPG_PRIVATE_KEY}" | gpg --batch --import
+          for f in ./*.rpm ./*.tar.gz SHA256SUMS; do
+            if [ -n "${GPG_PASSPHRASE:-}" ]; then
+              gpg --batch --yes --pinentry-mode loopback \
+                --passphrase "${GPG_PASSPHRASE}" --armor --detach-sign "$f"
+            else
+              gpg --batch --yes --armor --detach-sign "$f"
+            fi
+          done
+          ls -l ./*.asc
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && github.event.inputs.tag != '')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Venu ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            artifacts/*.rpm
+            artifacts/*.tar.gz
+            artifacts/SHA256SUMS
+            artifacts/*.asc

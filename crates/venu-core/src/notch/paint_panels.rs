@@ -545,8 +545,18 @@ impl Painter {
         }
 
         let column = geom::media_text_column(body);
-        let [prev, _, _] = geom::media_transport_buttons(body);
-        let buttons_top = prev.1 - 15.0;
+        // The same rect the window hit-tests: the painter draws the track and
+        // the timestamps across this span, so a click maps onto the line.
+        let timeline = geom::media_timeline(body);
+        let timeline_hot = state
+            .hot
+            .is_some_and(|target| target.hit == layout::Hit::MediaSeek);
+        let timeline_spec = TimelineSpec {
+            left: timeline.left,
+            right: timeline.right,
+            cy: (timeline.top + timeline.bottom) * 0.5,
+            alpha,
+        };
 
         if stacked {
             let mut y = art.bottom + 12.0;
@@ -579,19 +589,7 @@ impl Painter {
                     },
                 );
             }
-            let line_y = buttons_top - 12.0;
-            let inset = ((column.right - column.left) * 0.12).min(56.0);
-            self.paint_timeline(
-                r,
-                cfg,
-                now,
-                TimelineSpec {
-                    left: column.left + inset,
-                    right: column.right - inset,
-                    cy: line_y,
-                    alpha,
-                },
-            );
+            self.paint_timeline(r, cfg, now, timeline_spec, timeline_hot);
         } else {
             let mut y = column.top + 2.0;
             y += self.label(
@@ -624,17 +622,7 @@ impl Painter {
                     },
                 );
             }
-            self.paint_timeline(
-                r,
-                cfg,
-                now,
-                TimelineSpec {
-                    left: column.left,
-                    right: column.right,
-                    cy: buttons_top - 12.0,
-                    alpha,
-                },
-            );
+            self.paint_timeline(r, cfg, now, timeline_spec, timeline_hot);
         }
 
         self.paint_media_controls(r, cfg, body, now.is_playing, alpha);
@@ -665,6 +653,7 @@ impl Painter {
         cfg: &AppConfig,
         now: &MediaSnapshot,
         spec: TimelineSpec,
+        hovered: bool,
     ) {
         let TimelineSpec {
             left,
@@ -717,22 +706,25 @@ impl Painter {
         if track_right - track_left < 20.0 {
             return;
         }
-        let track = Rect::new(track_left, cy - 1.5, track_right, cy + 1.5);
-        self.fill_rrect(r, track, 1.5, theme::fade(self.pal.well, alpha * 2.2));
+        // The visible line stays thin; hovering thickens it so the narrow
+        // strip reads as a control instead of decoration.
+        let half = if hovered { 2.25 } else { 1.5 };
+        let track = Rect::new(track_left, cy - half, track_right, cy + half);
+        self.fill_rrect(r, track, half, theme::fade(self.pal.well, alpha * 2.2));
         let fraction = (position / duration).clamp(0.0, 1.0) as f32;
         let filled_right = track_left + (track_right - track_left) * fraction;
         if filled_right > track_left + 1.0 {
             self.fill_rrect(
                 r,
                 Rect::new(track.left, track.top, filled_right, track.bottom),
-                1.5,
+                half,
                 theme::fade(cfg.notch.accent, alpha),
             );
             self.dot(
                 r,
                 filled_right,
                 cy,
-                3.5,
+                if hovered { 4.5 } else { 3.5 },
                 theme::fade(self.pal.text_hi, alpha),
             );
         }

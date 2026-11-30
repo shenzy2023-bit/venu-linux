@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.github.imnakul.Venu</id>
+  <!-- AppStream component IDs must be reverse-DNS and lowercase; the launchable
+       below stays venu.desktop because that is the installed desktop file name
+       that KDE Custom Shortcuts and the systemd unit reference. -->
+  <id>io.github.imnakul.venu</id>
   <metadata_license>MIT</metadata_license>
   <project_license>MIT</project_license>
 
@@ -44,6 +47,11 @@
   </developer>
 
   <content_rating type="oars-1.1"/>
+
+  <!-- No <screenshots> block on purpose: AppStream requires absolute https URLs
+       for screen captures, and this port has no public artifact host yet. Add
+       one only together with real, uploaded images (README screenshots live in
+       docs/images/ but are not published). -->
 
   <releases>
     <release version="0.6.1" date="2026-11-20">

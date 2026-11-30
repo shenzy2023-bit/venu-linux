@@ -8,15 +8,20 @@ use venu_core::config::{
 };
 use venu_core::i18n::Language;
 use venu_core::notch::geom::NotchShape;
+use venu_core::notch::icons::IconKind;
 use venu_core::notch::layout::{self, PodKind, Rect};
 use venu_core::notch::menu::{glyph as menu_glyph, Half, MenuCommand, MenuRow, MenuView};
 use venu_core::notch::notify::{self, NotificationLevel, ProviderUsage, RateWindow, UsageStore};
 use venu_core::notch::paint::{
-    Clock, PaintArgs, PaintInputs, Painter, PodDraw, Scene, SegmentDraw, StatsView, ToggleStates,
+    Clock, PaintArgs, PaintInputs, Painter, PluginSlideView, PodDraw, Scene, SegmentDraw,
+    StatsView, ToggleStates,
 };
 use venu_core::notch::state::NotchState;
 use venu_core::notch::{calendar, shelf, timer};
 use venu_core::platform::{ImageData, MediaSnapshot};
+use venu_core::plugin::{
+    BadgeTone, ButtonStyle, PluginId, PluginPill, PluginResponse, PluginStatus, WidgetNode,
+};
 use venu_platform_linux::renderer::LinuxRenderer;
 
 /// The bundled face the hermetic renderer ships. Golden renders must resolve
@@ -1662,4 +1667,171 @@ fn golden_retract_reveal_bloom() {
         (EXPANDED_W / 2, 110),
         (4, 4),
     );
+}
+
+// ---------------------------------------------------------------------------
+// Plugin slide goldens. A plugin panel is the one face whose height the
+// manifest asks for (`preferred_height: 340`), and the approved layout stacks a
+// context row, three metric tiles, a progress bar and two forecast rows: at the
+// built-in 240 px slab the last rows would be clipped. These two use a taller
+// shape, and a three-slide deck so the carousel's pagination dots sit under the
+// panel exactly as they do in the approved design. Hermetic renderer, bundled
+// face, fixed clock, scale 1 as usual.
+// ---------------------------------------------------------------------------
+
+const PLUGIN_W: u32 = 640;
+const PLUGIN_H: u32 = 330;
+
+fn plugin_shape(win_w: f32) -> NotchShape {
+    let cx = win_w * 0.5;
+    NotchShape {
+        left: cx - 260.0,
+        top: 0.0,
+        right: cx + 260.0,
+        bottom: 305.0,
+        radius_top: 0.0,
+        radius_bottom: 24.0,
+        flare: 14.0,
+    }
+}
+
+/// The approved `weather-demo` panel: context line, action button, three
+/// metric tiles, disk progress and a two-day forecast.
+fn weather_panel() -> Vec<WidgetNode> {
+    vec![
+        WidgetNode::Row {
+            gap: Some(10.0),
+            children: vec![
+                WidgetNode::Heading {
+                    text: "Today".to_string(),
+                },
+                WidgetNode::Badge {
+                    text: "Istanbul \u{00B7} metric".to_string(),
+                    tone: BadgeTone::Neutral,
+                },
+                WidgetNode::Button {
+                    id: "refresh".to_string(),
+                    label: "Refresh".to_string(),
+                    icon: Some("refresh".to_string()),
+                    style: ButtonStyle::Default,
+                },
+            ],
+        },
+        WidgetNode::Row {
+            gap: Some(8.0),
+            children: vec![
+                WidgetNode::Metric {
+                    label: "TEMP".to_string(),
+                    value: "18".to_string(),
+                    unit: Some("\u{00B0}C".to_string()),
+                },
+                WidgetNode::Metric {
+                    label: "HUMIDITY".to_string(),
+                    value: "62".to_string(),
+                    unit: Some("%".to_string()),
+                },
+                WidgetNode::Metric {
+                    label: "WIND".to_string(),
+                    value: "14".to_string(),
+                    unit: Some("km/h".to_string()),
+                },
+            ],
+        },
+        WidgetNode::Progress {
+            label: "Disk /".to_string(),
+            fraction: 0.42,
+        },
+        WidgetNode::ListItem {
+            title: "Tomorrow".to_string(),
+            subtitle: Some("20\u{00B0} / 13\u{00B0} Sunny".to_string()),
+            trailing: None,
+            action_id: None,
+        },
+        WidgetNode::ListItem {
+            title: "Tuesday".to_string(),
+            subtitle: Some("17\u{00B0} / 11\u{00B0} Light Rain".to_string()),
+            trailing: None,
+            action_id: None,
+        },
+    ]
+}
+
+fn weather_response() -> PluginResponse {
+    PluginResponse {
+        status: Some(PluginStatus::Ok),
+        pill: Some(PluginPill {
+            icon: Some("sparkle".to_string()),
+            title: "Weather Demo".to_string(),
+            subtitle: Some("Istanbul".to_string()),
+            badge: Some("18\u{00B0}".to_string()),
+            accent: None,
+        }),
+        panel: weather_panel(),
+        ..PluginResponse::default()
+    }
+}
+
+fn render_plugin_golden(filename: &str, view: PluginSlideView<'_>) {
+    let mut cfg = golden_config();
+    // Three slots so the pagination dots (first slot active) are part of the
+    // frame; the plugin replaces the face of whichever slide owns the stage.
+    cfg.notch.set_deck(
+        vec![SlideKind::Status, SlideKind::Clock, SlideKind::Media],
+        |_| true,
+    );
+
+    let mut state = NotchState::new(&cfg);
+    state.expand.set(1.0);
+    state.active = 0;
+    state.carousel.set(0.0);
+
+    let shape = plugin_shape(PLUGIN_W as f32);
+    let scene = Scene::default();
+    let inputs = PaintInputs {
+        plugin_slide: Some(view),
+        clock_override: Some(fixed_test_clock()),
+        ..Default::default()
+    };
+
+    let renderer = paint_notch((PLUGIN_W, PLUGIN_H), &cfg, &state, shape, &scene, &inputs);
+    save_and_assert_golden(
+        &renderer,
+        filename,
+        PLUGIN_W,
+        PLUGIN_H,
+        (PLUGIN_W / 2, 110),
+        (4, 4),
+    );
+}
+
+#[test]
+fn golden_plugin_panel() {
+    let id = PluginId::parse("weather-demo").expect("valid plugin id");
+    let response = weather_response();
+    let view = PluginSlideView {
+        id: &id,
+        title: "Weather Demo",
+        icon: Some(IconKind::Sparkle),
+        response: Some(&response),
+        last_error: None,
+        consecutive_failures: 0,
+    };
+
+    render_plugin_golden("golden_plugin_panel.png", view);
+}
+
+#[test]
+fn golden_plugin_error() {
+    let id = PluginId::parse("weather-demo").expect("valid plugin id");
+    let response = weather_response();
+    let view = PluginSlideView {
+        id: &id,
+        title: "Weather Demo",
+        icon: Some(IconKind::Sparkle),
+        response: Some(&response),
+        last_error: Some("Plugin weather-demo did not respond within 3000ms (exit 1)"),
+        consecutive_failures: 2,
+    };
+
+    render_plugin_golden("golden_plugin_error.png", view);
 }

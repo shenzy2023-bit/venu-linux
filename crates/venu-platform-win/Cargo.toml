@@ -1,8 +1,9 @@
 [package]
 name = "venu-platform-win"
-version = "0.6.1"
+version.workspace = true
 edition = "2021"
-license = "MIT"
+license.workspace = true
+rust-version.workspace = true
 description = "Windows platform backend for Venu (Win32, Direct2D, DirectWrite, WinRT)."
 
 [dependencies]

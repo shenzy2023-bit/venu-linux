@@ -582,6 +582,8 @@ pub enum Hit {
     Pill(u8),
     /// Now Playing: previous, play/pause, next.
     Media(u8),
+    /// Now Playing: the seekable timeline strip.
+    MediaSeek,
     /// Focus timer: reset, start/pause, skip.
     Timer(u8),
     /// A Quick Toggles tile.
@@ -604,6 +606,9 @@ pub enum Hit {
     UsagePage(i8),
     /// Bottom pagination dot for jumping directly to a slide.
     SlideDot(usize),
+    /// A plugin widget: the action id a button or list row sends back to the
+    /// plugin that drew it.
+    PluginAction(u16),
 }
 
 /// How many AI Usage provider cards fit cleanly on one page inside `body`.

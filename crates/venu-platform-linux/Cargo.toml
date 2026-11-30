@@ -1,8 +1,9 @@
 [package]
 name = "venu-platform-linux"
-version = "0.6.1"
+version.workspace = true
 edition = "2021"
-license = "MIT"
+license.workspace = true
+rust-version.workspace = true
 description = "Native Linux (KDE Plasma 6 Wayland) platform backend for Venu Dynamic Notch."
 
 [features]

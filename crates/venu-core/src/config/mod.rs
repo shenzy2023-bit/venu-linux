@@ -67,6 +67,9 @@ pub struct AppConfig {
     /// Interface language (`"en"` or `"tr"`).
     #[serde(default)]
     pub language: crate::i18n::Language,
+    /// Third-party plugins: master switch, disabled ids, per-plugin settings.
+    #[serde(default)]
+    pub plugins: PluginConfig,
 }
 
 fn default_phrase_spacing() -> u32 {
@@ -96,6 +99,7 @@ impl Default for AppConfig {
             settings_window: SettingsWindowConfig::default(),
             launch_on_startup: false,
             language: crate::i18n::Language::En,
+            plugins: PluginConfig::default(),
         }
     }
 }
@@ -693,6 +697,39 @@ mod tests {
         assert_eq!(tr_cfg.language, crate::i18n::Language::Tr);
     }
 
+    #[test]
+    fn configs_written_before_plugins_existed_load_with_plugins_enabled() {
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        let root = value.as_object_mut().unwrap();
+        assert!(
+            root.remove("plugins").is_some(),
+            "plugins are serialised today"
+        );
+
+        // The old file: everything else, no `plugins` key at all.
+        let decoded: AppConfig = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.plugins, PluginConfig::default());
+        assert!(decoded.plugins.enabled, "plugins default to on");
+        assert!(decoded.plugins.disabled_ids.is_empty());
+        assert!(decoded.plugins.settings.is_empty());
+
+        // The next save writes the block back.
+        let saved = serde_json::to_value(&decoded).unwrap();
+        assert!(saved.get("plugins").is_some());
+
+        // A file that already has the block keeps every answer.
+        let mut custom = AppConfig::default();
+        custom.plugins.enabled = false;
+        custom.plugins.disabled_ids = vec!["weather".to_string()];
+        custom.plugins.settings.insert(
+            "music".to_string(),
+            std::collections::BTreeMap::from([("source".to_string(), serde_json::json!("local"))]),
+        );
+        let round_trip: AppConfig =
+            serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert_eq!(round_trip.plugins, custom.plugins);
+    }
+
     fn scratch_config_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "venu-config-{label}-{}-{}",
@@ -771,6 +808,48 @@ mod tests {
 
         // A missing file simply reports "nothing to read".
         assert!(read_existing_config(&base.join("missing.json")).is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn config_with_unknown_top_level_keys_still_loads_and_keeps_known_values() {
+        // Forward compatibility: a config written by a newer Venu may carry keys
+        // this build has never heard of. `AppConfig` has no
+        // `deny_unknown_fields`, so those keys must be tolerated on load (the
+        // user keeps their settings instead of being reset to defaults) and
+        // dropped on the next save.
+        let base = scratch_config_dir("unknown-keys");
+        let path = base.join("venu").join("config.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        let root = value.as_object_mut().unwrap();
+        root.insert(
+            "weather_slide".to_string(),
+            serde_json::json!({ "enabled": true, "city": "Istanbul" }),
+        );
+        root.insert("paint_engine".to_string(), serde_json::json!("v3"));
+        root.insert("thickness".to_string(), serde_json::json!(52));
+        fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+        let loaded = match read_existing_config(&path) {
+            Some(Ok(config)) => config,
+            other => panic!("unknown keys must not fail the load, got {other:?}"),
+        };
+        assert_eq!(loaded.thickness, 52, "known keys still apply");
+        assert_eq!(loaded.text, AppConfig::default().text);
+        assert_eq!(loaded.language, crate::i18n::Language::En);
+
+        let saved = serde_json::to_value(&loaded).unwrap();
+        assert!(
+            saved.get("weather_slide").is_none(),
+            "unknown keys are dropped"
+        );
+        assert!(
+            saved.get("paint_engine").is_none(),
+            "unknown keys are dropped"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

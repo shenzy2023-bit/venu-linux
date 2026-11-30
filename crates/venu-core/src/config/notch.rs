@@ -5,6 +5,7 @@ use super::{
     MediaConfig, NotificationConfig, RetractConfig, ScrollPages, ShelfConfig, TimerConfig,
     UsageConfig,
 };
+use crate::plugin::PluginId;
 
 // ---------------------------------------------------------------------------
 // Notch
@@ -205,6 +206,87 @@ impl SlideKind {
             (Language::Tr, SlideKind::Shelf) => "Raf",
             (Language::Tr, SlideKind::Clipboard) => "Pano",
         }
+    }
+}
+
+/// A face in the notch's deck: one of Venu's own slides, or one a plugin
+/// contributes.
+///
+/// Serialised as the slide's own name (`"Clock"`) for built-ins, so configs
+/// written before plugins existed keep loading unchanged, and as
+/// `"plugin:<id>"` for plugin faces.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SlideId {
+    Builtin(SlideKind),
+    Plugin(PluginId),
+}
+
+impl SlideId {
+    /// Prefix that marks a plugin's own face.
+    pub const PLUGIN_PREFIX: &'static str = "plugin:";
+
+    pub fn builtin(kind: SlideKind) -> Self {
+        Self::Builtin(kind)
+    }
+
+    pub fn plugin(id: PluginId) -> Self {
+        Self::Plugin(id)
+    }
+
+    /// The built-in slide, when this is one.
+    pub fn as_builtin(&self) -> Option<SlideKind> {
+        match self {
+            Self::Builtin(kind) => Some(*kind),
+            Self::Plugin(_) => None,
+        }
+    }
+
+    /// The plugin id, when this is a plugin's face.
+    pub fn plugin_id(&self) -> Option<&PluginId> {
+        match self {
+            Self::Plugin(id) => Some(id),
+            Self::Builtin(_) => None,
+        }
+    }
+
+    pub fn is_plugin(&self) -> bool {
+        matches!(self, Self::Plugin(_))
+    }
+}
+
+impl From<SlideKind> for SlideId {
+    fn from(kind: SlideKind) -> Self {
+        Self::Builtin(kind)
+    }
+}
+
+impl From<PluginId> for SlideId {
+    fn from(id: PluginId) -> Self {
+        Self::Plugin(id)
+    }
+}
+
+impl Serialize for SlideId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Builtin(kind) => kind.serialize(serializer),
+            Self::Plugin(id) => serializer.serialize_str(&format!("{}{id}", Self::PLUGIN_PREFIX)),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SlideId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        if let Some(rest) = raw.strip_prefix(Self::PLUGIN_PREFIX) {
+            let id = PluginId::parse(rest).map_err(serde::de::Error::custom)?;
+            return Ok(Self::Plugin(id));
+        }
+        // Built-ins keep the spelling `SlideKind` has always serialised to.
+        let kind = SlideKind::deserialize(serde::de::value::StrDeserializer::<D::Error>::new(
+            raw.as_str(),
+        ))?;
+        Ok(Self::Builtin(kind))
     }
 }
 
@@ -799,5 +881,110 @@ impl NotchConfig {
         } else if self.default_collapsed == CollapsedMode::Stats {
             self.default_collapsed = CollapsedMode::LastActive;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_builtin_slide_id_keeps_the_name_the_slide_always_had() {
+        for kind in SlideKind::ALL {
+            let id = SlideId::Builtin(kind);
+            let encoded = serde_json::to_value(&id).unwrap();
+            assert_eq!(
+                encoded,
+                serde_json::to_value(kind).unwrap(),
+                "{kind:?} must serialise exactly as before"
+            );
+            let decoded: SlideId = serde_json::from_value(encoded).unwrap();
+            assert_eq!(decoded, id);
+        }
+
+        // The strings an existing config.json already holds.
+        for (json, kind) in [
+            ("\"Clock\"", SlideKind::Clock),
+            ("\"Media\"", SlideKind::Media),
+            ("\"Usage\"", SlideKind::Usage),
+            ("\"Clipboard\"", SlideKind::Clipboard),
+        ] {
+            let decoded: SlideId = serde_json::from_str(json).unwrap();
+            assert_eq!(decoded, SlideId::Builtin(kind));
+        }
+    }
+
+    #[test]
+    fn a_plugin_slide_id_is_prefixed_and_round_trips() {
+        let id = SlideId::Plugin(PluginId::parse("weather").unwrap());
+        assert_eq!(
+            serde_json::to_value(&id).unwrap(),
+            serde_json::json!("plugin:weather")
+        );
+        let decoded: SlideId = serde_json::from_str("\"plugin:weather\"").unwrap();
+        assert_eq!(decoded, id);
+        assert_eq!(decoded.plugin_id().map(PluginId::as_str), Some("weather"));
+        assert_eq!(decoded.as_builtin(), None);
+        assert!(decoded.is_plugin());
+    }
+
+    #[test]
+    fn a_deck_of_slide_ids_mixes_builtins_and_plugins() {
+        let raw = r#"["Clock","plugin:weather","Media","plugin:music"]"#;
+        let deck: Vec<SlideId> = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            deck,
+            vec![
+                SlideId::Builtin(SlideKind::Clock),
+                SlideId::Plugin(PluginId::parse("weather").unwrap()),
+                SlideId::Builtin(SlideKind::Media),
+                SlideId::Plugin(PluginId::parse("music").unwrap()),
+            ]
+        );
+        assert_eq!(
+            serde_json::to_string(&deck).unwrap(),
+            r#"["Clock","plugin:weather","Media","plugin:music"]"#
+        );
+    }
+
+    #[test]
+    fn a_slide_id_refuses_unknown_slides_and_bad_plugin_ids() {
+        for bad in [
+            "\"Nope\"",
+            "\"clock\"",
+            "\"\"",
+            "\"plugin:\"",
+            "\"plugin:Weather\"",
+            "\"plugin:../escape\"",
+            "\"plugin:wea ther\"",
+            "7",
+        ] {
+            assert!(
+                serde_json::from_str::<SlideId>(bad).is_err(),
+                "{bad} should not deserialize"
+            );
+        }
+    }
+
+    #[test]
+    fn slide_id_helpers_convert_both_ways() {
+        assert_eq!(
+            SlideId::from(SlideKind::Timer),
+            SlideId::Builtin(SlideKind::Timer)
+        );
+        assert_eq!(
+            SlideId::from(PluginId::parse("weather").unwrap()),
+            SlideId::Plugin(PluginId::parse("weather").unwrap())
+        );
+        assert_eq!(
+            SlideId::builtin(SlideKind::Shelf).as_builtin(),
+            Some(SlideKind::Shelf)
+        );
+        assert!(!SlideId::builtin(SlideKind::Shelf).is_plugin());
+        assert_eq!(SlideId::builtin(SlideKind::Shelf).plugin_id(), None);
+        assert_eq!(
+            SlideId::plugin(PluginId::parse("weather").unwrap()).as_builtin(),
+            None
+        );
     }
 }

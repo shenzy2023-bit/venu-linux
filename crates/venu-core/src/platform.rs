@@ -263,12 +263,19 @@ pub struct MediaSnapshot {
     pub duration_secs: u64,
 }
 
-/// Media session provider and transport controls (SMTC on Windows, MPRIS2 on Linux).
+/// Media session provider and transport controls (SMTC on Windows, MPRIS2 on
+/// Linux).
 pub trait MediaProvider {
     fn snapshot(&self) -> MediaSnapshot;
     fn play_pause(&mut self);
     fn next_track(&mut self);
     fn prev_track(&mut self);
+
+    /// Jump to an absolute position on the current track.
+    ///
+    /// Defaults to doing nothing: seeking needs the backend to own the
+    /// position, and a backend that cannot seek should not pretend it did.
+    fn set_position_secs(&mut self, _secs: u64) {}
 }
 
 /// Native OS notification listener / forwarder.

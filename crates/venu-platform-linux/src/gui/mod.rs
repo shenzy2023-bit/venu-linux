@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use venu_core::config::AppConfig;
-use venu_core::i18n::{Language, SettingsChromeStrings};
+use venu_core::i18n::{Language, PluginSettingsStrings, SettingsChromeStrings};
 
 pub mod color_picker;
 pub mod control_pages;
@@ -22,6 +22,7 @@ mod page_edge;
 mod page_flash;
 mod page_general;
 mod page_notifications;
+mod page_plugins;
 mod page_prefs;
 mod page_slides;
 mod page_usage;
@@ -273,6 +274,7 @@ enum Icon {
     Bell,
     Monitor,
     Bolt,
+    Plug,
     Gear,
 }
 
@@ -331,6 +333,11 @@ pub(super) struct PageCtx<'a> {
     pub(super) preview: &'a mut wallpaper::PreviewCache,
     /// Which shortcut is listening for keys, by its index.
     pub(super) recording_hotkey: &'a mut Option<usize>,
+    /// The plugins found on disk, kept between frames by the Plugins page.
+    ///
+    /// Restricted to the settings window's own modules: `PluginCache` is a
+    /// page detail, not part of the crate's surface.
+    pub(in crate::gui) plugins: &'a mut page_plugins::PluginCache,
 }
 
 /// The rail, top to bottom. Order here is order on screen.
@@ -641,11 +648,31 @@ const PAGES: &[Page] = &[
     },
     Page {
         group: Group::App,
+        // The page's own strings live in `PluginSettingsStrings`, so the rail
+        // and the body cannot disagree about what the page is called.
+        title: PluginSettingsStrings::for_lang(Language::En).page_title,
+        title_tr: PluginSettingsStrings::for_lang(Language::Tr).page_title,
+        blurb: PluginSettingsStrings::for_lang(Language::En).blurb,
+        blurb_tr: PluginSettingsStrings::for_lang(Language::Tr).blurb,
+        icon: Icon::Plug,
+        tabs: &[Tab {
+            title: PluginSettingsStrings::for_lang(Language::En).page_title,
+            title_tr: PluginSettingsStrings::for_lang(Language::Tr).page_title,
+            keywords: "plugins plugin extensions add-ons plugin host enable disable installed \
+                       folder directory open reload rescan script poll push daemon interval \
+                       settings reset defaults",
+            keywords_tr: "eklenti eklentiler eklenti motoru etkinle\u{015f}tir devre d\u{0131}\u{015f}\u{0131} \
+                          y\u{00fc}kl\u{00fc} klas\u{00f6}r yenile tara betik ayar s\u{0131}f\u{0131}rla",
+            draw: SettingsApp::page_plugins,
+        }],
+    },
+    Page {
+        group: Group::App,
         title: "Preferences",
         title_tr: "Tercihler",
-        blurb: "The settings window itself, starting with your desktop session, language, and \
-                where your settings are kept.",
-        blurb_tr: "Ayarlar penceresi, dil se\u{00e7}imi, oturum ba\u{015f}lang\u{0131}c\u{0131} ve yap\u{0131}land\u{0131}rma dosyas\u{0131}.",
+        blurb: "The settings window itself, starting with your desktop session, language, where \
+                your settings are kept, and how to back them up or start over.",
+        blurb_tr: "Ayarlar penceresi, dil se\u{00e7}imi, oturum ba\u{015f}lang\u{0131}c\u{0131}, yap\u{0131}land\u{0131}rma dosyas\u{0131} ve ayarlar\u{0131} yedekleme ya da s\u{0131}f\u{0131}rlama.",
         icon: Icon::Gear,
         tabs: &[
             Tab {
@@ -666,8 +693,11 @@ const PAGES: &[Page] = &[
             Tab {
                 title: "Storage",
                 title_tr: "Depolama",
-                keywords: "settings file path config json copy",
-                keywords_tr: "ayar dosyas\u{0131} yol yap\u{0131}land\u{0131}rma json kopyala",
+                keywords: "settings file path config json copy backup export import restore \
+                           reset defaults",
+                keywords_tr: "ayar dosyas\u{0131} yol yap\u{0131}land\u{0131}rma json kopyala yedek \
+                              d\u{0131}\u{015f}a aktar i\u{00e7}e aktar geri y\u{00fc}kle s\u{0131}f\u{0131}rla \
+                              varsay\u{0131}lan",
                 draw: SettingsApp::tab_prefs_storage,
             },
         ],
@@ -721,6 +751,9 @@ pub struct SettingsApp {
     /// Decoded wallpaper, kept between frames so the preview does not re-read
     /// the file sixty times a second.
     preview: wallpaper::PreviewCache,
+    /// The plugins found on disk. Only the Plugins page reads it, but it lives
+    /// here so the list survives switching tabs and pages.
+    plugin_cache: page_plugins::PluginCache,
     /// Whether the window is on screen. Venu is a tray app: most of the time
     /// this is false, and a hidden window has nothing worth redrawing.
     on_screen: bool,
@@ -794,6 +827,7 @@ impl SettingsApp {
             slide_from: Vec2::ZERO,
             palette: None,
             preview: wallpaper::PreviewCache::new(),
+            plugin_cache: page_plugins::PluginCache::new(),
             on_screen,
             query: String::new(),
             blurred: None,
@@ -1932,6 +1966,7 @@ impl eframe::App for SettingsApp {
                                     temp_text: &mut self.temp_text,
                                     preview: &mut self.preview,
                                     recording_hotkey: &mut self.recording_hotkey,
+                                    plugins: &mut self.plugin_cache,
                                 };
                                 (page.tabs[tab].draw)(ui, &mut cx);
                                 ui.add_space(28.0);
@@ -1942,6 +1977,11 @@ impl eframe::App for SettingsApp {
         let after = (self.active, self.tabs[self.active]);
         if after != before {
             self.slide = 0.0;
+            // A page change may be arriving on Plugins, whose list should
+            // reflect what is on disk right now rather than what it was five
+            // seconds ago. Rescanning costs a few file reads and only happens
+            // on a click.
+            self.plugin_cache.invalidate();
             self.slide_from = if after.0 != before.0 {
                 Vec2::new(0.0, 1.0)
             } else if after.1 > before.1 {
@@ -2092,6 +2132,14 @@ fn paint_icon(painter: &egui::Painter, icon: Icon, center: egui::Pos2, color: Co
             for i in 0..pts.len() {
                 painter.line_segment([pts[i], pts[(i + 1) % pts.len()]], stroke);
             }
+        }
+        Icon::Plug => {
+            // A two-pin plug: body, prongs above it, lead below.
+            let body = Rect::from_center_size(center + egui::vec2(0.0, 0.6), egui::vec2(9.0, 7.0));
+            painter.rect_stroke(body, Rounding::same(2.0), stroke);
+            painter.line_segment([p(cx - 2.4, cy - 2.9), p(cx - 2.4, cy - 5.4)], stroke);
+            painter.line_segment([p(cx + 2.4, cy - 2.9), p(cx + 2.4, cy - 5.4)], stroke);
+            painter.line_segment([p(cx, cy + 4.1), p(cx, cy + 5.8)], stroke);
         }
         Icon::Gear => {
             painter.circle_stroke(center, 3.8, stroke);

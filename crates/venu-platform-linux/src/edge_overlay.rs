@@ -29,9 +29,8 @@ use venu_core::edge_overlay::{
 use venu_core::notch::layout::Rect;
 use venu_core::platform::{FontWeight, Renderer2D, TextAlign, TextStyle, TextVAlign};
 
-use crate::flash::{buffer_scale, buffer_size, render_scale, resolve_scale};
+use crate::flash::{buffer_scale, buffer_size, render_scale, resolve_scale, OverlayDispatch};
 use crate::renderer::LinuxRenderer;
-use crate::window::LinuxAppLoop;
 
 /// Render one frame of an edge marquee strip at 1x into `renderer`, returning
 /// the single-phrase advance width (used as the wrap period for continuous
@@ -187,12 +186,12 @@ fn edge_anchor(edge: Edge) -> Anchor {
     }
 }
 
-fn configure_layer_geometry(
+fn configure_layer_geometry<D: OverlayDispatch>(
     layer: &LayerSurface,
     edge: Edge,
     config: &AppConfig,
     compositor: &CompositorState,
-    qh: &QueueHandle<LinuxAppLoop>,
+    qh: &QueueHandle<D>,
 ) {
     let rect = compute_strip_rect(edge, 1920, 1080, config.padding, config.thickness);
     let thick = if edge.is_vertical() {
@@ -262,14 +261,14 @@ struct EdgeStripSurface {
 }
 
 impl EdgeStripSurface {
-    fn create(
+    fn create<D: OverlayDispatch>(
         edge: Edge,
         config: &AppConfig,
         compositor: &CompositorState,
         layer_shell: &LayerShell,
         shm: &Shm,
         output: Option<&wl_output::WlOutput>,
-        qh: &QueueHandle<LinuxAppLoop>,
+        qh: &QueueHandle<D>,
     ) -> Result<Self, String> {
         let wl_surface = compositor.create_surface(qh);
         let layer = layer_shell.create_layer_surface(
@@ -314,11 +313,11 @@ impl EdgeStripSurface {
         self.scale = 0.0;
     }
 
-    fn draw(
+    fn draw<D: OverlayDispatch>(
         &mut self,
         renderer: &mut LinuxRenderer,
         config: &AppConfig,
-        qh: &QueueHandle<LinuxAppLoop>,
+        qh: &QueueHandle<D>,
     ) {
         if !self.configured || self.frame_pending || self.width == 0 || self.height == 0 {
             self.needs_redraw = true;
@@ -426,14 +425,14 @@ impl EdgeOverlayManager {
 
     /// Synchronize active Wayland strip surfaces with `config` and trigger
     /// redraws when configuration changes.
-    pub fn sync(
+    pub fn sync<D: OverlayDispatch>(
         &mut self,
         config: &AppConfig,
         compositor: &CompositorState,
         layer_shell: &LayerShell,
         shm: &Shm,
         output: Option<&wl_output::WlOutput>,
-        qh: &QueueHandle<LinuxAppLoop>,
+        qh: &QueueHandle<D>,
     ) {
         let key = EdgeLayoutKey::of(config);
         let layout_changed = self.layout_key != Some(key);
@@ -485,12 +484,12 @@ impl EdgeOverlayManager {
 
     /// Handle `LayerShellHandler::configure` for an edge strip surface.
     /// Returns `true` if `layer` belonged to this manager.
-    pub fn handle_configure(
+    pub fn handle_configure<D: OverlayDispatch>(
         &mut self,
         layer: &LayerSurface,
         configure: &LayerSurfaceConfigure,
         config: &AppConfig,
-        qh: &QueueHandle<LinuxAppLoop>,
+        qh: &QueueHandle<D>,
     ) -> bool {
         let Some(strip) = self
             .strips
@@ -532,11 +531,11 @@ impl EdgeOverlayManager {
 
     /// Handle `CompositorHandler::frame` for an edge strip surface.
     /// Returns `true` if `surface` belonged to this manager.
-    pub fn on_frame_callback(
+    pub fn on_frame_callback<D: OverlayDispatch>(
         &mut self,
         surface: &wl_surface::WlSurface,
         config: &AppConfig,
-        qh: &QueueHandle<LinuxAppLoop>,
+        qh: &QueueHandle<D>,
     ) -> bool {
         let Some(strip) = self
             .strips

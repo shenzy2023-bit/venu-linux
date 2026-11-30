@@ -206,8 +206,19 @@ impl LinuxTrayIcon {
     /// test environments), the tray degrades gracefully to a no-op stub and
     /// keeps retrying in [`Self::ensure_registered`].
     pub fn new() -> Self {
+        let mut icon = Self::unregistered();
+        icon.ensure_registered();
+        icon
+    }
+
+    /// The exact state [`Self::new`] starts from, built without touching D-Bus.
+    ///
+    /// Split out of [`Self::new`] so the "no handle yet, a registration is
+    /// still owed" contract can be asserted deterministically, whether or not
+    /// the test runner happens to have a live session bus and watcher.
+    fn unregistered() -> Self {
         let (tx, rx) = mpsc::sync_channel(MAX_TRAY_ACTIONS);
-        let mut icon = Self {
+        Self {
             handle: None,
             tx,
             rx,
@@ -218,9 +229,7 @@ impl LinuxTrayIcon {
             click_through: false,
             language: Language::En,
             retry: RetrySchedule::new(),
-        };
-        icon.ensure_registered();
-        icon
+        }
     }
 
     /// Build a tray object carrying the current icon state.
@@ -293,6 +302,16 @@ impl LinuxTrayIcon {
         if let Some(handle) = &self.handle {
             handle.update(|tray| tray.click_through = enabled);
         }
+    }
+
+    /// Whether the StatusNotifierItem still has no handle, i.e. a later
+    /// [`Self::poll_action`] may still register it.
+    ///
+    /// The window loop uses this to keep its one-second wake alive while the
+    /// session is idle: without a wake there is no poll, and without a poll a
+    /// tray that started before plasmashell would never come back.
+    pub fn needs_registration(&self) -> bool {
+        self.handle.is_none()
     }
 
     /// Pop the next queued [`TrayAction`], if any.
@@ -439,6 +458,20 @@ mod tests {
         assert_eq!(icon.width, 1);
         assert_eq!(icon.height, 1);
         assert_eq!(icon.data, vec![255, 10, 20, 30]);
+    }
+
+    #[test]
+    fn needs_registration_is_true_before_the_first_registration() {
+        // `LinuxTrayIcon::new()` starts from this state and only then tries to
+        // spawn the StatusNotifierItem. Asserting on the pre-registration
+        // state keeps the test honest on a machine whose session bus and
+        // `org.kde.StatusNotifierWatcher` are live (where `new()` really does
+        // register and then correctly reports `false`).
+        let icon = LinuxTrayIcon::unregistered();
+        assert!(
+            icon.needs_registration(),
+            "a tray without a handle still owes a registration"
+        );
     }
 
     #[test]

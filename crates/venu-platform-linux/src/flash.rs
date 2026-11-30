@@ -10,9 +10,11 @@ use cosmic_text::SwashContent;
 use smithay_client_toolkit::{
     compositor::{CompositorState, FrameCallbackData, SurfaceData},
     output::OutputData,
+    reexports::protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1,
     shell::{
         wlr_layer::{
             Anchor, KeyboardInteractivity, Layer, LayerShell, LayerSurface, LayerSurfaceConfigure,
+            LayerSurfaceData,
         },
         WaylandSurface,
     },
@@ -22,8 +24,8 @@ use tiny_skia::{
     BlendMode, Color, FillRule, FilterQuality, Paint, Pixmap, PixmapPaint, Stroke, Transform,
 };
 use wayland_client::{
-    protocol::{wl_output, wl_shm, wl_surface},
-    Proxy, QueueHandle,
+    protocol::{wl_callback, wl_output, wl_region, wl_shm, wl_surface},
+    Dispatch, Proxy, QueueHandle,
 };
 
 use venu_core::config::{FlashBackground, FlashConfig, FlashContent, FlashLayout};
@@ -34,7 +36,31 @@ use venu_core::platform::{
 };
 
 use crate::renderer::{blend_premul, rounded_rect_path, LinuxRenderer};
-use crate::window::LinuxAppLoop;
+
+/// Wayland dispatch bound needed to create and drive an overlay surface.
+///
+/// The overlays are generic over the application state `D` instead of naming
+/// `window::LinuxAppLoop`, so `flash` and `edge_overlay` stay leaves of the
+/// module graph instead of importing `window`. The state only has to dispatch
+/// the four object kinds a layer-shell overlay touches: the surface, its input
+/// region, the layer surface itself, and its frame callback.
+pub trait OverlayDispatch:
+    Dispatch<wl_surface::WlSurface, SurfaceData<()>>
+    + Dispatch<wl_region::WlRegion, ()>
+    + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
+    + Dispatch<wl_callback::WlCallback, FrameCallbackData>
+    + 'static
+{
+}
+
+impl<D> OverlayDispatch for D where
+    D: Dispatch<wl_surface::WlSurface, SurfaceData<()>>
+        + Dispatch<wl_region::WlRegion, ()>
+        + Dispatch<zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, LayerSurfaceData>
+        + Dispatch<wl_callback::WlCallback, FrameCallbackData>
+        + 'static
+{
+}
 
 /// Corner radius of the FlashScreen background card.
 pub const BG_RADIUS: f32 = 28.0;
@@ -831,13 +857,13 @@ impl FlashSurface {
             .is_some_and(|l| l.wl_surface() == layer.wl_surface())
     }
 
-    pub fn ensure_mapped(
+    pub fn ensure_mapped<D: OverlayDispatch>(
         &mut self,
         compositor: &CompositorState,
         layer_shell: &LayerShell,
         shm: &Shm,
         output: Option<&wl_output::WlOutput>,
-        qh: &QueueHandle<LinuxAppLoop>,
+        qh: &QueueHandle<D>,
     ) {
         if self.layer.is_some() {
             return;
@@ -893,11 +919,11 @@ impl FlashSurface {
         self.pending_state = Some(state);
     }
 
-    pub fn on_configure(
+    pub fn on_configure<D: OverlayDispatch>(
         &mut self,
         configure: LayerSurfaceConfigure,
         cfg: &FlashConfig,
-        qh: &QueueHandle<LinuxAppLoop>,
+        qh: &QueueHandle<D>,
     ) {
         self.width = NonZeroU32::new(configure.new_size.0).map_or(1920, NonZeroU32::get);
         self.height = NonZeroU32::new(configure.new_size.1).map_or(1080, NonZeroU32::get);
@@ -911,11 +937,11 @@ impl FlashSurface {
         self.frame_pending = false;
     }
 
-    pub fn draw(
+    pub fn draw<D: OverlayDispatch>(
         &mut self,
         cfg: &FlashConfig,
         state: &FlashFrameState,
-        qh: &QueueHandle<LinuxAppLoop>,
+        qh: &QueueHandle<D>,
     ) {
         self.pending_state = Some(*state);
         if !self.configured || self.frame_pending || self.width == 0 || self.height == 0 {

@@ -1,5 +1,7 @@
 //! Wayland pointer/seat handlers and notch click hit-testing.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use smithay_client_toolkit::{
     seat::{
         keyboard::Modifiers,
@@ -14,8 +16,8 @@ use wayland_client::{
 };
 
 use venu_core::config::{InputConfig, MouseTrigger, SlideKind};
-use venu_core::notch::geom::NotchShape;
-use venu_core::notch::layout::{self, Hit, ShelfRow, Target};
+use venu_core::notch::geom::{self, NotchShape};
+use venu_core::notch::layout::{self, Hit, Rect, ShelfRow, Target};
 use venu_core::notch::notify;
 use venu_core::notch::paint::Toggle;
 use venu_core::notch::scene;
@@ -34,6 +36,16 @@ pub(super) const BTN_SIDE: u32 = 0x113;
 pub(super) const BTN_EXTRA: u32 = 0x114;
 pub(super) const BTN_FORWARD: u32 = 0x115;
 pub(super) const BTN_BACK: u32 = 0x116;
+
+/// True while a left-button drag that started on the Now Playing timeline is
+/// still seeking.
+///
+/// The loop's own fields are declared in `window/mod.rs`, and
+/// `NotchState::press` is a click ripple that expires after a few frames, so
+/// neither can hold a drag that lasts longer than the ripple. The latch lives
+/// here, next to the handlers that set and clear it; there is one notch
+/// surface per process, and Wayland delivers the release that clears it.
+static MEDIA_SEEKING: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn matches_mouse_trigger(
     trigger: MouseTrigger,
@@ -64,7 +76,70 @@ pub(super) fn plain_click_opens(input: &InputConfig) -> bool {
 
 impl LinuxAppLoop {
     pub(super) fn target_at(&self, shape: NotchShape, x: f32, y: f32) -> Option<Target> {
-        scene::target_at(&self.cfg, &self.state, shape, self.target_context(), x, y)
+        // A plugin owns the face: its own painted buttons are the panel's
+        // targets, and nothing from the built-in slide underneath is drawn, so
+        // nothing of it may answer either. The pagination dots below the body
+        // are still painted, so they stay reachable.
+        if self.plugin_owns_face() {
+            if !self.state.is_open() {
+                return None;
+            }
+            if let Some(target) = self.plugin_action_at(x, y) {
+                return Some(target);
+            }
+            return self
+                .builtin_target_at(shape, x, y)
+                .filter(|target| matches!(target.hit, Hit::SlideDot(_)));
+        }
+        self.builtin_target_at(shape, x, y)
+    }
+
+    /// The built-in slide's own targets, exactly as the painter lays them out.
+    fn builtin_target_at(&self, shape: NotchShape, x: f32, y: f32) -> Option<Target> {
+        scene::target_at(
+            &self.cfg,
+            &self.state,
+            shape,
+            self.target_context(),
+            &self.media_snapshot,
+            x,
+            y,
+        )
+    }
+
+    /// Whether the open panel is showing Now Playing, the only slide with a
+    /// timeline to drag along.
+    fn media_slide_active(&self) -> bool {
+        self.state.is_open()
+            && self
+                .cfg
+                .notch
+                .effective_slides()
+                .get(self.state.active)
+                .copied()
+                == Some(SlideKind::Media)
+    }
+
+    /// Seek the current track to wherever `x` falls on `rect`.
+    ///
+    /// Returns whether a seek happened: a stream whose length the player never
+    /// reported has nothing to map a pixel onto, so it stays unseekable rather
+    /// than guessing a duration.
+    fn seek_media_to(&mut self, x: f32, rect: Rect) -> bool {
+        let duration = self.media_snapshot.duration_secs;
+        if duration == 0 {
+            return false;
+        }
+        self.media
+            .set_position_secs(scene::seek_seconds(x, rect, duration));
+        true
+    }
+
+    /// The seek strip as it is drawn right now. Recomputed per motion event
+    /// rather than latched: it follows the panel if the open panel reflows
+    /// mid-drag, and it can never disagree with what is on screen.
+    fn media_timeline_rect(&self, shape: NotchShape) -> Rect {
+        geom::media_timeline(geom::slide_body(shape))
     }
 
     fn handle_left_click(&mut self, x: f32, y: f32) {
@@ -212,7 +287,7 @@ impl LinuxAppLoop {
                     let store = notify::provider_usage_store();
                     let visible =
                         notify::visible_providers(&store.read(), &self.cfg.notch.usage.providers);
-                    let body = venu_core::notch::geom::slide_body(shape);
+                    let body = geom::slide_body(shape);
                     let per_page = venu_core::notch::layout::usage_rows_per_page(body).max(1);
                     let total_pages = visible.len().div_ceil(per_page).max(1);
                     let current = self.state.usage_page.min(total_pages - 1);
@@ -226,11 +301,21 @@ impl LinuxAppLoop {
                         (current + 1) % total_pages
                     };
                 }
+                Hit::MediaSeek => {
+                    // Seek on press so a single click jumps, then keep the
+                    // latch set so the motion events of a drag follow.
+                    let seeking = self.seek_media_to(x, target.rect);
+                    MEDIA_SEEKING.store(seeking, Ordering::Relaxed);
+                }
                 Hit::SlideDot(idx) => {
+                    // A dot always means a built-in slide, so it also means the
+                    // plugin slide on screen has to give the face back.
+                    self.active_plugin_id = None;
                     self.state.cancel_edit();
                     self.state
                         .step_slide(idx as i32 - self.state.active as i32, &self.cfg);
                 }
+                Hit::PluginAction(idx) => self.press_plugin_action(idx),
             }
             self.request_redraw();
         } else if self.state.editing {
@@ -302,10 +387,14 @@ impl SeatHandler for LinuxAppLoop {
                 self.keyboard = Some(kb);
             }
         }
-        if capability == Capability::Pointer && self.pointer.is_none() {
-            if let Ok(ptr) = self.seat_state.get_pointer(qh, &seat) {
-                self.pointer = Some(ptr);
+        if capability == Capability::Pointer {
+            if self.pointer.is_none() {
+                if let Ok(ptr) = self.seat_state.get_pointer(qh, &seat) {
+                    self.pointer = Some(ptr);
+                }
             }
+            // A seat with a pointer is also the seat that carries drag-and-drop.
+            self.dnd.attach(&seat, qh);
         }
     }
 
@@ -351,8 +440,21 @@ impl PointerHandler for LinuxAppLoop {
             }
             let pos = (event.position.0 as f32, event.position.1 as f32);
             match event.kind {
-                Enter { .. } | Motion { .. } => {
+                Enter { .. } => {
                     self.cursor = Some(pos);
+                    self.request_redraw();
+                }
+                Motion { .. } => {
+                    self.cursor = Some(pos);
+                    // A drag that began on the timeline keeps seeking, even
+                    // once the cursor leaves the 3 px line it started on.
+                    if self.left_down
+                        && MEDIA_SEEKING.load(Ordering::Relaxed)
+                        && self.media_slide_active()
+                    {
+                        let rect = self.media_timeline_rect(self.current_shape());
+                        self.seek_media_to(pos.0, rect);
+                    }
                     self.request_redraw();
                 }
                 Leave { .. } => {
@@ -364,6 +466,10 @@ impl PointerHandler for LinuxAppLoop {
                     self.cursor = Some(pos);
                     if button == BTN_LEFT {
                         self.left_down = true;
+                        // A new press starts out not seeking, whatever a
+                        // dropped release left behind; the timeline's own
+                        // press sets the latch again below.
+                        MEDIA_SEEKING.store(false, Ordering::Relaxed);
                     } else if button == BTN_RIGHT {
                         self.right_down = true;
                     }
@@ -400,6 +506,9 @@ impl PointerHandler for LinuxAppLoop {
                 Release { button, .. } => {
                     if button == BTN_LEFT {
                         self.left_down = false;
+                        // The drag ends here whatever the cursor did: a latch
+                        // left set would make the next plain hover seek.
+                        MEDIA_SEEKING.store(false, Ordering::Relaxed);
                     } else if button == BTN_RIGHT {
                         self.right_down = false;
                     }
@@ -453,7 +562,7 @@ impl PointerHandler for LinuxAppLoop {
                             if !self.state.is_open() {
                                 self.state.face_override = true;
                             }
-                            self.state.step_slide(steps, &self.cfg);
+                            self.step_carousel(steps);
                             self.request_redraw();
                         }
                     }

@@ -9,7 +9,7 @@ use crate::notch::notify;
 use crate::notch::paint::{PodDraw, Scene, SegmentDraw};
 use crate::notch::state::NotchState;
 use crate::notch::theme;
-use crate::platform::PowerState;
+use crate::platform::{MediaSnapshot, PowerState};
 
 /// Extra hover slop around the notch silhouette, in logical pixels.
 pub const HOVER_SLOP: f32 = 4.0;
@@ -227,11 +227,15 @@ pub fn pod_at(scene: &Scene, x: f32, y: f32) -> Option<layout::PodKind> {
 }
 
 /// Compute all interactive targets on the active slide plus pagination dots.
+///
+/// `media` is the provider's current snapshot: the Now Playing timeline only
+/// becomes a target when it has a length to seek along.
 pub fn hit_targets(
     cfg: &AppConfig,
     state: &NotchState,
     shape: NotchShape,
     ctx: TargetContext,
+    media: &MediaSnapshot,
 ) -> Vec<Target> {
     let mut out = Vec::new();
     let slides = cfg.notch.effective_slides();
@@ -260,6 +264,12 @@ pub fn hit_targets(
         SlideKind::Media => {
             for (i, button) in geom::media_transport_buttons(raw).into_iter().enumerate() {
                 out.push(Target::round(Hit::Media(i as u8), button));
+            }
+            // Seeking needs a known length: without one every pixel would be
+            // a guess, so an open stream is not seekable. The resting pill has
+            // no timeline at all, hence the `is_open` guard.
+            if state.is_open() && media.duration_secs > 0 {
+                out.push(Target::rect(Hit::MediaSeek, geom::media_timeline(raw), 8.0));
             }
         }
         SlideKind::Timer => {
@@ -377,12 +387,36 @@ pub fn target_at(
     state: &NotchState,
     shape: NotchShape,
     ctx: TargetContext,
+    media: &MediaSnapshot,
     x: f32,
     y: f32,
 ) -> Option<Target> {
-    hit_targets(cfg, state, shape, ctx)
+    hit_targets(cfg, state, shape, ctx, media)
         .into_iter()
         .find(|t| t.contains(x, y))
+}
+
+/// Where a pointer at `x` on the timeline lands, in whole seconds.
+///
+/// The mapping is the painted one — a fraction of the drawn track's width,
+/// times the track's length — so the thumb follows the cursor instead of the
+/// cursor chasing the thumb. The hit row also covers the elapsed/total labels,
+/// so the track is inset by the same amount the labels occupy; a click on a
+/// label still clamps to the nearest end.
+pub fn seek_seconds(x: f32, rect: Rect, duration_secs: u64) -> u64 {
+    let width = rect.right - rect.left;
+    if duration_secs == 0 || width <= 0.0 {
+        return 0;
+    }
+    let track_left = rect.left + geom::MEDIA_TRACK_LABEL_INSET;
+    let track_right = rect.right - geom::MEDIA_TRACK_LABEL_INSET;
+    let (track_left, track_right) = if track_right - track_left >= 24.0 {
+        (track_left, track_right)
+    } else {
+        (rect.left, rect.right)
+    };
+    let fraction = ((x - track_left) / (track_right - track_left)).clamp(0.0, 1.0);
+    ((f64::from(fraction) * duration_secs as f64) as u64).min(duration_secs)
 }
 
 /// Format a `PowerState` for the Stats slide readout.
@@ -416,6 +450,18 @@ mod tests {
         state.carousel.set(active as f32);
         state.expand.set(expand);
         state
+    }
+
+    /// A media snapshot a provider would report for a track of `duration`,
+    /// sitting at `position` seconds.
+    fn media_at(position: u64, duration: u64) -> MediaSnapshot {
+        MediaSnapshot {
+            title: "Track".to_string(),
+            has_session: true,
+            position_secs: position,
+            duration_secs: duration,
+            ..MediaSnapshot::default()
+        }
     }
 
     fn split_and_pod_state(cfg: &AppConfig) -> NotchState {
@@ -602,7 +648,7 @@ mod tests {
         let state = state_at(&cfg, 0, 1.0);
         let shape = current_shape(&cfg, &state, 1000.0);
         let ctx = TargetContext::default();
-        let targets = hit_targets(&cfg, &state, shape, ctx);
+        let targets = hit_targets(&cfg, &state, shape, ctx, &MediaSnapshot::default());
 
         for i in 0..3 {
             let target = targets
@@ -611,9 +657,23 @@ mod tests {
                 .expect("media button");
             let cx = (target.rect.left + target.rect.right) * 0.5;
             let cy = (target.rect.top + target.rect.bottom) * 0.5;
-            assert_eq!(target_at(&cfg, &state, shape, ctx, cx, cy), Some(*target));
+            assert_eq!(
+                target_at(&cfg, &state, shape, ctx, &MediaSnapshot::default(), cx, cy),
+                Some(*target)
+            );
         }
-        assert_eq!(target_at(&cfg, &state, shape, ctx, 0.0, 0.0), None);
+        assert_eq!(
+            target_at(
+                &cfg,
+                &state,
+                shape,
+                ctx,
+                &MediaSnapshot::default(),
+                0.0,
+                0.0
+            ),
+            None
+        );
     }
 
     #[test]
@@ -621,7 +681,13 @@ mod tests {
         let cfg = slide_cfg(vec![SlideKind::Timer]);
         let state = state_at(&cfg, 0, 1.0);
         let shape = current_shape(&cfg, &state, 1000.0);
-        let targets = hit_targets(&cfg, &state, shape, TargetContext::default());
+        let targets = hit_targets(
+            &cfg,
+            &state,
+            shape,
+            TargetContext::default(),
+            &MediaSnapshot::default(),
+        );
         assert_eq!(
             targets
                 .iter()
@@ -633,7 +699,13 @@ mod tests {
         let cfg = slide_cfg(vec![SlideKind::Controls]);
         let state = state_at(&cfg, 0, 1.0);
         let shape = current_shape(&cfg, &state, 1000.0);
-        let targets = hit_targets(&cfg, &state, shape, TargetContext::default());
+        let targets = hit_targets(
+            &cfg,
+            &state,
+            shape,
+            TargetContext::default(),
+            &MediaSnapshot::default(),
+        );
         assert_eq!(
             targets
                 .iter()
@@ -651,14 +723,20 @@ mod tests {
         let state = state_at(&cfg, 0, 0.0);
         let shape = current_shape(&cfg, &state, 1000.0);
 
-        let without = hit_targets(&cfg, &state, shape, TargetContext::default());
+        let without = hit_targets(
+            &cfg,
+            &state,
+            shape,
+            TargetContext::default(),
+            &MediaSnapshot::default(),
+        );
         assert!(!without.iter().any(|t| matches!(t.hit, Hit::Pill(_))));
 
         let ctx = TargetContext {
             media_has_session: true,
             ..TargetContext::default()
         };
-        let with = hit_targets(&cfg, &state, shape, ctx);
+        let with = hit_targets(&cfg, &state, shape, ctx, &MediaSnapshot::default());
         assert_eq!(
             with.iter()
                 .filter(|t| matches!(t.hit, Hit::Pill(_)))
@@ -670,8 +748,67 @@ mod tests {
         // Opening the panel hands the transport to the Media slide's own row.
         let open = state_at(&cfg, 0, 1.0);
         let open_shape = current_shape(&cfg, &open, 1000.0);
-        let open_targets = hit_targets(&cfg, &open, open_shape, ctx);
+        let open_targets = hit_targets(&cfg, &open, open_shape, ctx, &MediaSnapshot::default());
         assert!(!open_targets.iter().any(|t| matches!(t.hit, Hit::Pill(_))));
+    }
+
+    #[test]
+    fn media_seek_target_needs_a_known_duration_and_an_open_panel() {
+        let mut cfg = slide_cfg(vec![SlideKind::Media]);
+        cfg.notch.collapsed_width = 320;
+        let open = state_at(&cfg, 0, 1.0);
+        let open_shape = current_shape(&cfg, &open, 1000.0);
+        let ctx = TargetContext {
+            media_has_session: true,
+            ..TargetContext::default()
+        };
+
+        let known = hit_targets(&cfg, &open, open_shape, ctx, &media_at(30, 210));
+        let seek = known
+            .iter()
+            .find(|t| t.hit == Hit::MediaSeek)
+            .expect("a track with a length is seekable");
+        // The strip stops above the drawn transport row, so a seek press is
+        // never a transport press. (The buttons are also listed before the
+        // strip, so their own hover slop wins the last few pixels.)
+        for (_, cy, r) in geom::media_transport_buttons(geom::slide_body(open_shape)) {
+            assert!(
+                seek.rect.bottom <= cy - r,
+                "seek strip reaches a transport button"
+            );
+        }
+        assert!(seek.rect.contains(
+            (seek.rect.left + seek.rect.right) * 0.5,
+            (seek.rect.top + seek.rect.bottom) * 0.5
+        ));
+
+        // An open stream: no length, no seek.
+        let unknown = hit_targets(&cfg, &open, open_shape, ctx, &media_at(30, 0));
+        assert!(!unknown.iter().any(|t| t.hit == Hit::MediaSeek));
+
+        // The resting pill has no timeline at all.
+        let shut = state_at(&cfg, 0, 0.0);
+        let shut_shape = current_shape(&cfg, &shut, 1000.0);
+        let pill = hit_targets(&cfg, &shut, shut_shape, ctx, &media_at(30, 210));
+        assert!(!pill.iter().any(|t| t.hit == Hit::MediaSeek));
+    }
+
+    #[test]
+    fn seek_seconds_maps_the_strip_onto_the_track() {
+        let rect = Rect::new(100.0, 40.0, 300.0, 56.0);
+
+        assert_eq!(seek_seconds(100.0, rect, 200), 0);
+        assert_eq!(seek_seconds(300.0, rect, 200), 200);
+        assert_eq!(seek_seconds(200.0, rect, 200), 100);
+        // A drag running off either end clamps instead of seeking past it.
+        assert_eq!(seek_seconds(-50.0, rect, 200), 0);
+        assert_eq!(seek_seconds(9_999.0, rect, 200), 200);
+        // Degenerate inputs seek nowhere rather than dividing by zero.
+        assert_eq!(
+            seek_seconds(150.0, Rect::new(100.0, 40.0, 100.0, 56.0), 200),
+            0
+        );
+        assert_eq!(seek_seconds(150.0, rect, 0), 0);
     }
 
     #[test]
@@ -691,7 +828,7 @@ mod tests {
             shelf_recent: 3,
             ..TargetContext::default()
         };
-        let targets = hit_targets(&cfg, &state, shape, ctx);
+        let targets = hit_targets(&cfg, &state, shape, ctx, &MediaSnapshot::default());
         assert!(targets
             .iter()
             .any(|t| t.hit == Hit::Shelf(layout::ShelfRow::Pinned, 0)));
@@ -707,13 +844,13 @@ mod tests {
             clipboard_count: 3,
             ..TargetContext::default()
         };
-        let targets = hit_targets(&cfg, &state, shape, ctx);
+        let targets = hit_targets(&cfg, &state, shape, ctx, &MediaSnapshot::default());
         assert!(targets.iter().any(|t| t.hit == Hit::ClipClear));
         assert!(targets.iter().any(|t| t.hit == Hit::Clip(0)));
         assert!(!targets.iter().any(|t| t.hit == Hit::Clip(3)));
 
         cfg.notch.clipboard.enabled = false;
-        let targets = hit_targets(&cfg, &state, shape, ctx);
+        let targets = hit_targets(&cfg, &state, shape, ctx, &MediaSnapshot::default());
         assert!(!targets
             .iter()
             .any(|t| matches!(t.hit, Hit::Clip(_) | Hit::ClipClear)));
@@ -728,7 +865,7 @@ mod tests {
             status_items: 3,
             ..TargetContext::default()
         };
-        let targets = hit_targets(&cfg, &state, shape, ctx);
+        let targets = hit_targets(&cfg, &state, shape, ctx, &MediaSnapshot::default());
         assert!(targets.iter().any(|t| t.hit == Hit::StatusPlus));
         assert!(targets.iter().any(|t| t.hit == Hit::StatusRow(0)));
         assert!(targets.iter().any(|t| t.hit == Hit::StatusRow(2)));
@@ -738,7 +875,10 @@ mod tests {
         let focus = targets.iter().find(|t| t.hit == Hit::Focus).unwrap();
         let cx = (focus.rect.left + focus.rect.right) * 0.5;
         let cy = (focus.rect.top + focus.rect.bottom) * 0.5;
-        assert_eq!(target_at(&cfg, &state, shape, ctx, cx, cy), Some(*focus));
+        assert_eq!(
+            target_at(&cfg, &state, shape, ctx, &MediaSnapshot::default(), cx, cy,),
+            Some(*focus)
+        );
     }
 
     #[test]
@@ -751,14 +891,14 @@ mod tests {
             ..TargetContext::default()
         };
 
-        let list = hit_targets(&cfg, &state, shape, ctx);
+        let list = hit_targets(&cfg, &state, shape, ctx, &MediaSnapshot::default());
         assert!(list.iter().any(|t| t.hit == Hit::NotifClear));
         assert!(list.iter().any(|t| t.hit == Hit::NotifRow(0)));
         assert!(list.iter().any(|t| t.hit == Hit::NotifRow(1)));
         assert!(!list.iter().any(|t| t.hit == Hit::NotifBack));
 
         state.selected_notification_id = Some(42);
-        let detail = hit_targets(&cfg, &state, shape, ctx);
+        let detail = hit_targets(&cfg, &state, shape, ctx, &MediaSnapshot::default());
         assert!(detail.iter().any(|t| t.hit == Hit::NotifBack));
         assert!(detail.iter().any(|t| t.hit == Hit::NotifDismiss));
         assert!(!detail
@@ -768,10 +908,19 @@ mod tests {
         let back = detail.iter().find(|t| t.hit == Hit::NotifBack).unwrap();
         let cx = (back.rect.left + back.rect.right) * 0.5;
         let cy = (back.rect.top + back.rect.bottom) * 0.5;
-        assert_eq!(target_at(&cfg, &state, shape, ctx, cx, cy), Some(*back));
+        assert_eq!(
+            target_at(&cfg, &state, shape, ctx, &MediaSnapshot::default(), cx, cy,),
+            Some(*back)
+        );
 
         state.selected_notification_id = None;
-        let empty = hit_targets(&cfg, &state, shape, TargetContext::default());
+        let empty = hit_targets(
+            &cfg,
+            &state,
+            shape,
+            TargetContext::default(),
+            &MediaSnapshot::default(),
+        );
         assert!(!empty
             .iter()
             .any(|t| matches!(t.hit, Hit::NotifClear | Hit::NotifRow(_))));
@@ -782,13 +931,25 @@ mod tests {
         let cfg = slide_cfg(vec![SlideKind::Clock, SlideKind::Media]);
         let mut state = state_at(&cfg, 0, 0.0);
         let shape = current_shape(&cfg, &state, 1000.0);
-        assert!(!hit_targets(&cfg, &state, shape, TargetContext::default())
-            .iter()
-            .any(|t| matches!(t.hit, Hit::SlideDot(_))));
+        assert!(!hit_targets(
+            &cfg,
+            &state,
+            shape,
+            TargetContext::default(),
+            &MediaSnapshot::default()
+        )
+        .iter()
+        .any(|t| matches!(t.hit, Hit::SlideDot(_))));
 
         state.expand.set(1.0);
         let shape = current_shape(&cfg, &state, 1000.0);
-        let dots = hit_targets(&cfg, &state, shape, TargetContext::default());
+        let dots = hit_targets(
+            &cfg,
+            &state,
+            shape,
+            TargetContext::default(),
+            &MediaSnapshot::default(),
+        );
         let dot = dots
             .iter()
             .find(|t| t.hit == Hit::SlideDot(1))
@@ -796,7 +957,15 @@ mod tests {
         let cx = (dot.rect.left + dot.rect.right) * 0.5;
         let cy = (dot.rect.top + dot.rect.bottom) * 0.5;
         assert_eq!(
-            target_at(&cfg, &state, shape, TargetContext::default(), cx, cy),
+            target_at(
+                &cfg,
+                &state,
+                shape,
+                TargetContext::default(),
+                &MediaSnapshot::default(),
+                cx,
+                cy
+            ),
             Some(*dot)
         );
     }
@@ -882,12 +1051,24 @@ mod tests {
         state.expand.set(1.0);
         let shape = current_shape(&cfg, &state, 1200.0);
 
-        let hits = hit_targets(&cfg, &state, shape, TargetContext::default());
+        let hits = hit_targets(
+            &cfg,
+            &state,
+            shape,
+            TargetContext::default(),
+            &MediaSnapshot::default(),
+        );
         assert!(hits.iter().any(|t| t.hit == Hit::UsagePage(-1)));
         assert!(hits.iter().any(|t| t.hit == Hit::UsagePage(1)));
 
         cfg.notch.usage.providers.truncate(2);
-        let hits_single = hit_targets(&cfg, &state, shape, TargetContext::default());
+        let hits_single = hit_targets(
+            &cfg,
+            &state,
+            shape,
+            TargetContext::default(),
+            &MediaSnapshot::default(),
+        );
         assert!(!hits_single
             .iter()
             .any(|t| matches!(t.hit, Hit::UsagePage(_))));

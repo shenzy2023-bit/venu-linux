@@ -99,11 +99,11 @@ impl KeyboardHandler for LinuxAppLoop {
                 self.request_redraw();
             }
             Keysym::Left if !self.state.editing && self.menu.is_none() && self.state.is_open() => {
-                self.state.step_slide(-1, &self.cfg);
+                self.step_carousel(-1);
                 self.request_redraw();
             }
             Keysym::Right if !self.state.editing && self.menu.is_none() && self.state.is_open() => {
-                self.state.step_slide(1, &self.cfg);
+                self.step_carousel(1);
                 self.request_redraw();
             }
             Keysym::Return | Keysym::KP_Enter => {

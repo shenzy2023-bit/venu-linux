@@ -1,0 +1,21 @@
+{
+  "api_version": 1,
+  "id": "system-pulse",
+  "name": {
+    "en": "System Pulse",
+    "tr": "Sistem Nabzı"
+  },
+  "version": "1.0.0",
+  "description": {
+    "en": "Uptime, one-minute load average and root disk usage, refreshed every five seconds.",
+    "tr": "Çalışma süresi, bir dakikalık yük ortalaması ve kök disk kullanımı; her beş saniyede yenilenir."
+  },
+  "icon": "stats",
+  "entry": "run.sh",
+  "mode": "poll",
+  "interval_secs": 5,
+  "timeout_ms": 2000,
+  "capabilities": ["slide", "pod", "actions"],
+  "preferred_width": 360,
+  "preferred_height": 300
+}
